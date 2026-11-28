@@ -15,6 +15,7 @@ import (
 // client without it leaves the latch to a person.
 type recoveryLatchGH interface {
 	RecoveryRevert(context.Context, string) (*github.Pull, error)
+	RecoveryLatchSHA(context.Context, string) (string, error)
 	ClearRecovery(context.Context, string) error
 }
 
