@@ -67,11 +67,12 @@ rebase, multi-round tester loop, or committed manifest/hash-pin file. A fixed
 recovery tag (`mergewake-recovery-latch`) serializes recovery: while it is set,
 the watcher opens no second revert PR. In the usual cases the watcher merges or
 closes its own revert PR and clears the latch itself. When it cannot, it leaves
-the latch for an operator and tells the design lane once; the operator inspects
-recovery and removes the tag and any `mergewake/recovery` branch. A latch the
-deploy stream owns is released by the watcher on the revert's merge, or yielded
-when main turns red. Each case is in docs/config.md ("CI watch and recovery"
-and the recovery notes). The tag survives automatic deletion of
+the latch for an operator, who inspects recovery and removes the tag and any
+`mergewake/recovery` branch; the design lane is told once when main is red on
+the watch checks. A recovery hold that reports also asks an operator to look. A
+latch the deploy stream owns is released by the watcher on the revert's merge,
+or yielded when main turns red. The rules are in docs/config.md ("CI watch and
+recovery" and the recovery notes). The tag survives automatic deletion of
 merged PR branches.
 
 ## Integrations and limits
