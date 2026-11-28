@@ -52,6 +52,7 @@ func (g *recoveryGH) Merge(_ context.Context, _ string, n int, sha string) error
 		g.merges++
 		at := "2026-11-07T11:00:00Z"
 		g.revert.State, g.revert.Merged, g.revert.MergedAt = "closed", true, &at
+		g.revert.MergeCommitSHA = strings.Repeat("2", 40)
 		return nil
 	}
 	return g.fakeGH.Merge(context.Background(), "", n, sha)
@@ -65,6 +66,9 @@ func (g *recoveryGH) ClosePull(ctx context.Context, repo string, n int) error {
 func (g *recoveryGH) RecoveryRevert(context.Context, string) (*github.Pull, error) {
 	p := g.revert
 	return &p, nil
+}
+func (g *recoveryGH) RecoveryLatchSHA(context.Context, string) (string, error) {
+	return shaC, nil
 }
 func (g *recoveryGH) ClearRecovery(context.Context, string) error {
 	g.clears++
@@ -305,6 +309,7 @@ func TestWatchLatchLeftForPersonNoticesOnce(t *testing.T) {
 	}
 	at := "2026-11-07T10:45:00Z"
 	g.revert.State, g.revert.Merged, g.revert.MergedAt = "closed", true, &at
+	g.revert.MergeCommitSHA = shaC
 	for i := 0; i < 2; i++ {
 		got := recoveryWatch(t, s, r)
 		if got.Action != "operator-required-recovery-latch" || g.merges != 0 {

@@ -145,9 +145,9 @@ func (c *Client) RevertWithTrailers(ctx context.Context, repo, branch, head, cul
 	return pull.HTMLURL, e
 }
 
-// recoveryLatchSHA is the commit the latch was created at: the tag, or the
+// RecoveryLatchSHA is the commit the latch was created at: the tag, or the
 // legacy branch alone. Empty means no latch.
-func (c *Client) recoveryLatchSHA(ctx context.Context, repo string) (string, error) {
+func (c *Client) RecoveryLatchSHA(ctx context.Context, repo string) (string, error) {
 	var ref struct {
 		Object Ref `json:"object"`
 	}
@@ -172,7 +172,7 @@ func (c *Client) recoveryLatchSHA(ctx context.Context, repo string) (string, err
 // the PR branch after review leave that commit in place; an older recovery's PR
 // never holds it.
 func (c *Client) RecoveryRevert(ctx context.Context, repo string) (*Pull, error) {
-	latch, e := c.recoveryLatchSHA(ctx, repo)
+	latch, e := c.RecoveryLatchSHA(ctx, repo)
 	if e != nil || latch == "" {
 		return nil, e
 	}

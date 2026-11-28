@@ -2043,7 +2043,8 @@ watch opened can be tied to the latch (a tag a person created, or a
 blocking-path culprit that was only reported). A person deletes the tag and any
 remaining branch in those cases, and is told once: when main is red on the watch
 checks and the latch is left for a person, the design lane gets one notice per
-latch episode (keyed by the revert PR, or `none`), and later red passes stay
+latch episode (keyed by the revert PR, or by the commit the latch was created at
+when no revert PR is open), and later red passes stay
 quiet. A latch the deploy stream owns has two more ways out. The watcher
 releases it once the deploy revert's merge commit is on main, without
 waiting for CI. When main turns red while the deploy revert is unmerged, the

@@ -16,12 +16,15 @@ type latchGH struct {
 	tag, branch bool
 	pr          *github.Pull
 	clears      int
+	// sha is the commit the latch was created at.
+	sha string
 }
 
 func (g *latchGH) RecoveryActive(context.Context, string) (bool, error) {
 	return g.tag || g.branch, nil
 }
 func (g *latchGH) RecoveryRevert(context.Context, string) (*github.Pull, error) { return g.pr, nil }
+func (g *latchGH) RecoveryLatchSHA(context.Context, string) (string, error)     { return g.sha, nil }
 func (g *latchGH) ClearRecovery(context.Context, string) error {
 	g.clears++
 	g.tag, g.branch = false, false
