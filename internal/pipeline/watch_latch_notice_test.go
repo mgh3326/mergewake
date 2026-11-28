@@ -154,7 +154,7 @@ func TestWatchLatchLeftForPersonRetargetedMergeNoticesAtOnce(t *testing.T) {
 		t.Fatal(e)
 	}
 	lines := ownerLaneEvents(n)
-	if len(lines) != 1 || !strings.Contains(lines[0], "revert PR #9 is merged") {
+	if len(lines) != 1 || !strings.Contains(lines[0], "revert PR #9 is merged into release, not main") {
 		t.Fatalf("retargeted merge: %d design-lane lines: %v", len(lines), lines)
 	}
 }

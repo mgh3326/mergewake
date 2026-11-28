@@ -706,6 +706,9 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 				}
 			}
 			state = fmt.Sprintf("revert PR #%d is merged", pr.Number)
+			if pr.Base.Ref != r.Branch {
+				state = fmt.Sprintf("revert PR #%d is merged into %s, not %s", pr.Number, pr.Base.Ref, r.Branch)
+			}
 		}
 	} else {
 		sha, e := latch.RecoveryLatchSHA(ctx, r.Name)
