@@ -149,7 +149,7 @@ No production effect happens in this PR.
 
 ## Post-merge watch host
 
-The mergewake daemon on the OCI host runs `watch` for every repository in its config (`daemon.watch` enabled, interval 15m, `act: true`). That includes panewire and the private game repo, so a direct merge to either `main` is watched there: a red `main` gets one revert PR, and the recovery latch then stops further recovery (README). Read on 2026-11-29: daemon v0.5.596; the watch loop's last run, 2026-11-28T21:00:19Z, read both repositories' `main` with no failure.
+The mergewake daemon on the OCI host runs `watch` for every repository in its config (`daemon.watch` enabled, interval 15m, `act: true`). That includes panewire and the private game repo, so a direct merge to either `main` is watched there. watch opens one revert PR only for a confirmed red whose culprit is a single merged PR, landed as a single-parent commit, with no file on a policy blocking path; the recovery latch then stops further recovery (README). In every other case it holds or reports, and a person must act: an unconfirmed, flaky or ambiguous red, a culprit that is not one merged PR, a merge-commit culprit, or a culprit that touches a blocking path, such as panewire's hub authentication, `deploy/**`, `.github/workflows/**` or `.mergewake/**` files (`internal/pipeline/watch.go`, actions `hold` and `report-culprit`). Read on 2026-11-29: daemon v0.5.596; the watch loop's last run, 2026-11-28T21:00:19Z, read both repositories' `main` with no failure.
 
 ## Candidates ruled out
 
