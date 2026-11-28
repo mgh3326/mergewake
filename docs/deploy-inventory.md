@@ -147,6 +147,10 @@ Risk to carry into slice 2: brewdial is partway through its Node-to-Kotlin and P
 
 No production effect happens in this PR.
 
+## Post-merge watch host
+
+The mergewake daemon on the OCI host runs `watch` for every repository in its config (`daemon.watch` enabled, interval 15m, `act: true`). That includes panewire and the private game repo, so a direct merge to either `main` is watched there: a red `main` gets one revert PR, and the recovery latch then stops further recovery (README). Read on 2026-11-29: daemon v0.5.596; the watch loop's last run, 2026-11-28T21:00:19Z, read both repositories' `main` with no failure.
+
 ## Candidates ruled out
 
 | Candidate | Why it is not an entry point | Evidence |
