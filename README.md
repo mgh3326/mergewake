@@ -65,18 +65,14 @@ sh /tmp/mergewake-install.sh --tag v0.2.0
 All acting commands support `--dry-run`. There is no merge lock, mandatory
 rebase, multi-round tester loop, or committed manifest/hash-pin file. A fixed
 recovery tag (`mergewake-recovery-latch`) serializes recovery: while it is set,
-the watcher opens no second revert PR. After the fix window the watcher merges
-its own revert PR when main is still red and the revert passes its merge checks,
-and closes it if main turns green first (docs/config.md, "CI watch and
-recovery"). Once that revert PR is merged and the newest main is green, the
-watcher deletes the tag and any remaining `mergewake/recovery` branch and
-notifies once. The latch stays for an operator, who inspects recovery and
-removes the tag and branch, when the revert PR is merged or closed and main is
-still red, or when the latch has no revert PR the watcher opened. A recovery
-hold that reports also asks an operator to look. The tag
-survives automatic deletion of merged PR branches.
-The design lane is told once per latch episode in those cases, and later red
-passes stay quiet.
+the watcher opens no second revert PR. In the usual cases the watcher merges or
+closes its own revert PR and clears the latch itself. When it cannot, it leaves
+the latch for an operator and tells the design lane once; the operator inspects
+recovery and removes the tag and any `mergewake/recovery` branch. A latch the
+deploy stream owns is released by the watcher on the revert's merge, or yielded
+when main turns red. Each case is in docs/config.md ("CI watch and recovery"
+and the recovery notes). The tag survives automatic deletion of
+merged PR branches.
 
 ## Integrations and limits
 
