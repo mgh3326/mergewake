@@ -273,13 +273,73 @@ func TestWatchRevertMergesAfterWindow(t *testing.T) {
 	if lines[0] != want {
 		t.Fatalf("line %q, want %q", lines[0], want)
 	}
-	// A repeated pass sends nothing further.
+	// The merged revert leaves the latch for a person while main stays red:
+	// that is this episode's one further notice. Later passes add nothing.
 	now = now.Add(time.Minute)
 	if got := recoveryWatch(t, s, r); got.Action != "operator-required-recovery-latch" {
 		t.Fatalf("repeat: %+v", got)
 	}
-	if len(ownerLaneEvents(n)) != 1 || g.merges != 1 {
-		t.Fatalf("repeat merged or announced again: %d", g.merges)
+	lines = ownerLaneEvents(n)
+	if len(lines) != 2 || !strings.Contains(lines[1], "revert PR #9 is merged") || g.merges != 1 {
+		t.Fatalf("repeat: %d design-lane lines merges=%d: %v", len(lines), g.merges, lines)
+	}
+	now = now.Add(time.Minute)
+	if got := recoveryWatch(t, s, r); got.Action != "operator-required-recovery-latch" {
+		t.Fatalf("third pass: %+v", got)
+	}
+	if len(ownerLaneEvents(n)) != 2 || g.merges != 1 {
+		t.Fatalf("third pass announced again or merged: %v merges=%d", ownerLaneEvents(n), g.merges)
+	}
+}
+
+// A latch left for a person tells the design lane once per episode, and the
+// second red pass sends nothing. The revert PR is merged by someone else here,
+// so the latch is never cleared by watch.
+func TestWatchLatchLeftForPersonNoticesOnce(t *testing.T) {
+	s, g, _, n, r := recoverySetup(t, nil)
+	now := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return now }
+	seedConfirmed(t, s, r, now)
+	if got := recoveryWatch(t, s, r); got.Action != "opened-revert-pr" {
+		t.Fatalf("%+v", got)
+	}
+	at := "2026-11-07T10:45:00Z"
+	g.revert.State, g.revert.Merged, g.revert.MergedAt = "closed", true, &at
+	for i := 0; i < 2; i++ {
+		got := recoveryWatch(t, s, r)
+		if got.Action != "operator-required-recovery-latch" || g.merges != 0 {
+			t.Fatalf("pass %d: %+v merges=%d", i, got, g.merges)
+		}
+	}
+	lines := ownerLaneEvents(n)
+	if len(lines) != 1 {
+		t.Fatalf("%d design-lane lines: %v", len(lines), lines)
+	}
+	for _, want := range []string{"example/project", "main is still red at " + short7(shaC), "revert PR #9 is merged", "remove the mergewake-recovery-latch tag"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("line %q lacks %q", lines[0], want)
+		}
+	}
+}
+
+// A pending head after the latch's revert is merged is CI's to settle, so the
+// person is not told yet.
+func TestWatchLatchLeftForPersonPendingHeadQuiet(t *testing.T) {
+	s, g, _, n, r := recoverySetup(t, nil)
+	now := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return now }
+	seedConfirmed(t, s, r, now)
+	if got := recoveryWatch(t, s, r); got.Action != "opened-revert-pr" {
+		t.Fatalf("%+v", got)
+	}
+	at := "2026-11-07T10:45:00Z"
+	g.revert.State, g.revert.Merged, g.revert.MergedAt = "closed", true, &at
+	g.checks[shaC] = github.Pending
+	for i := 0; i < 2; i++ {
+		recoveryWatch(t, s, r)
+	}
+	if lines := ownerLaneEvents(n); len(lines) != 0 {
+		t.Fatalf("pending head notified the design lane: %v", lines)
 	}
 }
 

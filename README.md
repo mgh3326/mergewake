@@ -72,7 +72,8 @@ recovery"). Once that revert PR is merged and the newest main is green, the
 watcher deletes the tag and any remaining `mergewake/recovery` branch and
 notifies once. If recovery holds and reports, or the latch has no revert PR the
 watcher opened, an operator inspects recovery and removes the tag and branch
-when it cannot finish. The tag
+when it cannot finish; the design lane is told once per latch episode when
+main is still red and the latch is left for a person. The tag
 survives automatic deletion of merged PR branches.
 
 ## Integrations and limits

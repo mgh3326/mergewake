@@ -665,6 +665,31 @@ func (s *watchStream) recoverIncident(ctx context.Context, r config.Repo, p poli
 	return s.openRevert(ctx, r, head, checks, st.Culprit, origin, task, result, o)
 }
 
+// operatorLatchNotice tells the design lane once per latch episode that the
+// latch is left for a person: its revert PR is merged or closed, or none is
+// open. The episode key names the revert PR, so later red passes stay quiet.
+// Only a red head on the watch checks notifies. A pending or unreadable head
+// is not yet a failure to report; watch's own merge lands as a pending head.
+func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, pr *github.Pull, head string, checks []string, result watchResult, o Options) error {
+	ci, e := s.GH.Check(ctx, r.Name, head, checks)
+	if e != nil && !errors.Is(e, github.ErrAmbiguousCheck) {
+		return e
+	}
+	if e != nil || ci != github.Red {
+		return s.audit(r.Name, "watch", result, o.DryRun)
+	}
+	episode, state := "none", "no revert PR is open"
+	if pr != nil {
+		episode = strconv.Itoa(pr.Number)
+		state = fmt.Sprintf("revert PR #%d is closed without merging", pr.Number)
+		if pr.MergedAt != nil {
+			state = fmt.Sprintf("revert PR #%d is merged", pr.Number)
+		}
+	}
+	result.Reason = fmt.Sprintf("main is still red at %s and %s, so the recovery latch is left for a person; inspect recovery, then remove the mergewake-recovery-latch tag and any mergewake/recovery branch", short7(head), state)
+	return s.reportWatch(ctx, r, result, "recovery:"+episode+":operator-required", o)
+}
+
 // recovery handles a red main while a recovery latch is active. It resolves the
 // revert PR the latch belongs to, waits out the fix window and an open fix PR,
 // and merges the exact revert only when every condition holds. A condition that
@@ -682,7 +707,7 @@ func (s *watchStream) recovery(ctx context.Context, r config.Repo, p policy.Poli
 	}
 	if pr == nil || pr.MergedAt != nil || pr.State != "open" {
 		result.Action = "operator-required-recovery-latch"
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.operatorLatchNotice(ctx, r, pr, head, checks, result, o)
 	}
 	acting := !result.Shadow && !o.DryRun
 	st, found, e := s.loadRecovery(r.Name)
