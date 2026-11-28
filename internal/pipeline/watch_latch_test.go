@@ -72,6 +72,15 @@ func TestWatchClearsRecoveryLatch(t *testing.T) {
 			t.Fatalf("%d notices: %+v", n.count, n.events)
 		}
 	})
+	t.Run("c: merged revert but main red leaves the latch for a person, noticed once", func(t *testing.T) {
+		l, n, out := latchWatch(t, github.Red, nil)
+		if !l.tag || !l.branch || l.clears != 0 || strings.Contains(out, "recovery-latch-cleared") {
+			t.Fatalf("tag=%t branch=%t clears=%d\n%s", l.tag, l.branch, l.clears, out)
+		}
+		if n.count != 1 || !strings.Contains(n.events[0].Text, "revert PR #9 is merged") {
+			t.Fatalf("%d notices: %+v", n.count, n.events)
+		}
+	})
 	t.Run("a: main head that is the merge commit itself counts", func(t *testing.T) {
 		l, _, _ := latchWatch(t, github.Green, func(l *latchGH) { l.pr = mergedRevert(shaC) })
 		if l.tag || l.branch {
@@ -92,7 +101,6 @@ func TestWatchClearsRecoveryLatch(t *testing.T) {
 			l.pr = mergedRevert(shaB)
 			l.pr.Merged, l.pr.MergedAt, l.pr.MergeCommitSHA = false, nil, ""
 		}, 1, 0, 0},
-		{"c: merged revert but main red", github.Red, nil, 0, 0, 0},
 		{"c: merged revert but main pending", github.Pending, nil, 0, 0, 0},
 		{"c: green main does not yet contain the merge commit", github.Green, func(l *latchGH) {
 			l.notAncestor = map[[2]string]bool{{shaB, shaC}: true}

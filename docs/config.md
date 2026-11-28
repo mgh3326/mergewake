@@ -2041,7 +2041,10 @@ comment, and clears the latch (`recovery-fix-won`). The latch stays for a person
 when main is red or still pending after the merge, and when no revert PR that
 watch opened can be tied to the latch (a tag a person created, or a
 blocking-path culprit that was only reported). A person deletes the tag and any
-remaining branch in those cases. After an API timeout or a reporting failure,
+remaining branch in those cases, and is told once: when main is red on the watch
+checks and the latch is left for a person, the design lane gets one notice per
+latch episode (keyed by the revert PR, or `none`), and later red passes stay
+quiet. After an API timeout or a reporting failure,
 inspect GitHub/task records and local audit rather than blindly rerunning a
 mutation. The initial release has no automatic report outbox/reconciliation.
 
@@ -2647,7 +2650,9 @@ red since, the culprit PR, the revert PR, the window and the reopened task.
 Immediately before opening a revert PR the watch rechecks the current main head
 and its CI, and the recovery latch tag still serializes recovery attempts.
 The latch clears itself after the revert PR merges and main is green, or when a
-fix wins (see the recovery notes above).
+fix wins (see the recovery notes above). When it is left for a person instead
+(red main after the revert merged or closed, or no revert PR open), the design
+lane is told once per episode; a pending head stays quiet until CI settles it.
 
 ### Main CI and cancel-in-progress
 

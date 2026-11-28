@@ -75,6 +75,8 @@ removes the tag and branch, when the revert PR is merged or closed and main is
 still red, or when the latch has no revert PR the watcher opened. A recovery
 hold that reports also asks an operator to look. The tag
 survives automatic deletion of merged PR branches.
+The design lane is told once per latch episode in those cases, and later red
+passes stay quiet.
 
 ## Integrations and limits
 
