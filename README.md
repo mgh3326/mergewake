@@ -70,10 +70,11 @@ its own revert PR when main is still red and the revert passes its merge checks,
 and closes it if main turns green first (docs/config.md, "CI watch and
 recovery"). Once that revert PR is merged and the newest main is green, the
 watcher deletes the tag and any remaining `mergewake/recovery` branch and
-notifies once. If recovery holds and reports, or the latch has no revert PR the
-watcher opened, an operator inspects recovery and removes the tag and branch
-when it cannot finish; the design lane is told once per latch episode when
-main is still red and the latch is left for a person. The tag
+notifies once. The latch stays for an operator, who inspects recovery and
+removes the tag and branch, when the revert PR is merged or closed and main is
+still red, or when the latch has no revert PR the watcher opened. A recovery
+hold that reports also asks an operator to look. The design lane is told once
+per latch episode in those cases, and later red passes stay quiet. The tag
 survives automatic deletion of merged PR branches.
 
 ## Integrations and limits
