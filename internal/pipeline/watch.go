@@ -718,6 +718,14 @@ func (s *Service) redOutside(ctx context.Context, repo, sha string, checks, insi
 // then notifies and records when the host is acting. Repeat polls on the same
 // head with the same key stay quiet.
 func (s *Service) reportWatch(ctx context.Context, r config.Repo, result watchResult, key string, o Options) error {
+	return s.reportWatchEpisode(ctx, r, result, key, "", o)
+}
+
+// reportWatchEpisode is reportWatch for an outcome that repeats on one head
+// across episodes. A non-empty episode is appended to the notifier event ID, so
+// each episode reaches the notifier under its own ID; an empty episode keeps the
+// head-only ID every other outcome uses.
+func (s *Service) reportWatchEpisode(ctx context.Context, r config.Repo, result watchResult, key, episode string, o Options) error {
 	if e := s.audit(r.Name, "watch", result, o.DryRun); e != nil {
 		return e
 	}
@@ -752,8 +760,12 @@ func (s *Service) reportWatch(ctx context.Context, r config.Repo, result watchRe
 	if result.Action == "hold" && watchHoldReasonClass(result.Reason) == "flaky" {
 		kind = "hold-flaky"
 	}
+	id := "mergewake-" + kind + "-" + result.Head
+	if episode != "" {
+		id += "-" + strings.ReplaceAll(episode, ":", "-")
+	}
 	e = errors.Join(s.Sink.Record(reportCtx, "mergewake/"+kind+"/"+result.Head, data),
-		s.Notifier.Notify(reportCtx, integrations.Event{ID: "mergewake-" + kind + "-" + result.Head, Type: "watch-hold", Text: note, Lane: s.ownerLane(r)}))
+		s.Notifier.Notify(reportCtx, integrations.Event{ID: id, Type: "watch-hold", Text: note, Lane: s.ownerLane(r)}))
 	if e != nil {
 		return e
 	}

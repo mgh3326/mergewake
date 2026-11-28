@@ -671,9 +671,11 @@ func (s *watchStream) recoverIncident(ctx context.Context, r config.Repo, p poli
 // the commit the latch was created at, so each latch episode notifies once.
 // Only a red head on the watch checks notifies. A pending or unreadable head
 // is not yet a failure to report; watch's own merge lands as a pending head.
-// A merged revert notifies only once its merge commit is on the red head, so a
-// head read before the merge does not send a notice that the merge later makes
-// stale.
+// A revert merged into the watched branch notifies only once its merge commit is
+// on the red head, so a head read before the merge does not send a notice that
+// the merge later makes stale. A revert merged into another branch never reaches
+// the red head, so it notifies at once. The notice's event ID names the episode,
+// so two episodes on one red head each reach the notifier.
 func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, latch recoveryLatchGH, pr *github.Pull, head string, checks []string, result watchResult, o Options) error {
 	ci, e := s.GH.Check(ctx, r.Name, head, checks)
 	if e != nil && !errors.Is(e, github.ErrAmbiguousCheck) {
@@ -687,16 +689,20 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 		episode = strconv.Itoa(pr.Number)
 		state = fmt.Sprintf("revert PR #%d is closed without merging", pr.Number)
 		if pr.MergedAt != nil {
-			if pr.MergeCommitSHA == "" {
-				return s.audit(r.Name, "watch", result, o.DryRun)
-			}
-			if head != pr.MergeCommitSHA {
-				contains, e := s.GH.Ancestor(ctx, r.Name, pr.MergeCommitSHA, head)
-				if e != nil {
-					return e
-				}
-				if !contains {
+			// A merge into another branch never reaches the watched head, so
+			// there is no merge commit to wait for: notify at once.
+			if pr.Base.Ref == r.Branch {
+				if pr.MergeCommitSHA == "" {
 					return s.audit(r.Name, "watch", result, o.DryRun)
+				}
+				if head != pr.MergeCommitSHA {
+					contains, e := s.GH.Ancestor(ctx, r.Name, pr.MergeCommitSHA, head)
+					if e != nil {
+						return e
+					}
+					if !contains {
+						return s.audit(r.Name, "watch", result, o.DryRun)
+					}
 				}
 			}
 			state = fmt.Sprintf("revert PR #%d is merged", pr.Number)
@@ -706,6 +712,11 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 		if e != nil {
 			return e
 		}
+		if sha == "" {
+			// The latch is gone, so there is nothing for a person to clear:
+			// audit the pass and store no episode key.
+			return s.audit(r.Name, "watch", result, o.DryRun)
+		}
 		episode = "none:" + sha
 		state = "no revert PR is open"
 	}
@@ -714,7 +725,7 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 		what = "the deploy checks are still red at " + short7(head)
 	}
 	result.Reason = fmt.Sprintf("%s and %s, so the recovery latch is left for a person; inspect recovery, then remove the mergewake-recovery-latch tag and any mergewake/recovery branch", what, state)
-	return s.reportWatch(ctx, r, result, "recovery:"+episode+":operator-required", o)
+	return s.reportWatchEpisode(ctx, r, result, "recovery:"+episode+":operator-required", episode, o)
 }
 
 // recovery handles a red main while a recovery latch is active. It resolves the
