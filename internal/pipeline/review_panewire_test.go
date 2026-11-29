@@ -478,11 +478,12 @@ func panewireSetup(t *testing.T, runner *panewireRunner) (*Service, *fakeGH, con
 	grace := findingsGrace
 	findingsGrace = 0
 	t.Cleanup(func() { findingsGrace = grace })
-	// A synchronous pass waits a second at most for a reviewer that does not
-	// finish, and reads a parked request again at once.
-	passWait, statusPoll := reviewerPassWait, spawnStatusPoll
-	reviewerPassWait, spawnStatusPoll = time.Second, time.Millisecond
-	t.Cleanup(func() { reviewerPassWait, spawnStatusPoll = passWait, statusPoll })
+	// A synchronous pass waits a tenth of a second at most for a reviewer that
+	// does not finish, and reads a parked request again at once. The shortest
+	// wait a pass spawns for is lowered with it.
+	passWait, statusPoll, floor := reviewerPassWait, spawnStatusPoll, minReviewerWait
+	reviewerPassWait, spawnStatusPoll, minReviewerWait = 100*time.Millisecond, time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { reviewerPassWait, spawnStatusPoll, minReviewerWait = passWait, statusPoll, floor })
 	s.Config.Review.Executor = "panewire"
 	dir := t.TempDir()
 	s.Config.Review.Panewire = config.PanewireReview{Command: "panewire", Workspace: "reviews", Host: "auto", Jobs: filepath.Join(dir, "jobs"), Checkouts: filepath.Join(dir, "checkouts")}

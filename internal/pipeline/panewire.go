@@ -54,9 +54,12 @@ func missingHubEnv() []string {
 // for validating and posting its findings.
 const postReserve = time.Minute
 
-// minReviewerWait is the shortest pane wait a pass spawns for: with less, the
-// pass has no time left to wait for a reviewer pane.
-const minReviewerWait = time.Second
+// reviewerWaitFloor is the shortest pane wait a pass spawns for; minReviewerWait
+// is that floor, which a test may lower together with reviewerPassWait. With
+// less, the pass has no time left to wait for a reviewer pane.
+const reviewerWaitFloor = time.Second
+
+var minReviewerWait = reviewerWaitFloor
 
 // reviewerPassWait bounds how long a pass waits for its reviewer when no
 // reviewer-finished event will bring the PR back (no Revisit on the context, as
@@ -2267,7 +2270,7 @@ const briefDocTimeout = 30 * time.Second
 // The pane wait is left - min(postReserve, left/4) (runPass), and since
 // postReserve is far above minReviewerWait/3 the wait first reaches
 // minReviewerWait at left = minReviewerWait*4/3.
-const spawnLeft = minReviewerWait * 4 / 3
+const spawnLeft = reviewerWaitFloor * 4 / 3
 
 // briefDocReserve is the pass time a brief PUT never spends: spawnLeft plus a
 // margin for what runs between the PUT and the wait check (the client
