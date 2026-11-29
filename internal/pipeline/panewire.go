@@ -1502,6 +1502,10 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		seat = string(m[1])
 	} else if placement.Profile != "" {
 		seat = placement.Profile
+	} else {
+		// A synchronous spawn returns no model in its receipt: the reviewer's
+		// hk job record names the profile it ran as.
+		seat = res.rec.Profile
 	}
 	for _, d := range dropped {
 		_ = s.audit(x.repo.Name, "review-finding-dropped", map[string]any{"pr": pr.Number, "pass": plan.pass, "label": label, "path": d.Path, "line": d.Line, "reason": d.Reason}, false)

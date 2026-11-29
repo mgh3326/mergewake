@@ -42,6 +42,9 @@ func (r *repoRunner) Run(ctx context.Context, command string, args []string, _, 
 	if command != "panewire" || len(args) == 0 || args[0] != "spawn" {
 		return nil, nil
 	}
+	if len(args) > 1 && args[1] == "status" {
+		return nil, nil // the request landed
+	}
 	i := slices.Index(args, "-p")
 	if i < 0 || i+1 >= len(args) {
 		return nil, errors.New("missing brief")
@@ -71,7 +74,12 @@ func (r *repoRunner) Run(ctx context.Context, command string, args []string, _, 
 	r.returned[repo]++
 	r.mu.Unlock()
 	r.notify()
-	return []byte("OK pane=p1 model=seat-x status=working landed=yes\nwait outcome=completed\n"), nil
+	// The spawn is accepted; the reviewer has finished, and its record is read.
+	label := ""
+	if j := slices.Index(args, "-l"); j >= 0 && j+1 < len(args) {
+		label = args[j+1]
+	}
+	return []byte("ACCEPTED job=" + label + " request=repo-request\n"), nil
 }
 
 func (r *repoRunner) notify() {

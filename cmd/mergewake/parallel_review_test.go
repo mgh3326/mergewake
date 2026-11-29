@@ -401,7 +401,9 @@ type resultSink struct {
 func (s resultSink) Job(_ context.Context, id string) (integrations.JobRecord, error) {
 	if s.results != nil {
 		if v, ok := s.results.m.Load(id); ok {
-			return integrations.JobRecord{State: "completed", Result: json.RawMessage(v.(string))}, nil
+			// The record names the profile the pane ran as: a synchronous spawn
+			// returns no model in its receipt.
+			return integrations.JobRecord{State: "completed", Profile: "claude", Result: json.RawMessage(v.(string))}, nil
 		}
 	}
 	return integrations.JobRecord{}, integrations.ErrJobNotFound

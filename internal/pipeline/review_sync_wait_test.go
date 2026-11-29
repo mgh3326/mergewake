@@ -154,3 +154,18 @@ func TestReviewerSyncPendingRecordKeepsPlacementReceipt(t *testing.T) {
 		t.Fatalf("spawn receipt %q names no placement", rj.Spawned)
 	}
 }
+
+// A synchronous spawn's receipt names no model, so the pass takes the seat it
+// ran as from the reviewer's hk job record: the receipt the pass posts names
+// that seat, not a bare executor.
+func TestReviewerSyncSeatComesFromRecord(t *testing.T) {
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
+	s, g, r := panewireSetup(t, runner)
+	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Profile: "claude", Result: json.RawMessage(`{"findings":[]}`)}
+	if e := s.Review(context.Background(), r, 7, "", Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if pass := g.passes[shaA]; len(pass) != 1 || pass[0].Reviewer != "panewire:claude" {
+		t.Fatalf("passes %+v, want the reviewer seat from its record", pass)
+	}
+}
