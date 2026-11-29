@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -99,5 +100,57 @@ func TestReviewerSyncStatusTerminalFailsPass(t *testing.T) {
 	assertPanewirePassFailed(t, s, g, r, runner, e, "panewire spawn exit 84")
 	if !slices.Equal(status.reads, []string{fakeRequestID}) {
 		t.Fatalf("status reads %v, want one read of the request", status.reads)
+	}
+}
+
+// statusInFlight answers the first spawn status read as panewire does for a
+// request still in flight (exit 85), and lands the request on every later read.
+type statusInFlight struct {
+	next  integrations.Runner
+	reads int
+}
+
+func (x *statusInFlight) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	if command == "panewire" && len(args) > 1 && args[0] == "spawn" && args[1] == "status" {
+		x.reads++
+		if x.reads == 1 {
+			return nil, panewireExit(panewireInFlight)
+		}
+		return nil, nil
+	}
+	return x.next.Run(ctx, command, args, input, dir)
+}
+
+// An in-flight request (exit 85) is read again, as a parked one is: the first
+// read right after the spawn is no failed spawn, and the pass collects the
+// reviewer once it lands and finishes.
+func TestReviewerSyncInFlightStatusIsReadAgain(t *testing.T) {
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
+	s, g, r := panewireSetup(t, runner)
+	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[{"path":"tool","line":1,"body":"A concrete bug","severity":"high"}]}`)}
+	status := &statusInFlight{next: runner}
+	s.Runner = status
+	if e := s.Review(context.Background(), r, 7, "", Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if status.reads < 2 || len(runner.spawns) != 1 || g.postCount != 1 {
+		t.Fatalf("status reads=%d spawns=%d posts=%d", status.reads, len(runner.spawns), g.postCount)
+	}
+}
+
+// A synchronous pass whose reviewer is still running keeps the placement the
+// reviewer's record names in its record's spawn receipt, as an asynchronous one
+// does: a resumed run that cannot read hk still finds the reviewer's host.
+func TestReviewerSyncPendingRecordKeepsPlacementReceipt(t *testing.T) {
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
+	s, _, r := panewireSetup(t, runner)
+	runner.sink.missing = &integrations.JobRecord{State: "claimed", Host: "example-host", PaneID: "p1"}
+	if e := s.Review(context.Background(), r, 7, "", Options{}); e != nil {
+		t.Fatal(e)
+	}
+	rj := readReviewerJob(t, s, r, 1)
+	placement, ok := spawnPlacement(rj.Spawned)
+	if !ok || placement.Host != "example-host" || placement.PaneID != "p1" {
+		t.Fatalf("spawn receipt %q names no placement", rj.Spawned)
 	}
 }

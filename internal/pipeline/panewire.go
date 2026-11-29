@@ -1319,6 +1319,9 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		if !waited.finished {
 			keepCheckout = true
 			x.keepUnfinishedCheckout(reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass}, "the wait ended before the reviewer job finished; the checkout may still run a pane")
+			// The record keeps the receipt that names the reviewer's host, so a
+			// resumed run that cannot read hk still knows where to look.
+			rj.Spawned = string(stdout[:min(len(stdout), spawnedKeep)])
 			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
 				return out, saveErr
 			}
@@ -1563,6 +1566,10 @@ const (
 	// panewireParked is what `panewire spawn status` answers for a request the
 	// hub parked: it is still open, and is read again.
 	panewireParked = 91
+	// panewireInFlight is what `panewire spawn status` answers for a request
+	// still in flight (accepted, dispatching, or an unknown state): it is still
+	// open, and is read again.
+	panewireInFlight = 85
 )
 
 // spawnNeverPlaced names the panewire exits that come before any pane exists:
@@ -1722,7 +1729,7 @@ var errSyncBudget = errors.New("synchronous reviewer wait budget ended")
 
 // awaitSyncReviewer waits, within the budget until, for the reviewer a
 // synchronous spawn accepted. It makes read-only calls only: the hub's status of
-// the request, until the request landed (exit 0; the parked answer is read
+// the request, until the request landed (exit 0; the parked and in-flight answers are read
 // again), then the reviewer's hk job record, until that is terminal. A status
 // read that is neither is returned as an error, which fails the pass as any
 // other spawn exit does.
@@ -1741,7 +1748,7 @@ func (x *panewireExecutor) awaitSyncReviewer(ctx context.Context, plan *passPlan
 				w.landed = true
 				break
 			}
-			if exitStatus(e) != panewireParked {
+			if code := exitStatus(e); code != panewireParked && code != panewireInFlight {
 				return w, fmt.Errorf("panewire spawn status %s: %w", m[1], e)
 			}
 			if err := pauseUntil(ctx, until, spawnStatusPoll); err != nil {
