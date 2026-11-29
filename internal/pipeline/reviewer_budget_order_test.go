@@ -100,7 +100,7 @@ func TestReviewerBudgetSecondLossDropsRecord(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	old := readReviewerJob(t, s, r, 1)
 	budgetPane(t, s, runner, old, "working")
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	pastBudget(g, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); errors.Is(err, ErrReviewUnavailable) {
 		t.Fatalf("replacement run: %v", err)
@@ -117,7 +117,7 @@ func TestReviewerBudgetSecondLossDropsRecord(t *testing.T) {
 	}
 	reviewerJobGone(t, s, r, 1)
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now().Add(-time.Hour)
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	if err = s.Review(context.Background(), r, 7, "", Options{}); errors.Is(err, ErrReviewUnavailable) {
 		t.Fatalf("following run repeats the error: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestReviewerBudgetYoungRunningPaneReattaches(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	old := readReviewerJob(t, s, r, 1)
 	budgetPane(t, s, runner, old, "working")
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	c.t = c.t.Add(time.Second)
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now().Add(-time.Hour)
 	err := s.Review(context.Background(), r, 7, "", Options{})

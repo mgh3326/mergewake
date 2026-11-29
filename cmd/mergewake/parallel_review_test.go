@@ -270,6 +270,9 @@ func (b *blockingRunner) Run(ctx context.Context, command string, args []string,
 	if command != "panewire" || len(args) == 0 || args[0] != "spawn" {
 		return nil, nil
 	}
+	if len(args) > 1 && args[1] == "status" {
+		return nil, nil // the request landed
+	}
 	i := slices.Index(args, "-p")
 	if i < 0 || i+1 >= len(args) {
 		return nil, errors.New("missing brief")
@@ -301,7 +304,12 @@ func (b *blockingRunner) Run(ctx context.Context, command string, args []string,
 	b.returned++
 	b.mu.Unlock()
 	b.notify()
-	return []byte("OK pane=p1 model=seat-x status=working landed=yes\nwait outcome=completed\n"), nil
+	// The spawn is accepted; the reviewer has finished, and its record is read.
+	label := ""
+	if j := slices.Index(args, "-l"); j >= 0 && j+1 < len(args) {
+		label = args[j+1]
+	}
+	return []byte("ACCEPTED job=" + label + " request=blocking-request\n"), nil
 }
 
 func (b *blockingRunner) notify() {
@@ -368,12 +376,12 @@ func (parallelSink) TaskJob(context.Context, string) (string, string, error) {
 }
 
 // paneResults stands for hk's job records of the fixture's reviewers: a fake
-// pane whose spawn waited for it publishes its findings under its label, as
-// `panewire done --result` stores them as the job record's result.
+// pane whose spawn returned, once it had finished, publishes its findings under
+// its label, as `panewire done --result` stores them as the job record's result.
 type paneResults struct{ m sync.Map }
 
 func (p *paneResults) publish(args []string, findings string) {
-	if p == nil || !slices.Contains(args, "--wait") {
+	if p == nil {
 		return
 	}
 	if i := slices.Index(args, "-l"); i >= 0 && i+1 < len(args) {
@@ -629,32 +637,32 @@ func TestPollPRsParallelReviewsShareServiceState(t *testing.T) {
 	}
 }
 
-type reviewerWaitExit struct{}
-
-func (reviewerWaitExit) Error() string { return "wait timed out" }
-func (reviewerWaitExit) ExitCode() int { return 85 }
-
+// slowPassRunner is a reviewer that is placed and runs on: its spawn is
+// accepted and its request lands, and no job record of it ever finishes.
 type slowPassRunner struct {
-	wait    string
-	running bool
+	spawns [][]string
 }
 
 func (r *slowPassRunner) Run(_ context.Context, command string, args []string, _, _ string) ([]byte, error) {
-	if command == "panewire" && len(args) > 0 && args[0] == "spawn" {
-		i := slices.Index(args, "--wait-timeout")
-		if i >= 0 && i+1 < len(args) {
-			r.wait = args[i+1]
-		}
-		r.running = true
-		return nil, reviewerWaitExit{}
+	if command != "panewire" || len(args) == 0 || args[0] != "spawn" {
+		return nil, nil
 	}
-	return nil, nil
+	if len(args) > 1 && args[1] == "status" {
+		return nil, nil
+	}
+	r.spawns = append(r.spawns, args)
+	label := ""
+	if i := slices.Index(args, "-l"); i >= 0 && i+1 < len(args) {
+		label = args[i+1]
+	}
+	return []byte("ACCEPTED job=" + label + " request=slow-request\n"), nil
 }
 
 func TestSlowReviewerDoesNotDelayNextRepo(t *testing.T) {
 	a := newParallelFixtureForRepo(t, 1, 1, "o/one")
 	b := newParallelFixtureForRepo(t, 1, 1, "o/two")
-	a.s.Config.Review.Timeout = "25m"
+	// A short pass budget: the slow reviewer's wait ends soon after it starts.
+	a.s.Config.Review.Timeout = "5s"
 	slow := &slowPassRunner{}
 	a.s.Runner = noMergeGitHistoryRunner{next: slow}
 	close(b.runner.release)
@@ -663,8 +671,8 @@ func TestSlowReviewerDoesNotDelayNextRepo(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if slow.wait != "30" || !slow.running {
-		t.Fatalf("wait=%q running=%v", slow.wait, slow.running)
+	if len(slow.spawns) != 1 || slices.Contains(slow.spawns[0], "--wait") || slices.Contains(slow.spawns[0], "--wait-timeout") {
+		t.Fatalf("spawns %v", slow.spawns)
 	}
 	if _, err := os.Stat(filepath.Join(a.s.Config.StateDir, a.repo.Name, "reviewer-jobs", "1-p1.json")); err != nil {
 		t.Fatalf("reviewer record: %v", err)

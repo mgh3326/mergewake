@@ -106,7 +106,7 @@ func TestReviewerLaneErrorLocalFileIgnored(t *testing.T) {
 func TestReviewerLaneErrorWithinBudgetStaysPending(t *testing.T) {
 	s, g, repo, runner, _, old := laneDown(t)
 	budgetPane(t, s, runner, old, "working")
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	err := s.Review(context.Background(), repo, 7, "", Options{})
 	if err != nil && !errors.Is(err, errPassPending) {
 		t.Fatal(err)

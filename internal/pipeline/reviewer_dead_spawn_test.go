@@ -320,7 +320,7 @@ func deferredDeadReplay(t *testing.T) (*Service, *fakeGH, config.Repo, *panewire
 // pendingFreshSpawn makes the next spawn's wait end early (exit 85), so the
 // fresh reviewer's record stays for the assertions.
 func pendingFreshSpawn(runner *panewireRunner) {
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 }
 
 // (a) The next run in the dead label's own second cannot reuse it: the kept
@@ -426,7 +426,7 @@ func TestReviewerDeadReplayDeferredKeepsReplacements(t *testing.T) {
 // exist and the quota waits that keep the request queued.
 func TestReviewerReplayThatMayLandKeepsRecord(t *testing.T) {
 	for name, exit := range map[string]int{
-		"wait timeout":       panewireWaitTimeout,
+		"wait timeout":       runningReviewer,
 		"brief unconfirmed":  76,
 		"lane unregistered":  82,
 		"quota wait":         86,

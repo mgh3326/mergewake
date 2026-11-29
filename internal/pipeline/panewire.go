@@ -63,7 +63,11 @@ const minReviewerWait = time.Second
 // for `mergewake review`, or a daemon that cannot read hk job records). A
 // reviewer that finishes within it is collected in the same run. With a
 // Revisit a pass never waits.
-const reviewerPassWait = 30 * time.Second
+var reviewerPassWait = 30 * time.Second
+
+// spawnStatusPoll is how often a synchronous pass reads `panewire spawn status`
+// for a request the hub has not landed yet: never more often than this.
+var spawnStatusPoll = 10 * time.Second
 
 // revisitMargin is added to a reviewer's deadline before its timer fires, so
 // the pass that decides lost-or-replace sees the record past review.timeout.
@@ -960,9 +964,10 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		}
 		var args []string
 		if resumed {
-			// Only --wait-timeout changes on a replay: --expires is part of the
-			// submission panewire fingerprints, so the recorded value stays.
-			args = withWaitTimeout(rj.Args, wait)
+			// A replay sends the recorded spawn again without the wait flags:
+			// --expires is part of the submission panewire fingerprints, so the
+			// recorded value stays.
+			args = withoutWaitFlags(rj.Args)
 		} else {
 			// The lost reviewers of this pass outlive the record they were replaced
 			// under: a fresh spawn after a refused or dead one still excludes their pools.
@@ -989,7 +994,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			if parent != "" {
 				args = append(args, "--builder-job", parent)
 			}
-			args = append(args, "--builder-family", panewireAuthorFamily(builderFamily), "--report", reportPath, "--host", cfg.Host, "--wait", "--wait-timeout", strconv.Itoa(int(wait.Seconds())), "--expires", reviewerExpires(expires))
+			args = append(args, "--builder-family", panewireAuthorFamily(builderFamily), "--report", reportPath, "--host", cfg.Host, "--expires", reviewerExpires(expires))
 			if cfg.Owner != "" {
 				args = append(args, "--owner", cfg.Owner)
 			}
@@ -1055,15 +1060,12 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			reviewerRecorded = true
 			args = rj.Args
 		}
-		// The recorded arguments keep --wait, so a run that waits replays the
-		// same request; an event-driven run places the reviewer and returns.
+		// A spawn only places the reviewer: an event-driven pass returns once it
+		// is placed, and a synchronous one waits for the reviewer below.
 		phases := daemon.PhasesOf(ctx)
 		var spawnTook time.Duration
 		defer func() { phases.Spawned(spawnTook) }()
 		launch := func(c context.Context, a []string) ([]byte, error) {
-			if async {
-				a = placeOnly(a)
-			}
 			began := phases.Now()
 			defer func() { spawnTook += phases.Now().Sub(began) }()
 			return panewireSpawnCompat.launch(c, s.Runner, cfg.Command, a)
@@ -1143,10 +1145,10 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			}
 			if !resumed {
 				headLatencyOf(ctx).spawnAccepted(plan.pass, phases.Now())
-				// A spawn whose wait returned proves the placement, and so does
-				// a receipt that names a pane and its host. An asynchronous
-				// spawn's call returns as soon as the hub accepted the request,
-				// which the hub can still refuse (hk 5005): that landing is
+				// A synchronous pass has seen its request land, and a receipt that
+				// names a pane and its host proves the placement too. An
+				// asynchronous spawn's call returns as soon as the hub accepted
+				// the request, which the hub can still refuse (hk 5005): that landing is
 				// seen on the resumed run, from the reviewer's hk record.
 				if _, placed := spawnPlacement(string(stdout)); placed || !async {
 					attemptOf(ctx).reviewerPlaced()
@@ -1154,6 +1156,8 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 				}
 			}
 		}
+		// A synchronous pass waits for its reviewer no longer than this budget.
+		waitEnd := time.Now().Add(wait)
 		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
 		stdout, e = place(runCtx, args)
 		tracing.Finish(runSpan)
@@ -1203,6 +1207,14 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			stdout, e = launch(runCtx, rj.Args)
 			tracing.Finish(runSpan)
 		}
+		var waited syncWait
+		if e == nil && !async {
+			waited, e = x.awaitSyncReviewer(ctx, plan, label, stdout, waitEnd)
+			stdout = waited.receipt
+			if waited.result != nil {
+				collected, remoteRecord = waited.result, &waited.rec
+			}
+		}
 		if e != nil {
 			code := exitStatus(e)
 			// A refused spec whose fallback checkout could not be made placed
@@ -1231,7 +1243,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			// A fresh spawn that ended before any pane exists left nothing to
 			// wait for: the pass lease is expired, so the next run starts the
 			// pass at once instead of waiting out the lease. An exit that may
-			// follow a placed pane, such as a timed-out wait, keeps the lease.
+			// follow a placed pane keeps the lease.
 			if reason, never := spawnNeverPlaced(code); never && !resumed && ctx.Err() == nil {
 				x.releaseLease(ctx, plan, leaseSHA, reason, "")
 			} else if unplaced && !resumed && ctx.Err() == nil {
@@ -1247,8 +1259,8 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 				}
 			}
 			// Every exit but the ones that end the request before any pane
-			// exists may leave a pane running in this checkout: a timed-out
-			// --wait is one such exit. Keep the checkout and name it in a
+			// exists may leave a pane running in this checkout: a spawn that
+			// failed after placing one is such an exit. Keep the checkout and name it in a
 			// receipt for a later cleanup, naming the node's worktree when the
 			// spawn held no local checkout. A refused spawn and a quota
 			// escalation started no pane, and a refused spec whose fallback
@@ -1260,31 +1272,28 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			if ctx.Err() != nil {
 				res, skipErr := skip("panewire reviewer deadline")
 				res.skips[len(res.skips)-1].withCause(e)
-				return res, errors.Join(fmt.Errorf("panewire reviewer %s: %w", label, errors.Join(e, ctx.Err())), skipErr)
+				// A wait that the context ended is that same error: it is not joined twice.
+				cause := e
+				if !errors.Is(e, ctx.Err()) {
+					cause = errors.Join(e, ctx.Err())
+				}
+				return res, errors.Join(fmt.Errorf("panewire reviewer %s: %w", label, cause), skipErr)
 			}
 			if unplaced {
 				res, skipErr := skip("panewire reviewer local checkout failed: %v", integrations.Detail(e))
 				res.skips[len(res.skips)-1].withCause(e)
 				return res, skipErr
 			}
-			// Only a wait that ended on its own deadline leaves the job
-			// pending: it may still run, so the record stays and the next run
-			// resumes it rather than spawning another reviewer. Every other
-			// exit failed the pass, a resumed pass included: the job it
-			// re-attached to produced no result.
-			if code == panewireWaitTimeout {
-				accepted()
-				if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-					return out, saveErr
-				}
-				if placement, ok := spawnPlacement(string(stdout)); ok {
-					x.auditReviewerSpawn(plan, rj.Label, placement.Host, checkoutModeOf(string(stdout)))
-				}
-				return out, fmt.Errorf("%w: panewire reviewer %s: the wait ended before the job finished (exit %d: %s); the next run resumes it", errPassPending, label, code, fleetevent.Redact(integrations.Detail(e)))
-			}
 			res, skipErr := skip("panewire spawn exit %d: %v", code, integrations.Detail(e))
 			res.skips[len(res.skips)-1].withCause(e)
 			return res, skipErr
+		}
+		// A synchronous wait that ran out before the request landed leaves the
+		// record and the checkout for the next run: the hub may still place it.
+		if !async && !waited.landed {
+			keepCheckout = true
+			x.keepUnfinishedCheckout(reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass}, "the reviewer request had not landed when the wait ended; the checkout may still run a pane")
+			return out, fmt.Errorf("%w: panewire reviewer %s: the request had not landed when the wait ended; the next run resumes it", errPassPending, label)
 		}
 		accepted()
 		if async {
@@ -1304,13 +1313,27 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			}
 			return out, x.pending(revisit, rj, "placed and running")
 		}
+		// A wait that ran out before the reviewer job finished leaves it pending:
+		// it may still run, so the record stays and the next run resumes it rather
+		// than spawning another reviewer.
+		if !waited.finished {
+			keepCheckout = true
+			x.keepUnfinishedCheckout(reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass}, "the wait ended before the reviewer job finished; the checkout may still run a pane")
+			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
+				return out, saveErr
+			}
+			if placement, ok := spawnPlacement(string(stdout)); ok {
+				x.auditReviewerSpawn(plan, rj.Label, placement.Host, checkoutModeOf(string(stdout)))
+			}
+			return out, fmt.Errorf("%w: panewire reviewer %s: the wait ended before the job finished; the next run resumes it", errPassPending, label)
+		}
 	}
-	// The spawn returned, so its wait finished, or a resumed job had already
-	// finished. Every outcome from here is terminal for this pass, and the
-	// checkout is released once the pane is gone. A timed-out wait returned
-	// above and never reaches this defer, because the pane may still be
-	// working. A resumed job read without a spawn has no confirmed placement,
-	// so its pane and checkout stay with a pending-cleanup receipt.
+	// The reviewer's record is finished, or a resumed job had already finished.
+	// Every outcome from here is terminal for this pass, and the checkout is
+	// released once the pane is gone. A wait that ran out returned above and
+	// never reaches this defer, because the pane may still be working. A
+	// resumed job read without a spawn has no confirmed placement, so its pane
+	// and checkout stay with a pending-cleanup receipt.
 	keepCheckout = false
 	placement, confirmed := spawnPlacement(string(stdout))
 	if confirmed {
@@ -1537,12 +1560,15 @@ const (
 	// that ended before it landed: cancelled or given up (panewire
 	// docs/hub-spawn-operations.md, "Request states a client reads").
 	panewireRequestEnded = 84
+	// panewireParked is what `panewire spawn status` answers for a request the
+	// hub parked: it is still open, and is read again.
+	panewireParked = 91
 )
 
 // spawnNeverPlaced names the panewire exits that come before any pane exists:
 // the role/seat refusal, the active-job refusal an old hub may still answer for
 // a reviewer, the quota gate timeout and the refusals of configuration,
-// placement, quota and auth. Any other exit, a timed-out --wait among them, may
+// placement, quota and auth. Any other exit may
 // follow a placed pane; so do panewireBriefUnconfirmed and
 // panewireLaneUnregistered, which keep the lease.
 func spawnNeverPlaced(code int) (string, bool) {
@@ -1671,6 +1697,118 @@ func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewer
 		code = exitStatus(err)
 	}
 	return code, fmt.Sprintf("request %s ended with exit %d", id, code), true
+}
+
+// syncWait is how far a synchronous pass got with the reviewer its spawn
+// accepted, when its wait budget ran out or the reviewer finished.
+type syncWait struct {
+	// receipt is the spawn's stdout. Once the request landed without a receipt
+	// that names its pane, it carries the placement hk names for the pane.
+	receipt []byte
+	// landed is set once the hub placed the reviewer.
+	landed bool
+	// finished is set once the reviewer's hk job record is terminal, or its
+	// host already holds the reviewer's result.
+	finished bool
+	// result and rec are set when the host the record names holds the result
+	// while the record is not terminal yet: the collection reads the result there.
+	result []byte
+	rec    integrations.JobRecord
+}
+
+// errSyncBudget is returned by pauseUntil once the synchronous wait's budget has
+// ended. It is not a failure: the pass leaves the reviewer for the next run.
+var errSyncBudget = errors.New("synchronous reviewer wait budget ended")
+
+// awaitSyncReviewer waits, within the budget until, for the reviewer a
+// synchronous spawn accepted. It makes read-only calls only: the hub's status of
+// the request, until the request landed (exit 0; the parked answer is read
+// again), then the reviewer's hk job record, until that is terminal. A status
+// read that is neither is returned as an error, which fails the pass as any
+// other spawn exit does.
+func (x *panewireExecutor) awaitSyncReviewer(ctx context.Context, plan *passPlan, label string, receipt []byte, until time.Time) (syncWait, error) {
+	w := syncWait{receipt: receipt}
+	if _, placed := spawnPlacement(string(receipt)); placed {
+		w.landed = true
+	} else {
+		m := spawnRequestID.FindSubmatch(receipt)
+		if m == nil {
+			return w, fmt.Errorf("panewire spawn for reviewer %s named no request to read", label)
+		}
+		for {
+			e := x.spawnStatusRead(ctx, string(m[1]))
+			if e == nil {
+				w.landed = true
+				break
+			}
+			if exitStatus(e) != panewireParked {
+				return w, fmt.Errorf("panewire spawn status %s: %w", m[1], e)
+			}
+			if err := pauseUntil(ctx, until, spawnStatusPoll); err != nil {
+				if errors.Is(err, errSyncBudget) {
+					return w, nil
+				}
+				return w, err
+			}
+		}
+	}
+	var named integrations.JobRecord
+	for {
+		rec, e := x.job(ctx, label)
+		if e == nil {
+			if rec.PaneID != "" {
+				named = rec
+			}
+			if terminalJob(rec.State) {
+				w.finished = true
+				break
+			}
+			if b, _ := x.completedHost(ctx, plan, rec, label); b != nil {
+				w.result, w.rec, w.finished = b, rec, true
+				break
+			}
+		}
+		if err := pauseUntil(ctx, until, findingsPoll); err != nil {
+			if errors.Is(err, errSyncBudget) {
+				break
+			}
+			return w, err
+		}
+	}
+	if _, placed := spawnPlacement(string(receipt)); !placed && named.PaneID != "" {
+		w.receipt = fmt.Appendf(nil, "OK pane=%s host=%s cwd=%s\n", named.PaneID, named.Host, named.Cwd)
+	}
+	return w, nil
+}
+
+// spawnStatusRead asks the hub where a spawn request stands. It returns nil once
+// the request landed (exit 0), and otherwise the command error, whose exit
+// status says how it stands.
+func (x *panewireExecutor) spawnStatusRead(ctx context.Context, request string) error {
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := x.s.Runner.Run(readCtx, x.s.Config.Review.Panewire.Command, []string{"spawn", "status", request, "--json"}, "", "")
+	return err
+}
+
+// pauseUntil waits d between two reads, never past until. It returns
+// errSyncBudget once until has passed, and the context's error if ctx ends first.
+func pauseUntil(ctx context.Context, until time.Time, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	left := time.Until(until)
+	if left <= 0 {
+		return errSyncBudget
+	}
+	t := time.NewTimer(min(d, left))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // replaceDeadSpawn answers a replayed request that deadSpawn ended, for which hk

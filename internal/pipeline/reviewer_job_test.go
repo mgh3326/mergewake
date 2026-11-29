@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,12 +19,12 @@ import (
 	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
-// interruptedReviewer runs a first review whose spawn wait ends early (panewire
-// exit 85) while the reviewer job stays claimed, and expires the pass lease so
-// the next run may take the pass again.
+// interruptedReviewer runs a first review whose synchronous wait ends while the
+// reviewer still runs, so the reviewer job stays claimed, and expires the pass
+// lease so the next run may take the pass again.
 func interruptedReviewer(t *testing.T) (*Service, *fakeGH, config.Repo, *panewireRunner, *clock) {
 	t.Helper()
-	runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 	s, g, r := panewireSetup(t, runner)
 	s.Config.Notifier.Lane = "desk"
 	c := &clock{t: time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)}
@@ -79,16 +78,6 @@ func auditRows(t *testing.T, s *Service, r config.Repo, command string) []map[st
 	return out
 }
 
-// withoutWait drops the --wait-timeout value, which a replay bounds by the
-// time left; every other argument must be the recorded one.
-func withoutWait(args []string) []string {
-	out := slices.Clone(args)
-	if i := slices.Index(out, "--wait-timeout"); i >= 0 {
-		out = slices.Delete(out, i, i+2)
-	}
-	return out
-}
-
 // (a) A wait cut short leaves the job claimed: the next run replays the
 // recorded spawn once, with the same label and arguments, and posts the
 // result once the job completes.
@@ -110,13 +99,11 @@ func TestReviewerJobResumeReplaysSpawn(t *testing.T) {
 	if arg(replay, "--author-family") != "anthropic" || slices.Contains(replay, "--builder-family") {
 		t.Fatalf("replayed spawn did not use the current family flag: %v", replay)
 	}
-	if !slices.Equal(withoutWait(first), withoutWait(replay)) || arg(replay, "-l") != arg(first, "-l") {
-		t.Fatalf("replay changed the spawn:\n%v\n%v", first, replay)
+	if slices.Contains(first, "--wait") || slices.Contains(first, "--wait-timeout") || slices.Contains(replay, "--wait") || slices.Contains(replay, "--wait-timeout") {
+		t.Fatalf("a spawn carried a wait flag: first %v, replay %v", first, replay)
 	}
-	was, _ := strconv.Atoi(arg(first, "--wait-timeout"))
-	now, err := strconv.Atoi(arg(replay, "--wait-timeout"))
-	if err != nil || now > was || now < 1 {
-		t.Fatalf("--wait-timeout %d then %q", was, arg(replay, "--wait-timeout"))
+	if !slices.Equal(first, replay) || arg(replay, "-l") != arg(first, "-l") {
+		t.Fatalf("replay changed the spawn:\n%v\n%v", first, replay)
 	}
 	if got := g.passes[shaA]; len(got) != 1 || got[0].Executor != "panewire" || got[0].Family != "openai" {
 		t.Fatalf("%+v", got)
@@ -155,7 +142,7 @@ func TestReviewerJobResumeBoundsBuilderFamily(t *testing.T) {
 			}
 			want := slices.Clone(first)
 			want[slices.Index(want, "--author-family")+1] = tc.want
-			if !slices.Equal(withoutWait(want), withoutWait(replay)) || arg(first, "-l") != arg(replay, "-l") {
+			if !slices.Equal(want, replay) || arg(first, "-l") != arg(replay, "-l") {
 				t.Fatalf("replay changed saved arguments beyond family and wait timeout:\nwant %v\ngot  %v", want, replay)
 			}
 		})
@@ -313,7 +300,7 @@ func TestReviewerJobActiveLeaseLive(t *testing.T) {
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(runner.spawns) != 2 || !slices.Equal(withoutWait(runner.spawns[0]), withoutWait(runner.spawns[1])) || g.claimCount != claims+1 || g.postCount != 1 {
+	if len(runner.spawns) != 2 || !slices.Equal(runner.spawns[0], runner.spawns[1]) || g.claimCount != claims+1 || g.postCount != 1 {
 		t.Fatalf("spawns=%v claims=%d posts=%d", runner.spawns, g.claimCount, g.postCount)
 	}
 }
@@ -428,17 +415,23 @@ func TestReviewerJobActiveLeaseDifferentCommit(t *testing.T) {
 	}
 }
 
+// A synchronous pass waits for its reviewer no longer than the pass wait
+// budget, then keeps the record for the next run; no spawn names a wait.
 func TestReviewerPassWaitIsBounded(t *testing.T) {
-	runner := &panewireRunner{exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{exits: []int{runningReviewer}}
 	s, _, r := panewireSetup(t, runner)
 	s.Config.Review.Timeout = "25m"
+	start := time.Now()
 	_ = s.Review(context.Background(), r, 7, "", Options{})
+	elapsed := time.Since(start)
 	if len(runner.spawns) != 1 {
 		t.Fatalf("spawns=%d", len(runner.spawns))
 	}
-	wait, err := strconv.Atoi(arg(runner.spawns[0], "--wait-timeout"))
-	if err != nil || wait > 90 {
-		t.Fatalf("wait=%d, want at most 90 seconds (err=%v)", wait, err)
+	if slices.Contains(runner.spawns[0], "--wait") || slices.Contains(runner.spawns[0], "--wait-timeout") {
+		t.Fatalf("spawn carried a wait flag: %v", runner.spawns[0])
+	}
+	if elapsed > reviewerPassWait+5*time.Second {
+		t.Fatalf("the pass waited %v, past its %v budget", elapsed, reviewerPassWait)
 	}
 	readReviewerJob(t, s, r, 1)
 }
@@ -475,7 +468,7 @@ func TestReviewerLiveLeaseRenewsAndExcludesOtherHost(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	ref := claimRef(7, shaA, 1)
 	s.Config.Review.Timeout = "1h"
-	runner.exits = []int{panewireWaitTimeout, panewireWaitTimeout}
+	runner.exits = []int{runningReviewer, runningReviewer}
 	for i := 0; i < 2; i++ {
 		c.t = c.t.Add(time.Minute)
 		g.leaseTimes[ref] = time.Now().Add(-30 * time.Minute)
@@ -518,7 +511,7 @@ func TestReviewerSecondLostResultDoesNotSpawnThird(t *testing.T) {
 		runner.sink.jobs[job.Label] = integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p1", OwnerLane: "owner"}
 	}
 	done(old)
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now()
 	c.t = c.t.Add(time.Second)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
@@ -550,7 +543,7 @@ func TestReviewerLeaseAcrossReplacementOutlivesOriginalTTL(t *testing.T) {
 	s.Config.Reap.Hub = config.ReapHub{URL: server.URL, TokenFile: token}
 	runner.sink.jobs[old.Label] = integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p1", OwnerLane: "owner"}
 	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
-	runner.exits = []int{panewireWaitTimeout, panewireWaitTimeout}
+	runner.exits = []int{runningReviewer, runningReviewer}
 	ref := claimRef(7, shaA, 1)
 	c.t = c.t.Add(4 * time.Second)
 	g.leaseTimes[ref] = time.Now().Add(-4 * time.Second)

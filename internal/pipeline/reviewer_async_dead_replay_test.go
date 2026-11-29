@@ -329,7 +329,7 @@ func TestAsyncUnendedRequestKeepsRecord(t *testing.T) {
 		"parked":            91,
 		"unresolved":        panewireDuplicateState,
 		"landing timeout":   panewireQuotaTimeout,
-		"unknown state":     panewireWaitTimeout,
+		"unknown state":     runningReviewer,
 		"unreadable read":   panewireConfigRefused,
 		"no status command": panewireUsage,
 	} {

@@ -12,7 +12,7 @@ import (
 // that moved. A fresh spawn of the pass on the current head must not carry them:
 // no pool is excluded and no replacement-pools row is audited for them.
 func TestStaleHeadReplacedReviewersAreNotCarried(t *testing.T) {
-	runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 	s, _, r := panewireSetup(t, runner)
 	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
 	stale := []replacedReviewer{{Label: "old-reviewer", Head: shaB, Pool: "devin"}}

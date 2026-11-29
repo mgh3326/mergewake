@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,10 +32,6 @@ const panewireCloseRefused = 5
 // panewireQuotaTimeout is panewire's quota gate deadline exit: the spawn waited
 // for quota and gave up before it placed a pane.
 const panewireQuotaTimeout = 124
-
-// panewireWaitTimeout is panewire's `spawn --wait` deadline exit: the job was
-// spawned and still runs.
-const panewireWaitTimeout = 85
 
 // reviewerJob ties one review pass of a PR head to the reviewer job it spawned,
 // so a later run resumes that job instead of spawning another under a new
@@ -418,21 +413,6 @@ func (x *panewireExecutor) deadLabel(pass int) (deadReviewerLabel, bool, error) 
 	return d, true, nil
 }
 
-// withWaitTimeout returns the recorded spawn arguments with --wait-timeout
-// bounded by wait; every other argument is unchanged, so the hub treats the
-// replay as the same spawn request and re-attaches a wait to its operation.
-func withWaitTimeout(args []string, wait time.Duration) []string {
-	out := slices.Clone(args)
-	if i := indexFlag(out, "--wait-timeout"); i >= 0 && i+1 < len(out) {
-		secs := int(wait.Seconds())
-		if recorded, e := strconv.Atoi(out[i+1]); e == nil && recorded < secs {
-			secs = recorded
-		}
-		out[i+1] = strconv.Itoa(secs)
-	}
-	return out
-}
-
 // reviewerExpires is the --expires value of a reviewer request that must not
 // outlive its pass: d rounded up to whole minutes, within panewire's 1m..24h.
 // A whole number of hours is written in hours, as panewire's examples do.
@@ -444,9 +424,10 @@ func reviewerExpires(d time.Duration) string {
 	return strconv.Itoa(mins) + "m"
 }
 
-// placeOnly returns args without --wait and --wait-timeout: the spawn
-// places the reviewer and returns.
-func placeOnly(args []string) []string {
+// withoutWaitFlags returns args without --wait and --wait-timeout. No spawn
+// carries them any more: a record written before that still names them, and
+// its replay sends the request without them, every other argument unchanged.
+func withoutWaitFlags(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		if isCheckoutFlag(args[i]) {

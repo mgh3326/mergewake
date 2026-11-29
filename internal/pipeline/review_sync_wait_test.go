@@ -1,0 +1,103 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/fsutil"
+	"github.com/mgh3326/mergewake/internal/integrations"
+)
+
+// A record written before the wait flags were dropped still names --wait and
+// --wait-timeout. Its replay sends the same request without them, and every
+// other argument is the recorded one.
+func TestReviewerSyncLegacyWaitRecordReplaysWithoutWaitFlags(t *testing.T) {
+	s, g, r, runner, c := interruptedReviewer(t)
+	rj := readReviewerJob(t, s, r, 1)
+	legacy := slices.Clone(rj.Args)
+	i := slices.Index(legacy, "--expires")
+	if i < 0 {
+		t.Fatalf("recorded spawn %v names no --expires", legacy)
+	}
+	rj.Args = slices.Insert(legacy, i, "--wait", "--wait-timeout", "120")
+	if err := fsutil.WriteJSON(s.reviewerJobPath(r.Name, 7, 1), rj); err != nil {
+		t.Fatalf("save the legacy record: %v", err)
+	}
+	c.t = c.t.Add(2 * time.Second)
+	runner.afterRun = func() {
+		runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: []byte(`{"findings":[]}`)}
+	}
+	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.spawns) != 2 || g.postCount != 1 {
+		t.Fatalf("spawns=%d posts=%d", len(runner.spawns), g.postCount)
+	}
+	first, replay := runner.spawns[0], runner.spawns[1]
+	if slices.Contains(replay, "--wait") || slices.Contains(replay, "--wait-timeout") {
+		t.Fatalf("the replay still names a wait: %v", replay)
+	}
+	if !slices.Equal(first, replay) {
+		t.Fatalf("the replay changed the recorded spawn:\n%v\n%v", first, replay)
+	}
+}
+
+// A synchronous pass whose reviewer still runs when its wait budget ends keeps
+// the reviewer's record and returns errPassPending. The next run resumes that
+// reviewer under its label and spawns no other.
+func TestReviewerSyncPendingKeepsRecordAndResumes(t *testing.T) {
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
+	s, g, r := panewireSetup(t, runner)
+	c := &clock{t: time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)}
+	s.Now = c.now
+	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
+	pass := func() error {
+		diff, _ := g.Diff(context.Background(), r.Name, 7)
+		x := &panewireExecutor{s: s, repo: r, pr: g.pull, diff: diff, authorFamily: "anthropic"}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		_, e := x.runPass(ctx, &passPlan{pass: 1, lens: "default"}, func() (string, bool, error) { return "lease", true, nil })
+		return e
+	}
+	if e := pass(); !errors.Is(e, errPassPending) {
+		t.Fatalf("first run: %v, want the reviewer left pending", e)
+	}
+	first := readReviewerJob(t, s, r, 1)
+	if len(runner.spawns) != 1 || first.Label != arg(runner.spawns[0], "-l") {
+		t.Fatalf("record %+v for spawns %v", first, runner.spawns)
+	}
+	// Still inside the review budget (review.timeout is 5s here), so the next run
+	// resumes the reviewer rather than replacing it as lost.
+	c.t = c.t.Add(2 * time.Second)
+	if e := pass(); !errors.Is(e, errPassPending) {
+		t.Fatalf("second run: %v, want the reviewer left pending", e)
+	}
+	for _, sp := range runner.spawns {
+		if arg(sp, "-l") != first.Label {
+			t.Fatalf("a second reviewer was spawned: %v", runner.spawns)
+		}
+	}
+	if got := readReviewerJob(t, s, r, 1); got.Label != first.Label {
+		t.Fatalf("record label %q, want %q", got.Label, first.Label)
+	}
+	if g.postCount != 0 {
+		t.Fatalf("posts=%d", g.postCount)
+	}
+}
+
+// A synchronous pass whose request status answers a terminal exit fails the
+// pass as any other spawn exit does, after one status read.
+func TestReviewerSyncStatusTerminalFailsPass(t *testing.T) {
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
+	s, g, r := panewireSetup(t, runner)
+	status := &spawnStatusReads{next: runner, exits: map[string]int{fakeRequestID: panewireRequestEnded}}
+	s.Runner = status
+	e := s.Review(context.Background(), r, 7, "", Options{})
+	assertPanewirePassFailed(t, s, g, r, runner, e, "panewire spawn exit 84")
+	if !slices.Equal(status.reads, []string{fakeRequestID}) {
+		t.Fatalf("status reads %v, want one read of the request", status.reads)
+	}
+}

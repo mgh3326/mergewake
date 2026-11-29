@@ -37,6 +37,14 @@ func (e panewireExit) ExitCode() int { return int(e) }
 // spawn instead uploads the findings to sink and announces them on the inbox.
 // A spawn whose wait saw its pane finish also publishes the findings as its
 // hk record's result, as `panewire done --result` does (hkResults), unless
+// runningReviewer is the spawn exit a test gives a fake spawn for a reviewer
+// that its request placed and that is still running when the synchronous wait
+// ends. The spawn answers with its accepted receipt and nothing finishes.
+const runningReviewer = 85
+
+// fakeRequestID is the request a fake spawn's accepted receipt names.
+const fakeRequestID = "7f3c0e2a-1d4b-4e8f-9a6c-2b5d7e1f8a90"
+
 // legacyOnly says the pane never ran it.
 type panewireRunner struct {
 	fakeRunner
@@ -52,12 +60,16 @@ type panewireRunner struct {
 	// and never ran `panewire done --result`: its hk record gets no result.
 	legacyOnly bool
 	// byLabel overrides findings for the pass whose reviewer label contains the key.
-	byLabel      map[string]string
-	family       string
-	noEvents     bool   // the pane ran on another host: no spawn events in the local job dir
-	placement    string // optional " placement=<base64url>" appended to the spawn's OK line
-	waitTimeout  bool   // the spawn ran its pane, then its --wait timed out (non-zero exit)
-	unplaced     bool   // the OK line names no placement receipt
+	byLabel     map[string]string
+	family      string
+	noEvents    bool   // the pane ran on another host: no spawn events in the local job dir
+	placement   string // optional " placement=<base64url>" appended to the spawn's OK line
+	waitTimeout bool   // the spawn ran its pane, then exited non-zero (a failed spawn)
+	// parked is how many `spawn status` reads answer parked (91) before the
+	// request lands; statusReads counts them all.
+	parked       int
+	statusReads  int
+	unplaced     bool   // the spawn is accepted, and its receipt names no placement
 	spawnOut     string // when set, the spawn's whole stdout (the hub coordinator's SPAWNED receipt)
 	quotaErr     error
 	usageErr     error
@@ -130,6 +142,15 @@ func (r *panewireRunner) run(ctx context.Context, command string, args []string,
 			return []byte(r.versionOutput), nil
 		}
 		return []byte(`{"capabilities":["owner_notify_v1"]}`), nil
+	}
+	if command == "panewire" && len(args) > 1 && args[0] == "spawn" && args[1] == "status" {
+		// A fake request lands on its first read unless the test parks it.
+		r.statusReads++
+		if r.parked > 0 {
+			r.parked--
+			return nil, panewireExit(panewireParked)
+		}
+		return nil, nil
 	}
 	if len(args) > 0 && (args[0] == "--recommend" || args[0] == "gate" || args[0] == "observe") {
 		r.quotaActions = append(r.quotaActions, slices.Clone(args))
@@ -233,10 +254,13 @@ func (r *panewireRunner) run(ctx context.Context, command string, args []string,
 			}
 			return nil, panewireExit(code)
 		}
+		running := false
 		if len(r.exits) > 0 {
 			code := r.exits[0]
 			r.exits = r.exits[1:]
-			if code != 0 {
+			if code == runningReviewer {
+				running = true
+			} else if code != 0 {
 				return nil, panewireExit(code)
 			}
 		}
@@ -247,9 +271,13 @@ func (r *panewireRunner) run(ctx context.Context, command string, args []string,
 				findings = v
 			}
 		}
-		// The pane ran `panewire done --result` once its wait saw it finish:
-		// a placed-only spawn or a timed-out wait has not finished yet.
-		if findings != "" && !r.legacyOnly && !r.waitTimeout && slices.Contains(args, "--wait") {
+		if running {
+			findings = ""
+		}
+		// The pane ran `panewire done --result` once its reviewer finished. A
+		// synchronous pass waits for that; an event-driven one returns once the
+		// reviewer is placed, so the pane has not finished for it.
+		if findings != "" && !r.legacyOnly && !r.waitTimeout && revisitOf(ctx) == nil {
 			hkResults.Store(job, findings)
 		}
 		switch {
@@ -282,13 +310,21 @@ func (r *panewireRunner) run(ctx context.Context, command string, args []string,
 		if r.waitTimeout {
 			return nil, panewireExit(1)
 		}
+		if running {
+			return []byte(acceptedReceipt(label, fakeRequestID)), nil
+		}
 		if r.spawnOut != "" {
 			return []byte(r.spawnOut), nil
+		}
+		// An unplaced spawn is only accepted: its receipt names no placement, and
+		// the placement is the one the reviewer's job record names.
+		if r.unplaced {
+			return []byte(acceptedReceipt(label, fakeRequestID)), nil
 		}
 		// By default the pane reports a remote placement, so the pass keeps
 		// the local checkout until the pane is gone.
 		placement := r.placement
-		if placement == "" && !r.unplaced {
+		if placement == "" {
 			placement = " placement=" + base64.RawURLEncoding.EncodeToString([]byte(`{"chosen_host":"node-a","pane_id":"p1"}`))
 		}
 		return []byte("OK pane=p1 model=seat-x label=l status=working landed=yes job=l quota_record=x/quota_pool" + placement + "\nwait job=l outcome=completed report= pane=p1\n"), nil
@@ -442,6 +478,11 @@ func panewireSetup(t *testing.T, runner *panewireRunner) (*Service, *fakeGH, con
 	grace := findingsGrace
 	findingsGrace = 0
 	t.Cleanup(func() { findingsGrace = grace })
+	// A synchronous pass waits a second at most for a reviewer that does not
+	// finish, and reads a parked request again at once.
+	passWait, statusPoll := reviewerPassWait, spawnStatusPoll
+	reviewerPassWait, spawnStatusPoll = time.Second, time.Millisecond
+	t.Cleanup(func() { reviewerPassWait, spawnStatusPoll = passWait, statusPoll })
 	s.Config.Review.Executor = "panewire"
 	dir := t.TempDir()
 	s.Config.Review.Panewire = config.PanewireReview{Command: "panewire", Workspace: "reviews", Host: "auto", Jobs: filepath.Join(dir, "jobs"), Checkouts: filepath.Join(dir, "checkouts")}
@@ -477,7 +518,9 @@ func TestPanewirePassPostsPaneFindings(t *testing.T) {
 			t.Fatalf("%s=%q in %v", flag, arg(sp, flag), sp)
 		}
 	}
-	if !slices.Contains(sp, "--wait") || arg(sp, "--wait-timeout") == "" || slices.Contains(sp, "--override-reason") {
+	// The spawn only places the reviewer: no wait flag is sent, and the pass
+	// waits for the reviewer through hk instead.
+	if slices.Contains(sp, "--wait") || slices.Contains(sp, "--wait-timeout") || slices.Contains(sp, "--override-reason") {
 		t.Fatal(sp)
 	}
 	checkout := arg(sp, "-c")
@@ -1155,7 +1198,8 @@ func TestPanewireLateAnnouncementIsNotAwaited(t *testing.T) {
 
 // A pane on this host that left only the local findings file, with a findings
 // lane configured and readable or not, produced no result: the file is not
-// read, the lane is not listed, and the pass fails with its record's reason.
+// read and the lane is not listed. The job record is the only signal, so with
+// none the pass waits its budget and leaves the reviewer for the next run.
 func TestPanewireLocalFindingsFileIsIgnored(t *testing.T) {
 	for name, inboxErr := range map[string]error{"no event": nil, "inbox down": errors.New("hub unavailable")} {
 		t.Run(name, func(t *testing.T) {
@@ -1168,8 +1212,9 @@ func TestPanewireLocalFindingsFileIsIgnored(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(s.Config.Review.Panewire.Jobs, label, "findings.json")); err != nil {
 				t.Fatalf("the pane wrote no local file: %v", err)
 			}
-			if !errors.Is(e, ErrReviewUnavailable) || !strings.Contains(e.Error(), "no findings: job record no job record") {
-				t.Fatalf("err=%v", e)
+			readReviewerJob(t, s, r, 1)
+			if e != nil {
+				t.Fatalf("err=%v, want the reviewer left pending", e)
 			}
 			if got := g.passes[shaA]; runner.headless != 0 || len(got) != 0 || g.postCount != 0 || runner.looks != 0 || len(runner.acks) != 0 {
 				t.Fatalf("headless=%d passes=%+v posts=%d looks=%d acks=%v", runner.headless, got, g.postCount, runner.looks, runner.acks)
@@ -1327,10 +1372,9 @@ func TestPanewireSkipFailsPassWithoutHeadless(t *testing.T) {
 		runner *panewireRunner
 		reason string
 	}{
-		"no task trailer":  {"Mergewake-Author-Family: openai\n", &panewireRunner{findings: `{"findings":[]}`}, "no Mergewake-Task trailer"},
-		"spawn refused":    {"", &panewireRunner{refuse: map[string]int{"reviewer": 70}}, "panewire spawn exit 70"},
-		"refused twice":    {"", &panewireRunner{refuse: map[string]int{"reviewer": panewireRefused, "implementer": panewireRefused}}, "panewire spawn exit 77"},
-		"no findings file": {"", &panewireRunner{}, "no findings: job record no job record"},
+		"no task trailer": {"Mergewake-Author-Family: openai\n", &panewireRunner{findings: `{"findings":[]}`}, "no Mergewake-Task trailer"},
+		"spawn refused":   {"", &panewireRunner{refuse: map[string]int{"reviewer": 70}}, "panewire spawn exit 70"},
+		"refused twice":   {"", &panewireRunner{refuse: map[string]int{"reviewer": panewireRefused, "implementer": panewireRefused}}, "panewire spawn exit 77"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, g, r := panewireSetup(t, tc.runner)
@@ -1440,10 +1484,10 @@ func TestPanewireNeedsNoQuotaTool(t *testing.T) {
 	}
 	// Without a working pane the pass fails with the pane's reason alone: the
 	// quota tool is never asked and no headless reviewer is tried.
-	runner = &panewireRunner{quotaErr: errors.New("scopefuel: not found")}
+	runner = &panewireRunner{quotaErr: errors.New("scopefuel: not found"), refuse: map[string]int{"reviewer": 70}}
 	s, g, r = panewireSetup(t, runner)
 	e := s.Review(context.Background(), r, 7, "", Options{})
-	if !errors.Is(e, ErrReviewUnavailable) || !strings.Contains(e.Error(), "panewire: no findings") || strings.Contains(e.Error(), "headless") || strings.Contains(e.Error(), "quota") || g.postCount != 0 || runner.quotaCalls != 0 || runner.headless != 0 {
+	if !errors.Is(e, ErrReviewUnavailable) || !strings.Contains(e.Error(), "panewire spawn exit 70") || strings.Contains(e.Error(), "headless") || strings.Contains(e.Error(), "quota") || g.postCount != 0 || runner.quotaCalls != 0 || runner.headless != 0 {
 		t.Fatal(e, g.postCount, runner.quotaCalls, runner.headless)
 	}
 }
@@ -1477,9 +1521,10 @@ func TestPanewirePassWithoutDeadlineUsesReviewTimeout(t *testing.T) {
 	if e != nil || out.executor != "panewire" || len(out.skips) != 0 || len(runner.spawns) != 1 {
 		t.Fatalf("%+v %v %v", out, e, runner.spawns)
 	}
-	// Without a reviewer-finished event each pass waits at most 30 seconds.
-	if w := arg(runner.spawns[0], "--wait-timeout"); w != "30" {
-		t.Fatalf("--wait-timeout %s", w)
+	// Without a reviewer-finished event the pass waits, through hk, for the
+	// reviewer's record: no spawn names a wait.
+	if slices.Contains(runner.spawns[0], "--wait") || slices.Contains(runner.spawns[0], "--wait-timeout") {
+		t.Fatalf("spawn names a wait: %v", runner.spawns[0])
 	}
 }
 
@@ -1511,9 +1556,10 @@ func TestPanewireFailedCheckoutKeepsUnprovenBranch(t *testing.T) {
 }
 
 // The W4 rule decides what a finished reviewer pane's hk record means:
-// completed with a result uses it; a pending or missing record and an
-// unreadable hk fail the pass after the bounded poll;
-// escalated and lost fail it immediately and the skip keeps the state.
+// completed with a result uses it; escalated and lost fail the pass at once,
+// and the skip keeps the state. A record that is not finished (pending or
+// missing, or hk unreadable) is polled through the synchronous wait; when that
+// budget ends the reviewer stays pending for the next run, with its record kept.
 func TestPanewireJobRecordResultW4(t *testing.T) {
 	findings := `{"findings":[{"path":"tool","line":1,"body":"A concrete bug","severity":"high"}]}`
 	for name, tc := range map[string]struct {
@@ -1522,33 +1568,41 @@ func TestPanewireJobRecordResultW4(t *testing.T) {
 		result   string
 		executor string // "panewire" when the pane produced the pass, "" when it failed
 		reason   string
+		pending  bool // the pass is left pending with its record kept
 		polled   bool // the record was asked for more than once
 	}{
 		"completed with result": {record: &integrations.JobRecord{State: "completed", Family: "google", Result: json.RawMessage(findings)}, executor: "panewire"},
 		"refusal in the result": {record: &integrations.JobRecord{State: "completed", Result: json.RawMessage(`{"refused":"HEAD is 1234567"}`)}, reason: "refused: HEAD is 1234567"},
 		"escalated":             {record: &integrations.JobRecord{State: "escalated"}, reason: "reviewer job record escalated"},
 		"lost":                  {record: &integrations.JobRecord{State: "lost"}, reason: "reviewer job record lost"},
-		"still spawned":         {record: &integrations.JobRecord{State: "spawned"}, reason: "job record state spawned", polled: true},
-		"no record":             {reason: "no job record", polled: true},
-		"hk unreadable":         {jobErr: errors.New("connection refused"), reason: "hk-unavailable", polled: true},
+		"still spawned":         {record: &integrations.JobRecord{State: "spawned"}, pending: true, polled: true},
+		"no record":             {pending: true, polled: true},
+		"hk unreadable":         {jobErr: errors.New("connection refused"), pending: true, polled: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runner := &panewireRunner{family: "openai"}
 			s, g, r := panewireSetup(t, runner)
-			findingsGrace, findingsPoll = 30*time.Millisecond, time.Millisecond
+			findingsPoll = time.Millisecond
 			if tc.record != nil {
 				runner.sink.missing = tc.record
 			}
 			runner.sink.jobErr = tc.jobErr
 			e := s.Review(context.Background(), r, 7, "", Options{})
 			got := g.passes[shaA]
-			if tc.executor == "panewire" {
+			switch {
+			case tc.executor == "panewire":
 				if e != nil || len(got) != 1 || got[0].Executor != "panewire" || got[0].Family != "google" || runner.headless != 0 {
 					t.Fatalf("err=%v %+v headless=%d", e, got, runner.headless)
 				}
 				return
+			case tc.pending:
+				if e != nil || len(got) != 0 || g.postCount != 0 || runner.headless != 0 {
+					t.Fatalf("err=%v passes=%+v posts=%d headless=%d, want the reviewer left pending", e, got, g.postCount, runner.headless)
+				}
+				readReviewerJob(t, s, r, 1)
+			default:
+				assertPanewirePassFailed(t, s, g, r, runner, e, tc.reason)
 			}
-			assertPanewirePassFailed(t, s, g, r, runner, e, tc.reason)
 			reads := 0
 			for _, id := range runner.sink.gets {
 				if id != "author-job" {

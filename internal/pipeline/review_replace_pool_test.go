@@ -137,7 +137,9 @@ func TestReplacementPoolSurvivesADroppedRecord(t *testing.T) {
 // is placed once more without it, and the record keeps what is now sent.
 func TestResumedReplacementNoCandidateRetriesWithoutExclusion(t *testing.T) {
 	s, g, r, runner, _ := lostReviewerSetup(t, integrations.JobRecord{State: "claimed", OwnerLane: "owner", Pool: "devin"})
-	runner.exits = []int{panewireWaitTimeout}
+	// The replacement is still running in this run: its record is not finished.
+	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
+	runner.exits = []int{runningReviewer}
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}

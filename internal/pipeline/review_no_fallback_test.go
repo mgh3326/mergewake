@@ -19,8 +19,8 @@ import (
 // pass its reviewer pane did not produce fails the run, and nothing runs
 // headless (hk 2882).
 
-// paneDeadlineRunner is a panewireRunner whose spawn waits on its pane until the
-// review deadline, then exits non-zero as a timed-out --wait does.
+// paneDeadlineRunner is a panewireRunner whose spawn does not return before the
+// review deadline, then exits non-zero.
 type paneDeadlineRunner struct{ *panewireRunner }
 
 func (r paneDeadlineRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
@@ -108,15 +108,14 @@ func TestPanewireSpawnExit70RunsNoHeadless(t *testing.T) {
 	}
 }
 
-// (b) No findings and a pane refusal fail the pass the same way; a spawn cut
-// off by the review deadline keeps its review_deadline event. None runs
-// headless.
+// (b) A pane refusal fails the pass the same way. None runs headless. A pane
+// that finishes with no record is left pending for the next run (see
+// TestPanewireJobRecordResultW4), so it is not a failure here.
 func TestPanewireSkipsRunNoHeadless(t *testing.T) {
 	for name, tc := range map[string]struct {
 		runner *panewireRunner
 		reason string
 	}{
-		"no findings":  {&panewireRunner{family: "openai"}, "no findings"},
 		"pane refusal": {&panewireRunner{family: "openai", findings: `{"refused":"HEAD is 1234567, expected ` + shaA + `"}`}, "refused: HEAD is 1234567"},
 	} {
 		t.Run(name, func(t *testing.T) {

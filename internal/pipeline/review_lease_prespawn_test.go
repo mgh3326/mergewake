@@ -132,7 +132,7 @@ func TestLeaseKeptOnPaneMayExistExits(t *testing.T) {
 // (f) A resumed pass (its record exists) that skips before the spawn keeps the
 // lease it took again.
 func TestLeaseKeptOnResumedPrespawnSkip(t *testing.T) {
-	runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 	s, g, r := panewireSetup(t, runner)
 	s.Config.Notifier.Lane = "desk"
 	runner.sink.missing = &integrations.JobRecord{State: "claimed"}

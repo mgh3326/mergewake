@@ -84,7 +84,7 @@ func TestPanewireResumedReplayKeepsRecordedExpires(t *testing.T) {
 	if got := arg(replay, "--expires"); got != firstExpires {
 		t.Fatalf("replay --expires=%q, want the recorded %q: %v", got, firstExpires, replay)
 	}
-	if !slices.Equal(withoutWait(replay), withoutWait(first)) {
+	if !slices.Equal(replay, first) {
 		t.Fatalf("replay changed recorded args beyond --wait-timeout:\n%v\n%v", first, replay)
 	}
 }

@@ -30,7 +30,7 @@ func lostOverdueReviewer(t *testing.T) (*Service, *fakeGH, *panewireRunner, conf
 	budgetPane(t, s, runner, old, "working")
 	// The replacement is spawned in this run and stays pending, as its pane
 	// has not finished; the first reviewer's pane is the one that timed out.
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	pastBudget(g, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
@@ -170,10 +170,10 @@ func TestLateResultCollectsFinishedPaneLoss(t *testing.T) {
 	hub.agents["panes"] = []any{}
 	hub.agents["agents"] = []any{}
 	hub.mu.Unlock()
-	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
+	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
 	// The replacement is spawned in this run and stays pending, as its pane
 	// has not finished; the first reviewer's pane is the one that vanished.
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	pastBudget(g, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
