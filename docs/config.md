@@ -857,8 +857,11 @@ With `executor: panewire` each missing pass is first offered to a reviewer pane:
    `panewire spawn (-c <checkout> | --checkout-origin <origin>
    --checkout-commit <sha> --checkout-ref <ref>) -m auto -p <brief> -l
    mwr-<pr>-<sha7>-p<pass>-<unix> --t <T> --task <task> [--builder-job <author job>] --builder-family <family from the author's job record, else inferred> --role
-   reviewer --report <jobs>/<label>/report.md [--exclude-host <hosts>] [--exclude-pool <pools>] --wait
-   --wait-timeout <rest of review.timeout>`. panewire picks host and model and,
+   reviewer --report <jobs>/<label>/report.md [--exclude-host <hosts>] [--exclude-pool <pools>]`.
+   The spawn carries no wait flag. A synchronous pass reads the request with
+   `panewire spawn status <request> --json` until it lands, then reads the
+   reviewer's job record until it finishes, within the pass's wait budget; an
+   event-driven pass returns once the reviewer is placed. panewire picks host and model and,
    for the reviewer role, excludes the author job's family; on another host it
    clones the repo under `$HOME/work` and adds a worktree detached at the same
    head, fetched as the ref the spawn named. Exit 77 (no admitted seat outside that family) retries
@@ -2545,7 +2548,7 @@ supply the diff.
 threshold. Failed attempts back off exponentially and persist per PR head in
 `<state_dir>/<repo>/review-retry-<pr>.json`. The defaults are `1m`, `30m`, and
 `3` failures. A new head resets the counter, and so does a reviewer that really
-lands: a synchronous spawn whose wait returned or timed out on a placed pane, a
+lands: a synchronous spawn whose request `panewire spawn status` reports landed, a
 spawn receipt naming a pane and its host, or an hk job record for its label.
 An asynchronous spawn's `ACCEPTED` receipt alone is no landing, so a request the
 hub accepts and then refuses keeps counting toward the threshold. At the
@@ -2825,8 +2828,10 @@ review:
 
 The single binary supplies both spawn and inbox calls. Spawn needs the fleet
 hosts config (`FLEET_HOSTS_CONFIG`) with its hub operator credential. The default
-CLI returns ACCEPTED after a durable reservation; mergewake keeps `--wait`,
-which observes spawn completion and then the existing job completion contract.
+CLI returns ACCEPTED after a durable reservation; mergewake sends no `--wait`.
+A synchronous pass reads `panewire spawn status` until the request lands, then
+reads the job record until the reviewer completes, under the existing job
+completion contract.
 A reconciling attempt is never retried on another host.
 
 In a PR’s `Operator decisions` section, cite `hk:doc decision/...` on each decision line to have it verified against hk and treated as settled product scope. A trailing `.` or `/` after the cited key is not part of the key: it is sentence punctuation, so a citation at the end of a sentence still verifies, while an inner `.` stays in the key. Unverified claims do not suppress findings. A verified decision also shows the start of its hk document, up to 600 bytes, so the reviewer can compare it with the PR’s lines. When the context budget is full, the excerpt is shortened or omitted, and the review says so.

@@ -39,7 +39,7 @@ func TestResumedReviewerWaitTimeoutStaysPending(t *testing.T) {
 	s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1m", Maximum: "30m", Failures: 3}
 	c.t = c.t.Add(2 * time.Second)
 	runner.sink.missing = &integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p1"}
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	if err := s.RetryReview(context.Background(), r, g.pull, Options{}); !errors.Is(err, ErrReviewPending) {
 		t.Fatalf("err=%v, want ErrReviewPending", err)
 	}
@@ -60,7 +60,7 @@ func TestFreshReviewerExitClassesUnchanged(t *testing.T) {
 		pending bool
 	}{
 		"non-timeout": {exits: []int{1}},
-		"wait":        {exits: []int{panewireWaitTimeout}, pending: true},
+		"wait":        {exits: []int{runningReviewer}, pending: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runner := &panewireRunner{family: "openai", exits: tc.exits}

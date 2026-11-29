@@ -121,7 +121,7 @@ func TestLeaseReleaseSkipsRenewedLease(t *testing.T) {
 // (d) A wait that timed out after the spawn was accepted may still land a
 // pane: the lease stays.
 func TestLeaseReleaseKeepsLeaseOnWaitTimeout(t *testing.T) {
-	runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 	s, g, r := panewireSetup(t, runner)
 	s.Config.Notifier.Lane = "desk"
 	runner.sink.missing = &integrations.JobRecord{State: "claimed"}

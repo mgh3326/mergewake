@@ -30,7 +30,7 @@ func reviewReceipts(t *testing.T, s *Service, r config.Repo) []reapReceipt {
 // (hk 4815).
 func TestSpecPlacedSpawnWithoutPaneResultIsReaped(t *testing.T) {
 	freshReviewerSpecs(t)
-	runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 	s, g, r := panewireSetup(t, runner)
 	reviewOrigin(runner, r.Root, "git@github.com:example/project.git")
 	// A wait that ended on its own deadline is pending, not failed: the job may

@@ -105,7 +105,7 @@ func TestRetryQuotaStopWaitsForResetWithoutFailure(t *testing.T) {
 	c.t = reset
 	runner.noCandidateAlways = false
 	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err != nil && !errors.Is(err, ErrReviewPending) {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestRetryQuotaStopSurvivesRestart(t *testing.T) {
 	c.t = reset
 	runner.noCandidateAlways = false
 	runner.sink.missing = &integrations.JobRecord{State: "claimed"}
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	err := restarted.RetryReview(context.Background(), r, g.pull, Options{})
 	if (err != nil && !errors.Is(err, ErrReviewPending)) || len(runner.spawns) != 4 {
 		t.Fatalf("restarted at the reset: err=%v spawns=%d", err, len(runner.spawns))
@@ -254,7 +254,7 @@ func TestRetryPlacedReviewerResetsState(t *testing.T) {
 		s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1m", Maximum: "30m", Failures: 3}
 		old := readReviewerJob(t, s, r, 1)
 		budgetPane(t, s, runner, old, "done")
-		runner.exits = []int{panewireWaitTimeout}
+		runner.exits = []int{runningReviewer}
 		pastBudget(g, c)
 		if err := fsutil.WriteJSON(filepath.Join(s.state(r.Name), "review-retry-7.json"), stale(c, shaA)); err != nil {
 			t.Fatal(err)
@@ -268,7 +268,7 @@ func TestRetryPlacedReviewerResetsState(t *testing.T) {
 		check(t, s, r)
 	})
 	t.Run("expired lease, no record", func(t *testing.T) {
-		runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+		runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 		s, g, r := panewireSetup(t, runner)
 		c := &clock{t: time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)}
 		s.Now = c.now
@@ -374,7 +374,7 @@ func decodedQuotaRecord() (tc struct {
 func TestRetrySecondLossIsCollectionFailure(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1m", Maximum: "30m", Failures: 1}
-	runner.exits = []int{panewireWaitTimeout}
+	runner.exits = []int{runningReviewer}
 	budgetPane(t, s, runner, readReviewerJob(t, s, r, 1), "done")
 	pastBudget(g, c)
 	if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err != nil && !errors.Is(err, ErrReviewPending) {

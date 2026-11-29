@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"testing"
 
@@ -43,8 +42,10 @@ func TestReviewMakesNoFindingsInboxCall(t *testing.T) {
 			rec := &inboxArgvRecorder{panewireRunner: runner}
 			s.Runner = rec
 			e := s.Review(context.Background(), r, 7, "", Options{})
-			if !errors.Is(e, ErrReviewUnavailable) || g.postCount != 0 {
-				t.Fatalf("err=%v posts=%d", e, g.postCount)
+			// The reviewer's record is the only signal: none arrives, so the pass is
+			// left pending. Nothing is posted and no lane is read for it.
+			if e != nil || g.postCount != 0 {
+				t.Fatalf("err=%v posts=%d, want the reviewer left pending", e, g.postCount)
 			}
 			if len(runner.inbox) == 0 {
 				t.Fatal("the pane announced nothing on the lane")

@@ -86,7 +86,7 @@ func TestReviewPassFlagSurvivesResumedReplay(t *testing.T) {
 		t.Fatalf("no replay: %d spawns", len(runner.spawns))
 	}
 	replay := runner.spawns[1]
-	if role, pass := roleAndPass(replay); role != "reviewer" || pass != "1" || !slices.Equal(withoutWait(replay), withoutWait(first)) {
+	if role, pass := roleAndPass(replay); role != "reviewer" || pass != "1" || !slices.Equal(replay, first) {
 		t.Fatalf("replay changed the argv:\n%v\n%v", first, replay)
 	}
 }

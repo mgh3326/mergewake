@@ -13,23 +13,10 @@ import (
 	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
-// longReviewerRunner is a panewire whose reviewer runs until released: a spawn
-// that waits (--wait) does not return before then, one that only places the
-// reviewer returns at once.
+// longReviewerRunner is a panewire whose reviewer runs on: a spawn returns once
+// the reviewer is placed, and nothing finishes the reviewer until the test does.
 type longReviewerRunner struct {
 	*panewireRunner
-	release chan struct{}
-}
-
-func (r *longReviewerRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
-	if command == "panewire" && len(args) > 0 && args[0] == "spawn" && slices.Contains(args, "--wait") {
-		select {
-		case <-r.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return r.panewireRunner.Run(ctx, command, args, input, dir)
 }
 
 // revisits records what the pass asked the queue for.
@@ -62,8 +49,7 @@ func asyncReview(t *testing.T) *asyncFixture {
 	t.Helper()
 	inner := &panewireRunner{family: "openai"}
 	s, g, r := panewireSetup(t, inner)
-	runner := &longReviewerRunner{panewireRunner: inner, release: make(chan struct{})}
-	t.Cleanup(func() { close(runner.release) })
+	runner := &longReviewerRunner{panewireRunner: inner}
 	s.Runner = runner
 	s.Config.Notifier.Lane = "desk"
 	s.Config.Review.Timeout = "25m"
@@ -105,7 +91,7 @@ func TestAsyncSpawnReturnsPendingAtOnce(t *testing.T) {
 		t.Fatalf("spawns %v", f.runner.spawns)
 	}
 	rj := readReviewerJob(t, f.s, f.r, 1)
-	if rj.Label != arg(f.runner.spawns[0], "-l") || !slices.Contains(rj.Args, "--wait") || !strings.Contains(rj.Spawned, "OK pane=p1") {
+	if rj.Label != arg(f.runner.spawns[0], "-l") || slices.Contains(rj.Args, "--wait") || !strings.Contains(rj.Spawned, "OK pane=p1") {
 		t.Fatalf("record %+v", rj)
 	}
 	if f.g.postCount != 0 || f.g.refs[doneRef(7, shaA)] {
@@ -194,7 +180,7 @@ func TestWithoutRevisitBoundedWaitCollectsInSameRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	sp := inner.spawns[0]
-	if !slices.Contains(sp, "--wait") || arg(sp, "--wait-timeout") != "30" || len(inner.spawns) != 1 || g.postCount != 1 || !g.refs[doneRef(7, shaA)] {
+	if slices.Contains(sp, "--wait") || slices.Contains(sp, "--wait-timeout") || len(inner.spawns) != 1 || g.postCount != 1 || !g.refs[doneRef(7, shaA)] {
 		t.Fatalf("spawns=%v posts=%d", inner.spawns, g.postCount)
 	}
 	reviewerJobGone(t, s, r, 1)
@@ -235,7 +221,7 @@ func TestAsyncResumedWithoutJobReplaysSpawnWithoutWaiting(t *testing.T) {
 	if err := f.review(t); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.runner.spawns) != 2 || slices.Contains(f.runner.spawns[1], "--wait") || arg(f.runner.spawns[1], "-l") != arg(f.runner.spawns[0], "-l") {
+	if len(f.runner.spawns) != 2 || slices.Contains(f.runner.spawns[1], "--wait") || slices.Contains(f.runner.spawns[1], "--wait-timeout") || arg(f.runner.spawns[1], "-l") != arg(f.runner.spawns[0], "-l") {
 		t.Fatalf("spawns %v", f.runner.spawns)
 	}
 }

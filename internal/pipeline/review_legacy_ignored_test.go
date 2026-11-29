@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -243,18 +242,20 @@ func TestLegacyIgnoredCompletedNoResultFresh(t *testing.T) {
 // are not read, and the pass is a skip, not a lost result.
 func TestLegacyIgnoredRecordOutcome(t *testing.T) {
 	for _, source := range legacySources {
+		// None of these records is finished, so the synchronous wait ends with
+		// the reviewer pending and its record kept. A host the record names is
+		// read while the wait runs, and no legacy source is read at any point.
 		for name, tc := range map[string]struct {
 			record *integrations.JobRecord
 			jobErr error
 			noJob  bool
-			reason string
 			node   bool // the record names a host, which is read
 		}{
-			"no record":                   {reason: "no job record"},
-			"hk unreadable":               {jobErr: errors.New("hk: HTTP 502 bad gateway"), reason: "hk-unavailable"},
-			"sink without job records":    {noJob: true, reason: "hk-unavailable"},
-			"not terminal":                {record: &integrations.JobRecord{State: "claimed"}, reason: "job record state claimed"},
-			"not terminal, host has none": {record: &integrations.JobRecord{State: "claimed", Host: "local"}, reason: "job record state claimed", node: true},
+			"no record":                   {},
+			"hk unreadable":               {jobErr: errors.New("hk: HTTP 502 bad gateway")},
+			"sink without job records":    {noJob: true},
+			"not terminal":                {record: &integrations.JobRecord{State: "claimed"}},
+			"not terminal, host has none": {record: &integrations.JobRecord{State: "claimed", Host: "local"}, node: true},
 		} {
 			t.Run(source+"/"+name, func(t *testing.T) {
 				runner := legacyPane(source)
@@ -265,15 +266,15 @@ func TestLegacyIgnoredRecordOutcome(t *testing.T) {
 				if tc.noJob {
 					s.Sink = &noJobSink{files: runner.sink}
 				}
-				e := s.Review(context.Background(), r, 7, "", Options{})
-				if !errors.Is(e, ErrReviewUnavailable) || !strings.Contains(e.Error(), "no findings: job record "+tc.reason) {
-					t.Fatalf("err=%v, want the %q skip", e, tc.reason)
+				if e := s.Review(context.Background(), r, 7, "", Options{}); e != nil {
+					t.Fatalf("err=%v, want the reviewer left pending", e)
 				}
+				readReviewerJob(t, s, r, 1)
 				noLegacyRead(t, s, r, runner, g)
 				if g.postCount != 0 || g.refs[doneRef(7, shaA)] || len(auditRows(t, s, r, "review-result-lost")) != 0 {
 					t.Fatalf("posts=%d lost rows=%v", g.postCount, auditRows(t, s, r, "review-result-lost"))
 				}
-				if reads := len(runner.nodeReads); (reads == 1) != tc.node || reads > 1 {
+				if reads := len(runner.nodeReads); (reads > 0) != tc.node {
 					t.Fatalf("node reads=%v", runner.nodeReads)
 				}
 			})
@@ -341,7 +342,9 @@ func (r cancelOnNodeRead) Run(ctx context.Context, command string, args []string
 // returns the cancellation: the reviewer record stays for the next run, and
 // nothing is lost, replaced, noticed or posted.
 func TestNodeReadCancelledKeepsTheReviewer(t *testing.T) {
-	for name, state := range map[string]string{"completed without a result": "completed", "not terminal": "claimed"} {
+	// A record that is not terminal is waited for, not read, so only a completed
+	// record without a result reaches the node read the cancellation interrupts.
+	for name, state := range map[string]string{"completed without a result": "completed"} {
 		t.Run(name, func(t *testing.T) {
 			runner := &panewireRunner{family: "openai"}
 			s, g, r := panewireSetup(t, runner)
@@ -364,10 +367,10 @@ func TestNodeReadCancelledKeepsTheReviewer(t *testing.T) {
 	}
 }
 
-// The same legacy-only pane keeps the two failure classes apart: with its
-// record completed without a result the result is lost, a collection failure
-// that backs off without counting; with its record still claimed the review
-// is missing, a counted failure that escalates.
+// The same legacy-only pane keeps the outcomes apart: with its record completed
+// without a result the result is lost, a collection failure that backs off
+// without counting; with its record still claimed the reviewer is pending, and
+// nothing is counted until the record says otherwise.
 func TestLegacyIgnoredRetryClasses(t *testing.T) {
 	for state, lostClass := range map[string]bool{"completed": true, "claimed": false} {
 		t.Run(state, func(t *testing.T) {
@@ -379,8 +382,12 @@ func TestLegacyIgnoredRetryClasses(t *testing.T) {
 			s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1m", Maximum: "8m", Failures: 1}
 			runner.sink.missing = &integrations.JobRecord{State: state}
 			expireLease(g)
-			if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err == nil {
+			err := s.RetryReview(context.Background(), r, g.pull, Options{})
+			if lostClass && err == nil {
 				t.Fatal("want a review failure")
+			}
+			if !lostClass && !errors.Is(err, ErrReviewPending) {
+				t.Fatalf("a claimed record leaves the reviewer pending, not failed: %v", err)
 			}
 			noLegacyRead(t, s, r, runner, g)
 			st := retryStateOf(t, s, r)
@@ -393,7 +400,9 @@ func TestLegacyIgnoredRetryClasses(t *testing.T) {
 				}
 				return
 			}
-			if st.Failures != 1 || !st.Escalated || lost != 0 || failed != 1 || lostRows != 0 {
+			// Pending is not a failure: nothing is counted, and the record waits.
+			readReviewerJob(t, s, r, 1)
+			if st.Failures != 0 || st.Escalated || lost != 0 || failed != 0 || lostRows != 0 {
 				t.Fatalf("state=%+v lost=%d failed=%d rows=%d", st, lost, failed, lostRows)
 			}
 		})

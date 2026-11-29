@@ -356,7 +356,7 @@ func docPuts(hk *hktest.Server) int {
 // and keeps -p hk:doc/review/<label> byte for byte.
 func TestReviewBriefDocResumedReplayKeepsRecordedArgs(t *testing.T) {
 	hk := hktest.New(t)
-	runner := &panewireRunner{family: "openai", exits: []int{panewireWaitTimeout}}
+	runner := &panewireRunner{family: "openai", exits: []int{runningReviewer}}
 	s, g, r := briefDocSetup(t, runner, hk)
 	s.Config.Notifier.Lane = "desk"
 	c := &clock{t: time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)}
@@ -389,7 +389,7 @@ func TestReviewBriefDocResumedReplayKeepsRecordedArgs(t *testing.T) {
 		t.Fatalf("spawns=%d posts=%d", len(runner.spawns), g.postCount)
 	}
 	replay := runner.spawns[1]
-	if !slices.Equal(withoutWait(first), withoutWait(replay)) {
+	if !slices.Equal(first, replay) {
 		t.Fatalf("replay changed the spawn:\n%v\n%v", first, replay)
 	}
 	if docPuts(hk) != 1 || hk.Documents()["review/"+label] != stored {

@@ -102,7 +102,7 @@ Two more fields sit inside those phases and are not added to the sum:
 
 | Field | What it covers |
 | --- | --- |
-| `spawn_ms` | The longest time one review pass spent in its panewire spawn calls, in `review_ms`. A daemon that cannot read hk job records waits for the reviewer in that call, up to 30 seconds, so it reads as that wait. |
+| `spawn_ms` | The longest time one review pass spent in its panewire spawn calls, in `review_ms`. A synchronous pass (`mergewake review`, or a daemon that cannot read hk job records) waits for the reviewer after its spawn calls, up to 30 seconds, so that wait is not in this figure. |
 | `gate_ms` | The merge gate, in `settle_ms`. A land that merges runs it twice. |
 
 `settling` is present only when an evaluation held something back while
