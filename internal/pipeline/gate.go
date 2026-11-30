@@ -576,6 +576,12 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		v.BaseChangesDropped = dropped
 		v.Reasons = append(v.Reasons, "base_change_dropped:"+strconv.Itoa(len(dropped)))
 	}
+	// A fresh path merges only from a head that contains the base read here.
+	// mergePinned reads the base under the merge lock and gates again, so a
+	// base that moved after this check still holds the PR.
+	if glob, ok := p.FreshPathGlob(files); ok && !fresh {
+		v.Reasons = append(v.Reasons, freshPathReason+glob)
+	}
 	if conflicting(pr) {
 		v.Reasons = append(v.Reasons, "conflict")
 	}
