@@ -302,7 +302,15 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 		}
 		if !class.real && !class.collection && len(class.quotas) == 0 && !class.roundHold && !class.pending {
 			state.RateLimited = true
-			return errors.Join(ErrReviewRateLimited, fsutil.WriteJSON(file, state))
+			state.Held, state.QuotaStopped, state.WaitText = false, false, ""
+			writeState := s.reviewRetryStateWriter
+			if writeState == nil {
+				writeState = fsutil.WriteJSON
+			}
+			if saveErr := writeState(file, state); saveErr != nil {
+				return saveErr
+			}
+			return ErrReviewRateLimited
 		}
 	}
 	if class.real || class.collection {
