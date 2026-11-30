@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/mgh3326/mergewake/internal/config"
 	"github.com/mgh3326/mergewake/internal/fsutil"
+	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 // secretRefusedStatus is `panewire spawn status --json` for a request hk
@@ -72,7 +74,9 @@ func TestSecretHoldEndedRefusalHoldsTheHead(t *testing.T) {
 		}
 	}
 
-	// The next evaluation, within the hour, neither reads nor spawns.
+	// The next evaluation, within the hour, neither reads nor spawns, and does
+	// not check out or brief the held head again.
+	before := len(gitCalls(f.runner.panewireRunner, f.r.Root))
 	f.c.t = f.c.t.Add(10 * time.Minute)
 	expireLease(f.g)
 	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil {
@@ -80,6 +84,9 @@ func TestSecretHoldEndedRefusalHoldsTheHead(t *testing.T) {
 	}
 	if len(f.runner.spawns) != 1 || noticeCount(f, "REVIEW HELD") != 1 {
 		t.Fatalf("second evaluation: spawns %d notices %d, want one of each", len(f.runner.spawns), noticeCount(f, "REVIEW HELD"))
+	}
+	if after := len(gitCalls(f.runner.panewireRunner, f.r.Root)); after != before {
+		t.Fatalf("git calls %d -> %d: the held head was checked out again", before, after)
 	}
 
 	p, e := f.s.Policy(f.ctx, f.r, shaB)
@@ -133,6 +140,11 @@ func TestSecretHoldRetriesOnceAnHourLater(t *testing.T) {
 	}
 	if len(f.runner.spawns) != 2 {
 		t.Fatalf("spawns %d, want the one retry", len(f.runner.spawns))
+	}
+	// A queued request (accepted, no pane) spends the retry but is no landing:
+	// the hold stays until a pane confirms the head.
+	if h, held, err := f.s.readSecretHold(f.r.Name, 7, shaA); err != nil || !held || !h.Retried {
+		t.Fatalf("hold after a queued retry: %+v held=%v err=%v, want it kept and spent", h, held, err)
 	}
 
 	// The retry was refused too: that refusal holds the head, and no further
@@ -218,5 +230,94 @@ func TestSecretRefusalKind(t *testing.T) {
 		if kind != tt.kind || ok != tt.ok {
 			t.Errorf("secretRefusalKind(%q) = %q,%v, want %q,%v", tt.status, kind, ok, tt.kind, tt.ok)
 		}
+	}
+}
+
+// failSpawn refuses every fresh spawn before a request exists, and runs every
+// other call through next.
+type failSpawn struct {
+	next integrations.Runner
+}
+
+func (r failSpawn) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	if command == "panewire" && len(args) > 1 && args[0] == "spawn" && args[1] != "status" {
+		return nil, panewireExit(panewireConfigRefused)
+	}
+	return r.next.Run(ctx, command, args, input, dir)
+}
+
+// A queued request (accepted, no pane) is no landing: the hold stays, however
+// the hk job of the reviewer reads while it is queued.
+func TestSecretHoldQueuedLandingKeepsTheHold(t *testing.T) {
+	f, rj := recordedRequest(t)
+	f.s.Runner = secretHoldStatus(f, rj, asyncRequestID)
+	f.s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1h", Maximum: "1h", Failures: 10}
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil {
+		t.Fatalf("refused brief: %v", err)
+	}
+	f.c.t = f.c.t.Add(time.Hour + time.Second)
+	expireLease(f.g)
+	f.runner.spawnOut = acceptedReceipt("retry", asyncNextRequestID)
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil && !errors.Is(err, ErrReviewPending) {
+		t.Fatalf("retry evaluation: %v", err)
+	}
+	f.runner.sink.missing = &integrations.JobRecord{State: "queued"}
+	f.c.t = f.c.t.Add(2 * time.Minute)
+	expireLease(f.g)
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil && !errors.Is(err, ErrReviewPending) {
+		t.Fatalf("queued evaluation: %v", err)
+	}
+	if h, held, err := f.s.readSecretHold(f.r.Name, 7, shaA); err != nil || !held {
+		t.Fatalf("hold after a queued reviewer: %+v held=%v err=%v, want it kept", h, held, err)
+	}
+}
+
+// A retry whose spawn never reached the hub is not spent: the next attempt may
+// still take it.
+func TestSecretHoldFailedSpawnKeepsTheRetry(t *testing.T) {
+	f, rj := recordedRequest(t)
+	f.s.Runner = secretHoldStatus(f, rj, asyncRequestID)
+	f.s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1h", Maximum: "1h", Failures: 10}
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil {
+		t.Fatalf("refused brief: %v", err)
+	}
+	f.c.t = f.c.t.Add(time.Hour + time.Second)
+	expireLease(f.g)
+	f.s.Runner = failSpawn{next: f.runner}
+	_ = f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{})
+	h, held, err := f.s.readSecretHold(f.r.Name, 7, shaA)
+	if err != nil || !held || h.Retried || !h.Reserved.IsZero() {
+		t.Fatalf("hold after a failed retry spawn: %+v held=%v err=%v, want the retry unspent and released", h, held, err)
+	}
+}
+
+// Two passes that reach the retry at once reserve it once between them.
+func TestSecretHoldReservationIsExclusive(t *testing.T) {
+	f, rj := recordedRequest(t)
+	f.s.Runner = secretHoldStatus(f, rj, asyncRequestID)
+	f.s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1h", Maximum: "1h", Failures: 10}
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil {
+		t.Fatalf("refused brief: %v", err)
+	}
+	f.c.t = f.c.t.Add(time.Hour + time.Second)
+	const passes = 8
+	got := make(chan bool, passes)
+	for range passes {
+		go func() {
+			ok, err := f.s.reserveSecretRetry(f.ctx, f.r, f.g.pull)
+			if err != nil && !errors.Is(err, ErrReviewBlocked) {
+				t.Errorf("reserve: %v", err)
+			}
+			got <- ok
+		}()
+	}
+	won := 0
+	for range passes {
+		if <-got {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d passes reserved the retry, want exactly one", won)
 	}
 }

@@ -580,6 +580,14 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 	if !acquired && (!resumed || leaseSHA == "" || rj.LeaseSHA != leaseSHA) {
 		return out, errPassPending
 	}
+	// A held head is not checked out, briefed or spawned again. A pass that has
+	// a reviewer record of its own skips this check: the record is collected below.
+	if _, own, _ := x.ownReviewerJob(plan.pass); !own {
+		if e := s.checkSecretHold(ctx, x.repo, pr); e != nil {
+			x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
+			return out, e
+		}
+	}
 	// A resumed pass reads its reviewer's hk record before it renews: a pass
 	// that is unreadable or stalled must not keep its lease alive, or a fresh
 	// pass would wait a whole TTL behind a record that cannot finish.
@@ -592,6 +600,12 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// failure count of the earlier one must not hold it; Placed keeps the
 		// reset to one per reviewer, since a record whose reviewer keeps
 		// running is read on every evaluation.
+		// A reviewer on a pane for this head is a landing that lifts its hold.
+		if recErr == nil && rec.PaneID != "" {
+			if e = s.clearSecretHold(x.repo.Name, pr.Number, pr.Head.SHA); e != nil {
+				return out, e
+			}
+		}
 		if recErr == nil && rec.State != "" && !rj.Placed {
 			attemptOf(ctx).reviewerPlaced()
 			rj.Placed = true
@@ -975,13 +989,6 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			// recorded value stays.
 			args = withoutWaitFlags(rj.Args)
 		} else {
-			// A head whose brief hk refused for secret-like content is held, not
-			// respawned: the gate fails the pass as a block, and it spawns only the
-			// one retry an hour after the refusal.
-			if e := s.secretHoldGate(ctx, x.repo, pr); e != nil {
-				x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
-				return out, e
-			}
 			// The lost reviewers of this pass outlive the record they were replaced
 			// under: a fresh spawn after a refused or dead one still excludes their pools.
 			durable, loadErr := s.loadReplacedReviewers(x.repo.Name, pr.Number, plan.pass, pr.Head.SHA)
@@ -1171,8 +1178,27 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		}
 		// A synchronous pass waits for its reviewer no longer than this budget.
 		waitEnd := time.Now().Add(wait)
+		// A fresh spawn reserves the head's retry right before it is submitted,
+		// after every preparation write, so no failure above leaves it reserved.
+		// It is settled once place returns: spent if the hub accepted the request.
+		reserved := false
+		if !resumed {
+			if reserved, e = s.reserveSecretRetry(ctx, x.repo, pr); e != nil {
+				// The record saved above names a spawn that was never submitted: it goes.
+				if dropErr := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); dropErr != nil {
+					return out, dropErr
+				}
+				x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
+				return out, e
+			}
+		}
 		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
 		stdout, e = place(runCtx, args)
+		if reserved {
+			if settleErr := s.settleSecretRetry(x.repo, pr, spawnRequestID.Match(stdout)); settleErr != nil {
+				return out, settleErr
+			}
+		}
 		tracing.Finish(runSpan)
 		// The pool exclusion of a replacement can leave panewire no candidate at
 		// all. The pass must not wait on that forever, so the spawn is placed
@@ -1309,6 +1335,13 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			return out, fmt.Errorf("%w: panewire reviewer %s: the request had not landed when the wait ended; the next run resumes it", errPassPending, label)
 		}
 		accepted()
+		// A receipt that names a pane for this head is the confirmed placement
+		// that lifts its hold; a queued request is not.
+		if _, onPane := spawnPlacement(string(stdout)); onPane && !resumed {
+			if e = s.clearSecretHold(x.repo.Name, pr.Number, pr.Head.SHA); e != nil {
+				return out, e
+			}
+		}
 		if async {
 			// The reviewer is placed and runs on. Its record keeps the spawn's
 			// receipt for the pass that collects it; the pane and its checkout

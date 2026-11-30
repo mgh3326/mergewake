@@ -257,9 +257,6 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 		if saveErr := fsutil.WriteJSON(file, state); saveErr != nil {
 			return errors.Join(err, saveErr)
 		}
-		if clearErr := s.clearSecretHold(r.Name, pr.Number); clearErr != nil {
-			return errors.Join(err, clearErr)
-		}
 	}
 	if ctx.Err() != nil {
 		return errors.Join(err, ctx.Err())
