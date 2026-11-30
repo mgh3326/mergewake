@@ -121,6 +121,13 @@ func TestLadderLandedBatchGoesToSuccessorOnly(t *testing.T) {
 		if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
 			t.Fatal("rc 0 did not settle the step")
 		}
+		rows := mustDeliveries(t, s, r.Name)
+		if len(rows) != 1 || rows[0].AckBy != "escalate-author" || !slices.Equal(rows[0].Threads, []string{"T1"}) {
+			t.Fatalf("no-left-out ledger = %+v, want one handed-over row for T1", rows)
+		}
+		if len(n.events) != 0 {
+			t.Fatalf("no-left-out events = %v, want none", eventIDs(n.events))
+		}
 	})
 
 	t.Run("unlanded_call_sends_batch_after_it", func(t *testing.T) {
@@ -138,6 +145,71 @@ func TestLadderLandedBatchGoesToSuccessorOnly(t *testing.T) {
 			t.Fatalf("call order = %v, want [escalate findings:w-7]", got)
 		}
 	})
+}
+
+func TestLadderLandedLeftOutFindingsGoToAuthor(t *testing.T) {
+	s, g, n, _, run, r := roundRuleSetup(t, 5)
+	var threads []github.ReviewThread
+	path := strings.Repeat("p", 400)
+	for i := 0; i < 300; i++ {
+		threads = append(threads, boundFinding(fmt.Sprintf("L%03d", i), "low", path, i+1, "nit"))
+	}
+	threads = append(threads, boundFinding("H1", "high", path, 500, "bad"))
+	g.feedback.Threads = threads
+	run.escalateRC = 0
+
+	deliver(t, s, r)
+
+	var handoff, author findingsDelivery
+	for _, row := range mustDeliveries(t, s, r.Name) {
+		if row.AckBy == "escalate-author" {
+			handoff = row
+		} else if row.Scope == "author" {
+			author = row
+		}
+	}
+	if len(handoff.Threads) == 0 || len(author.Threads) == 0 {
+		t.Fatalf("handoff threads=%d author threads=%d; expected both kept and left-out deliveries", len(handoff.Threads), len(author.Threads))
+	}
+	if len(handoff.Threads)+len(author.Threads) != len(threads) {
+		t.Fatalf("handoff=%d author=%d total=%d; want all %d threads accounted", len(handoff.Threads), len(author.Threads), len(handoff.Threads)+len(author.Threads), len(threads))
+	}
+	_, _, file := escalateSnapshot(run)
+	kept := map[string]bool{}
+	for _, finding := range decodeEscalated(t, file) {
+		kept[finding.Ref] = true
+	}
+	if len(kept) != len(handoff.Threads) {
+		t.Fatalf("findings file kept %d threads, handoff ledger names %d", len(kept), len(handoff.Threads))
+	}
+	for _, id := range handoff.Threads {
+		if !kept[id] {
+			t.Fatalf("acked handoff contains thread %s absent from findings file", id)
+		}
+	}
+	for _, id := range author.Threads {
+		if kept[id] {
+			t.Fatalf("left-out author delivery contains thread %s kept in findings file", id)
+		}
+	}
+	findingsEvents := 0
+	for _, event := range n.events {
+		if event.Type == "findings" {
+			findingsEvents++
+		}
+	}
+	if findingsEvents != 1 {
+		t.Fatalf("findings events=%d, want one author event for left-out threads", findingsEvents)
+	}
+}
+
+func mustDeliveries(t *testing.T, s *Service, repo string) []findingsDelivery {
+	t.Helper()
+	rows, err := s.loadDeliveries(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
 }
 
 // Acceptance 2: four pane_busy answers on four new done heads make four calls,
