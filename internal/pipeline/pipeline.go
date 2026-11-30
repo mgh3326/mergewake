@@ -62,6 +62,8 @@ type Service struct {
 	Feed *Feed
 	// Now is the clock for stamps and age decisions; nil means time.Now.
 	Now func() time.Time
+	// reviewRetryStateWriter persists rate-limit state; nil uses fsutil.WriteJSON.
+	reviewRetryStateWriter func(string, any) error
 	// patches caches each PR head's patch id (see patchIDOf), guarded by
 	// patchMu.
 	patches map[string]string
