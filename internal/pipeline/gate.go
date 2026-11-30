@@ -1244,11 +1244,22 @@ func (v *fixVerifierState) rebuiltAfter(posted, full string) (bool, error) {
 	return false, nil
 }
 
-// rebuiltOf lists the PR's own commits that carry posted's tree, when posted
-// is not one of them. A posted head GitHub does not know has none.
+// rebuiltOf lists the PR's own commits that carry posted's tree, when the
+// PR's history no longer holds posted. A posted head GitHub does not know, or
+// one the head still descends from, has none. The still-in-history answer
+// comes from the commit graph: the PR commit list is cut at 250 commits, so
+// it cannot show that a posted head past the cut is still in history.
 func (v *fixVerifierState) rebuiltOf(posted string) ([]string, error) {
 	if xs, seen := v.rebuilt[posted]; seen {
 		return xs, nil
+	}
+	held, e := v.gh.Ancestor(v.ctx, v.repo, posted, v.head)
+	if e != nil && !unknownToGitHub(e) {
+		return nil, e
+	}
+	if held || posted == v.head {
+		v.rebuilt[posted] = nil
+		return nil, nil
 	}
 	p, e := v.gh.Commit(v.ctx, v.repo, posted)
 	if e != nil && !unknownToGitHub(e) {
@@ -1267,10 +1278,6 @@ func (v *fixVerifierState) rebuiltOf(posted string) ([]string, error) {
 	}
 	var xs []string
 	for _, x := range v.commits {
-		if x.SHA == posted {
-			xs = nil
-			break
-		}
 		if x.Commit.Tree.SHA == tree {
 			xs = append(xs, x.SHA)
 		}

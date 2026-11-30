@@ -505,3 +505,37 @@ func TestLadderHoldClauseNamesOwedStep(t *testing.T) {
 		}
 	})
 }
+
+// A refused dispositions line on a thread the ladder successor was handed is
+// named to the author in the next send, not dropped. The handed-over findings
+// file has no note field, so the note goes out in the left-out send, and its
+// ledger entry is cleared only after that send names it.
+func TestLadderLandedRefusalNoteReachesSuccessor(t *testing.T) {
+	s, g, n, _, run, r := roundRuleSetup(t, 5)
+	g.feedback.Threads = []github.ReviewThread{dispThread("101", "high", 10)}
+	g.issueComments = []github.IssueComment{blockAt("dev", dispT0, "r101 defer hk 2481")}
+	run.escalateRC = 0
+
+	deliver(t, s, r)
+	deliver(t, s, r)
+
+	if calls, _, _ := escalateSnapshot(run); calls != 1 {
+		t.Fatalf("escalate-author calls = %d, want 1", calls)
+	}
+	named := false
+	for _, e := range n.events {
+		if strings.Contains(e.Text, "disposition refused: r101") {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("no event names the refused line for the successor; events=%v", eventIDs(n.events))
+	}
+	led, e := loadDispositionLedger(s.dispositionLedgerFile(r.Name, 7))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(led.Notes) != 0 {
+		t.Fatalf("ledger still holds %d note(s) after the successor was sent the line: %+v", len(led.Notes), led.Notes)
+	}
+}

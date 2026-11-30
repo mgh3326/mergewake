@@ -239,7 +239,14 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 				kept, leftOut := ladderFindingSets(batch.findings, st.ladderKeptThreads)
 				if len(kept) > 0 {
 					ledger = append(ledger, s.handedOverDelivery(r, pr, route, kept))
-					followErr = errors.Join(followErr, s.clearDispositionNotes(r.Name, n, kept, o))
+				}
+				// The findings file carries no note, so a refused line on a kept
+				// thread goes out as a note alone in the left-out send. Its ledger
+				// entry clears only after that send names it.
+				for _, f := range kept {
+					if f.noteKey != "" {
+						leftOut = append(leftOut, pendingFinding{note: f.note, noteKey: f.noteKey})
+					}
 				}
 				changed = true
 				// The head's directive went with the handed-over findings: without
