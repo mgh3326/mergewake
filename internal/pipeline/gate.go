@@ -584,6 +584,9 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 	// base that moved after this check still holds the PR.
 	if glob, ok := p.FreshPathGlob(files); ok && !fresh {
 		v.Reasons = append(v.Reasons, freshPathReason+glob)
+		if s.freshUpdateRefused(r.Name, pr.Number, pr.Head.SHA) {
+			v.Reasons = append(v.Reasons, freshPathRefused)
+		}
 	}
 	if conflicting(pr) {
 		v.Reasons = append(v.Reasons, "conflict")
