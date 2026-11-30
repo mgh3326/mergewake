@@ -34,9 +34,29 @@ func TestSecondaryLimitWaitDoublesForUserCredential(t *testing.T) {
 		if got := limited.Until.Sub(clock); got != want {
 			t.Fatalf("request %d: until delta=%s want %s", i+1, got, want)
 		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusForbidden || apiErr.Method != http.MethodPost || !strings.HasSuffix(apiErr.Path, "/comments") {
+			t.Fatalf("rate limit lost API refusal contract: APIError=%+v err=%T %v", apiErr, err, err)
+		}
 	}
 	if posts != 2 {
 		t.Fatalf("posts=%d want 2", posts)
+	}
+}
+
+func TestRateLimitedMergeRemainsDefiniteRefusal(t *testing.T) {
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"You have exceeded a rate limit"}`)
+	})
+	err := c.Merge(context.Background(), "example/project", 7, testSHA)
+	if err == nil || IsUnknownOutcome(err) {
+		t.Fatalf("rate-limited merge refusal must remain definite, got %T %v", err, err)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusForbidden {
+		t.Fatalf("merge refusal lost APIError classification: %+v (%v)", apiErr, err)
 	}
 }
 

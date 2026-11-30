@@ -34,12 +34,15 @@ func TestReviewPostRateLimitDoesNotCountOrLoseCollectedResults(t *testing.T) {
 	limited := &rateLimitedReviewGH{fakeGH: g, clock: c}
 	s.GH = limited
 	for i := 0; i < 3; i++ {
-		if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err != nil {
-			t.Fatalf("rate-limited attempt %d returned %v", i+1, err)
+		if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err == nil {
+			t.Fatalf("rate-limited attempt %d returned nil", i+1)
 		}
 		state := retryStateOf(t, s, r)
 		if state.Failures != 0 || !state.Next.Equal(c.t.Add(time.Minute)) {
 			t.Fatalf("attempt %d state=%+v", i+1, state)
+		}
+		if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err == nil {
+			t.Fatal("poll during rate-limit wait returned nil")
 		}
 		c.t = state.Next
 	}

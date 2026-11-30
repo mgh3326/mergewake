@@ -112,16 +112,22 @@ type APIError struct {
 
 // RateLimitedError marks a request GitHub asked the client to delay.
 type RateLimitedError struct {
+	API       *APIError
 	Until     time.Time
 	Secondary bool
 }
 
 func (e *RateLimitedError) Error() string {
+	if e.API != nil {
+		return e.API.Error()
+	}
 	if e.Secondary {
 		return "GitHub secondary rate limit"
 	}
 	return "GitHub rate limit wait"
 }
+
+func (e *RateLimitedError) Unwrap() error { return e.API }
 
 func (e *APIError) Error() string {
 	s := fmt.Sprintf("GitHub %s %s: HTTP %d", e.Method, e.Path, e.Code)
@@ -226,7 +232,14 @@ func (c *Client) send(ctx context.Context, method, route, accept string, data []
 	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) && (secondary || resp.Header.Get("Retry-After") != "") {
 		c.observeHeaders(cred.id, resp.Header, resp.StatusCode, key, false, mark)
 		until := c.observeRateLimit(cred.id, resp.Header, resp.StatusCode, secondary)
-		return nil, &RateLimitedError{Until: until, Secondary: secondary}
+		if cred.kind == credApp && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			c.app.refuse(c, cred, resp.StatusCode)
+			return nil, errAppDenied
+		}
+		return nil, &RateLimitedError{
+			API:   &APIError{Code: resp.StatusCode, Method: method, Path: strings.Split(route, "?")[0], Message: message},
+			Until: until, Secondary: secondary,
+		}
 	}
 	if cred.kind == credApp && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 		// A refusal for a missing permission says nothing about the budget; one

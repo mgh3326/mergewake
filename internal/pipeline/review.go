@@ -26,6 +26,10 @@ import (
 
 var ErrReviewUnavailable = errors.New("review unavailable")
 
+// ErrReviewRateLimited reports a review post wait with no completed review.
+// The daemon must leave the PR unsettled until the retry deadline.
+var ErrReviewRateLimited = errors.New("review rate limited")
+
 // ErrReviewHeld reports an evaluation that ended held: the round hold keeps
 // its review back. Nothing failed, but no review completed, so the PR must be
 // evaluated again once the hold clears, not settled as unchanged.
