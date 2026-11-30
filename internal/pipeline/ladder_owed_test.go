@@ -203,6 +203,91 @@ func TestLadderLandedLeftOutFindingsGoToAuthor(t *testing.T) {
 	}
 }
 
+func TestLadderLandedPriorFindingsDoNotMaskLeftOutBatch(t *testing.T) {
+	s, g, _, _, run, r := roundRuleSetup(t, 5)
+	path := strings.Repeat("p", 400)
+	var threads []github.ReviewThread
+	var priorIDs []string
+	for i := 0; i < 80; i++ {
+		id := fmt.Sprintf("OLD%03d", i)
+		threads = append(threads, boundFinding(id, "high", path, i+1, "older unresolved finding"))
+		priorIDs = append(priorIDs, id)
+	}
+	var newIDs []string
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("NEW%03d", i)
+		threads = append(threads, boundFinding(id, "low", path, 200+i, "new finding"))
+		newIDs = append(newIDs, id)
+	}
+	g.feedback.Threads = threads
+	prior := findingsDelivery{
+		ID: "prior-author-batch", PR: 7, Head: g.pull.Head.SHA, Scope: "author",
+		Threads: priorIDs, Lane: "w-7", Via: "author", SentAt: s.now().UTC(),
+	}
+	if err := s.saveDeliveries(r.Name, 7, []findingsDelivery{prior}); err != nil {
+		t.Fatal(err)
+	}
+	_, fit, err := buildFindingsFile(g.feedback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fit.leftOut == 0 || fit.sent < len(newIDs) {
+		t.Fatalf("fixture fit = sent %d left_out %d; need older findings to crowd out new findings", fit.sent, fit.leftOut)
+	}
+	keptNew := 0
+	for _, ref := range fit.keptRefs {
+		if slices.Contains(newIDs, ref) {
+			keptNew++
+		}
+	}
+	if keptNew == len(newIDs) {
+		t.Fatalf("fixture kept all %d new findings; want at least one crowded out", len(newIDs))
+	}
+	run.escalateRC = 0
+
+	deliver(t, s, r)
+
+	rows := mustDeliveries(t, s, r.Name)
+	var handoff, author *findingsDelivery
+	for i := range rows {
+		if rows[i].AckBy == "escalate-author" {
+			handoff = &rows[i]
+		} else if rows[i].Scope == "author" && rows[i].ID != prior.ID {
+			author = &rows[i]
+		}
+	}
+	if author == nil {
+		t.Fatalf("missing author delivery for left-out new findings: handoff=%v", handoff)
+	}
+	keptSet := map[string]bool{}
+	for _, ref := range fit.keptRefs {
+		keptSet[ref] = true
+	}
+	if handoff != nil {
+		for _, id := range handoff.Threads {
+			if !keptSet[id] {
+				t.Errorf("handed-over row includes %s absent from successor file", id)
+			}
+		}
+	}
+	for _, id := range author.Threads {
+		if keptSet[id] {
+			t.Errorf("author row includes %s present in successor file", id)
+		}
+	}
+	for _, id := range newIDs {
+		if keptSet[id] && !slices.Contains(handoff.Threads, id) {
+			t.Errorf("kept new finding %s absent from handoff row", id)
+		}
+		if !keptSet[id] && handoff != nil && slices.Contains(handoff.Threads, id) {
+			t.Errorf("left-out new finding %s present in handoff row", id)
+		}
+		if !keptSet[id] && !slices.Contains(author.Threads, id) {
+			t.Errorf("left-out new finding %s absent from author row", id)
+		}
+	}
+}
+
 func mustDeliveries(t *testing.T, s *Service, repo string) []findingsDelivery {
 	t.Helper()
 	rows, err := s.loadDeliveries(repo)

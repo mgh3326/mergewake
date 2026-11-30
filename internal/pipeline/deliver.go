@@ -298,9 +298,6 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 // ladderFindingSets partitions the author batch by the refs actually written
 // to the successor's bounded findings file, preserving the original batch order.
 func ladderFindingSets(fs []pendingFinding, keptRefs []string) (kept, leftOut []pendingFinding) {
-	if len(keptRefs) == 0 || len(keptRefs) >= len(fs) {
-		return fs, nil
-	}
 	remaining := make(map[string]int, len(keptRefs))
 	for _, ref := range keptRefs {
 		remaining[ref]++
