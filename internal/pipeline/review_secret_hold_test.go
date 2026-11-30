@@ -321,3 +321,25 @@ func TestSecretHoldReservationIsExclusive(t *testing.T) {
 		t.Fatalf("%d passes reserved the retry, want exactly one", won)
 	}
 }
+
+// A refused request whose review budget has run out is held, not replaced: no
+// hk job exists for it, and a replacement would spawn for the held head.
+func TestSecretHoldOverdueRefusalIsHeldNotReplaced(t *testing.T) {
+	f, rj := recordedRequest(t)
+	f.s.Runner = secretHoldStatus(f, rj, asyncRequestID)
+	f.s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1h", Maximum: "1h", Failures: 10}
+	f.c.t = f.c.t.Add(30 * time.Minute)
+	expireLease(f.g)
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); err != nil {
+		t.Fatalf("overdue refused request: %v", err)
+	}
+	if len(f.runner.spawns) != 1 {
+		t.Fatalf("spawns %d, want no replacement for the held head", len(f.runner.spawns))
+	}
+	if _, held, err := f.s.readSecretHold(f.r.Name, 7, shaA); err != nil || !held {
+		t.Fatalf("hold after an overdue refusal: held=%v err=%v", held, err)
+	}
+	if rows := auditRows(t, f.s, f.r, "reviewer-spawn-dead"); len(rows) != 0 {
+		t.Fatalf("reviewer-spawn-dead rows %v, want none for a hold", rows)
+	}
+}

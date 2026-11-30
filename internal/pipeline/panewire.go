@@ -874,12 +874,18 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 							return out, err
 						}
 					}
+					if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
+						return out, herr
+					}
 					return x.replaceLostReviewer(ctx, plan, rj, fresh, cause, leaseSHA)
 				}
 			}
 		} else if errors.Is(e, integrations.ErrJobNotFound) && overBudget {
 			// No job record means no hub claim to release: the record goes and the
 			// pass is replaced once.
+			if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
+				return out, herr
+			}
 			return x.replaceLostReviewer(ctx, plan, rj, integrations.JobRecord{}, "reviewer job record missing past the review deadline", leaseSHA)
 		} else if hkReadFailed(e) {
 			// hk cannot answer for this job, which says nothing about the
@@ -897,6 +903,9 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			case ctx.Err() != nil:
 				return out, fmt.Errorf("panewire reviewer %s: %w", label, ctx.Err())
 			case overBudget:
+				if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
+					return out, herr
+				}
 				return x.replaceLostReviewer(ctx, plan, rj, integrations.JobRecord{}, "reviewer job unreadable in hk past the review deadline", leaseSHA)
 			case async:
 				return out, x.pending(revisit, rj, "unreadable in hk")
@@ -1785,6 +1794,22 @@ func (x *panewireExecutor) holdSecretRefusal(ctx context.Context, plan *passPlan
 	}
 	x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", kind)
 	return fmt.Errorf("%w: hk refused the reviewer brief for secret-like content (%s)", ErrReviewBlocked, kind)
+}
+
+// holdIfRefused runs before an overdue record is replaced. A replacement would
+// spawn for a head whose request hk already refused for secret-like content,
+// so that refusal is answered first: held is true and err the hold's answer.
+// A request with no refusal, or no request, reports false and changes nothing.
+func (x *panewireExecutor) holdIfRefused(ctx context.Context, plan *passPlan, rj reviewerJob, leaseSHA string) (bool, error) {
+	_, _, status, ended := x.reviewerRequestEnded(ctx, rj)
+	if !ended {
+		return false, nil
+	}
+	kind, refused := secretRefusalKind(status)
+	if !refused {
+		return false, nil
+	}
+	return true, x.holdSecretRefusal(ctx, plan, rj, kind, leaseSHA)
 }
 
 // syncWait is how far a synchronous pass got with the reviewer its spawn
