@@ -553,6 +553,9 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		if ledger, err := s.ledger().Read(); err == nil {
 			v.Review.Block = ledger.Latest[outcomes.Key(r.Name, pr.Number)].ReviewBlocked[pr.Head.SHA]
 		}
+		if _, held, err := s.readSecretHold(r.Name, pr.Number, pr.Head.SHA); err == nil && held {
+			v.Reasons = append(v.Reasons, secretHoldReason)
+		}
 	}
 	fresh, e := s.GH.Ancestor(ctx, r.Name, baseHead, pr.Head.SHA)
 	if e != nil {

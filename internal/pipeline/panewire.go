@@ -580,6 +580,14 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 	if !acquired && (!resumed || leaseSHA == "" || rj.LeaseSHA != leaseSHA) {
 		return out, errPassPending
 	}
+	// A held head is not checked out, briefed or spawned again. A pass that has
+	// a reviewer record of its own skips this check: the record is collected below.
+	if _, own, _ := x.ownReviewerJob(plan.pass); !own {
+		if e := s.checkSecretHold(ctx, x.repo, pr); e != nil {
+			x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
+			return out, e
+		}
+	}
 	// A resumed pass reads its reviewer's hk record before it renews: a pass
 	// that is unreadable or stalled must not keep its lease alive, or a fresh
 	// pass would wait a whole TTL behind a record that cannot finish.
@@ -592,6 +600,12 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// failure count of the earlier one must not hold it; Placed keeps the
 		// reset to one per reviewer, since a record whose reviewer keeps
 		// running is read on every evaluation.
+		// A reviewer on a pane for this head is a landing that lifts its hold.
+		if recErr == nil && rec.PaneID != "" {
+			if e = s.clearSecretHold(x.repo.Name, pr.Number, pr.Head.SHA); e != nil {
+				return out, e
+			}
+		}
 		if recErr == nil && rec.State != "" && !rj.Placed {
 			attemptOf(ctx).reviewerPlaced()
 			rj.Placed = true
@@ -860,12 +874,18 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 							return out, err
 						}
 					}
+					if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
+						return out, herr
+					}
 					return x.replaceLostReviewer(ctx, plan, rj, fresh, cause, leaseSHA)
 				}
 			}
 		} else if errors.Is(e, integrations.ErrJobNotFound) && overBudget {
 			// No job record means no hub claim to release: the record goes and the
 			// pass is replaced once.
+			if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
+				return out, herr
+			}
 			return x.replaceLostReviewer(ctx, plan, rj, integrations.JobRecord{}, "reviewer job record missing past the review deadline", leaseSHA)
 		} else if hkReadFailed(e) {
 			// hk cannot answer for this job, which says nothing about the
@@ -883,6 +903,9 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			case ctx.Err() != nil:
 				return out, fmt.Errorf("panewire reviewer %s: %w", label, ctx.Err())
 			case overBudget:
+				if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
+					return out, herr
+				}
 				return x.replaceLostReviewer(ctx, plan, rj, integrations.JobRecord{}, "reviewer job unreadable in hk past the review deadline", leaseSHA)
 			case async:
 				return out, x.pending(revisit, rj, "unreadable in hk")
@@ -934,7 +957,10 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// and an ended one fails the pass here rather than spawning a
 		// replacement that no one counts.
 		if async && resumed && (!placed || unlanded) {
-			if code, why, ended := x.reviewerRequestEnded(ctx, rj); ended {
+			if code, why, status, ended := x.reviewerRequestEnded(ctx, rj); ended {
+				if kind, refused := secretRefusalKind(status); refused {
+					return out, x.holdSecretRefusal(ctx, plan, rj, kind, leaseSHA)
+				}
 				if e := x.failEndedRequest(ctx, plan, rj, code, why, leaseSHA); e != nil {
 					return out, e
 				}
@@ -1161,8 +1187,27 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		}
 		// A synchronous pass waits for its reviewer no longer than this budget.
 		waitEnd := time.Now().Add(wait)
+		// A fresh spawn reserves the head's retry right before it is submitted,
+		// after every preparation write, so no failure above leaves it reserved.
+		// It is settled once place returns: spent if the hub accepted the request.
+		reserved := false
+		if !resumed {
+			if reserved, e = s.reserveSecretRetry(ctx, x.repo, pr); e != nil {
+				// The record saved above names a spawn that was never submitted: it goes.
+				if dropErr := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); dropErr != nil {
+					return out, dropErr
+				}
+				x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
+				return out, e
+			}
+		}
 		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
 		stdout, e = place(runCtx, args)
+		if reserved {
+			if settleErr := s.settleSecretRetry(x.repo, pr, spawnRequestID.Match(stdout)); settleErr != nil {
+				return out, settleErr
+			}
+		}
 		tracing.Finish(runSpan)
 		// The pool exclusion of a replacement can leave panewire no candidate at
 		// all. The pass must not wait on that forever, so the spawn is placed
@@ -1299,6 +1344,13 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			return out, fmt.Errorf("%w: panewire reviewer %s: the request had not landed when the wait ended; the next run resumes it", errPassPending, label)
 		}
 		accepted()
+		// A receipt that names a pane for this head is the confirmed placement
+		// that lifts its hold; a queued request is not.
+		if _, onPane := spawnPlacement(string(stdout)); onPane && !resumed {
+			if e = s.clearSecretHold(x.repo.Name, pr.Number, pr.Head.SHA); e != nil {
+				return out, e
+			}
+		}
 		if async {
 			// The reviewer is placed and runs on. Its record keeps the spawn's
 			// receipt for the pass that collects it; the pane and its checkout
@@ -1680,10 +1732,10 @@ var spawnRequestID = regexp.MustCompile(`\brequest=(\S+)`)
 // request instead starts a new attempt that is refused again on every
 // evaluation (hk 5001). The JSON distinguishes the request state and its rc
 // from status-read errors, whose exit codes can overlap the hub's rc.
-func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewerJob) (int, string, bool) {
+func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewerJob) (int, string, string, bool) {
 	m := spawnRequestID.FindStringSubmatch(rj.Spawned)
 	if m == nil {
-		return 0, "", false
+		return 0, "", "", false
 	}
 	id := m[1]
 	timeout := 10 * time.Second
@@ -1704,13 +1756,60 @@ func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewer
 	}
 	status, ended := spawnStatusJSONEndsRequest(output, id)
 	if !ended {
-		return 0, "", false
+		return 0, "", "", false
 	}
 	code := status.RC
 	if code == 0 {
 		code = exitStatus(err)
 	}
-	return code, fmt.Sprintf("request %s ended with exit %d", id, code), true
+	// The raw status comes back too: it carries hk's refusal reason, which
+	// secretRefusalKind reads.
+	return code, fmt.Sprintf("request %s ended with exit %d", id, code), string(output), true
+}
+
+// holdSecretRefusal answers a resumed record whose hub request hk refused for
+// secret-like content in the brief. A respawn would meet the same refusal, so
+// the head is held (see review_secret_hold.go) instead of failing the pass as
+// a reviewer failure. The record and its checkout go, and the lease is
+// released. The returned error is an ErrReviewBlocked, which counts no failure.
+// The record is kept if the hold cannot be written, so the next run reads the
+// request again.
+func (x *panewireExecutor) holdSecretRefusal(ctx context.Context, plan *passPlan, rj reviewerJob, kind, leaseSHA string) error {
+	s, pr := x.s, x.pr
+	if e := s.recordSecretRefusal(ctx, x.repo, pr, kind); e != nil {
+		return e
+	}
+	// The next run's label comes from the clock, as in failEndedRequest.
+	if e := s.saveDeadLabel(x.repo.Name, pr.Number, plan.pass, deadReviewerLabel{Head: pr.Head.SHA, Label: rj.Label, Replacements: rj.Replacements}); e != nil {
+		return e
+	}
+	if e := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); e != nil {
+		return e
+	}
+	// No pane was placed, so the dead checkout runs nothing and goes.
+	if rj.Checkout != "" {
+		c, cancel := reportContext(ctx)
+		_, _ = s.gitIn(c, config.Expand(x.repo.Root), "worktree", "remove", "--force", rj.Checkout)
+		cancel()
+	}
+	x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", kind)
+	return fmt.Errorf("%w: hk refused the reviewer brief for secret-like content (%s)", ErrReviewBlocked, kind)
+}
+
+// holdIfRefused runs before an overdue record is replaced. A replacement would
+// spawn for a head whose request hk already refused for secret-like content,
+// so that refusal is answered first: held is true and err the hold's answer.
+// A request with no refusal, or no request, reports false and changes nothing.
+func (x *panewireExecutor) holdIfRefused(ctx context.Context, plan *passPlan, rj reviewerJob, leaseSHA string) (bool, error) {
+	_, _, status, ended := x.reviewerRequestEnded(ctx, rj)
+	if !ended {
+		return false, nil
+	}
+	kind, refused := secretRefusalKind(status)
+	if !refused {
+		return false, nil
+	}
+	return true, x.holdSecretRefusal(ctx, plan, rj, kind, leaseSHA)
 }
 
 // syncWait is how far a synchronous pass got with the reviewer its spawn
