@@ -1189,7 +1189,9 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		waitEnd := time.Now().Add(wait)
 		// A fresh spawn reserves the head's retry right before it is submitted,
 		// after every preparation write, so no failure above leaves it reserved.
-		// It is settled once place returns: spent if the hub accepted the request.
+		// The reservation covers every request this pass submits (the placement,
+		// its pool fallback and a worker-seat launch) and is settled once the last
+		// of them has returned: spent if the hub accepted any of those requests.
 		reserved := false
 		if !resumed {
 			if reserved, e = s.reserveSecretRetry(ctx, x.repo, pr); e != nil {
@@ -1201,13 +1203,17 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 				return out, e
 			}
 		}
+		retryAccepted := false
+		settleRetry := func() error {
+			if !reserved {
+				return nil
+			}
+			reserved = false
+			return s.settleSecretRetry(x.repo, pr, retryAccepted)
+		}
 		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
 		stdout, e = place(runCtx, args)
-		if reserved {
-			if settleErr := s.settleSecretRetry(x.repo, pr, spawnRequestID.Match(stdout)); settleErr != nil {
-				return out, settleErr
-			}
-		}
+		retryAccepted = retryAccepted || spawnRequestID.Match(stdout)
 		tracing.Finish(runSpan)
 		// The pool exclusion of a replacement can leave panewire no candidate at
 		// all. The pass must not wait on that forever, so the spawn is placed
@@ -1217,7 +1223,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// replays do not repeat the refused argv.
 		if e != nil && ctx.Err() == nil && slices.Contains(rj.Args, "--exclude-pool") && noCandidateRefusal(stdout, e) {
 			if auditErr := s.audit(x.repo.Name, "review-replacement-pool-fallback", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": argAfter(rj.Args, "--exclude-pool"), "exit": exitStatus(e), "reason": fleetevent.Redact(integrations.Detail(e))}, false); auditErr != nil {
-				return out, auditErr
+				return out, errors.Join(auditErr, settleRetry())
 			}
 			// A resumed replay retries with the wait it was given now; its record
 			// keeps the recorded wait, as every replay does.
@@ -1227,11 +1233,12 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			}
 			rj.Args = withoutFlag(rj.Args, "--exclude-pool")
 			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-				return out, saveErr
+				return out, errors.Join(saveErr, settleRetry())
 			}
 			note = "no placement candidate was left outside the lost reviewers' pools; placed without the pool exclusion"
 			runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
 			stdout, e = place(runCtx, retry)
+			retryAccepted = retryAccepted || spawnRequestID.Match(stdout)
 			tracing.Finish(runSpan)
 		}
 		// A give-up's replacement that finds no placement candidate at all,
@@ -1239,7 +1246,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// does not drop the review: the pass waits for the pool's reset as a
 		// quota stop always did (hk 6023).
 		if e != nil && ctx.Err() == nil && plan.givenUp != nil && noCandidateRefusal(stdout, e) {
-			return out, x.giveUpWait(ctx, plan, rj, plan.givenUp, leaseSHA)
+			return out, errors.Join(settleRetry(), x.giveUpWait(ctx, plan, rj, plan.givenUp, leaseSHA))
 		}
 		// The give-up's replacement spawn is decided here, placed or refused and
 		// handled. It governs no later spawn of this pass, which may follow it
@@ -1249,11 +1256,17 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			note = "panewire admitted no reviewer outside the author family; ran as a worker seat"
 			rj.Args = workerSeatArgs(rj.Args)
 			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-				return out, saveErr
+				return out, errors.Join(saveErr, settleRetry())
 			}
 			runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
 			stdout, e = launch(runCtx, rj.Args)
+			retryAccepted = retryAccepted || spawnRequestID.Match(stdout)
 			tracing.Finish(runSpan)
+		}
+		// Every request of this pass is submitted: the retry is settled now, so
+		// the wait for the reviewer below holds no reservation.
+		if settleErr := settleRetry(); settleErr != nil {
+			return out, settleErr
 		}
 		var waited syncWait
 		if e == nil && !async {
