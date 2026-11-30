@@ -67,29 +67,66 @@ func lockFile(path string) (func(), error) {
 
 // tryLockFile is lockFile without the wait: free is false when another holder
 // has the lock, and the caller goes on without it. It creates the directory
-// and file.
+// and file, and unlock removes the file before it releases the lock, so the
+// directory holds only the files of locks currently held.
+//
+// A process that opened the file before its removal may lock the unlinked
+// inode after the holder releases it. That lock is void: the path names another
+// file (or none), so the acquirer closes it and locks the path's current file.
 func tryLockFile(path string) (unlock func(), free bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, false, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, false, err
-	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, true, nil
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, false, err
+		}
+		for {
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if !errors.Is(err, syscall.EINTR) {
+				break
+			}
 		}
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			f.Close()
 			return nil, false, nil
 		}
-		if !errors.Is(err, syscall.EINTR) {
+		if err != nil {
 			f.Close()
 			return nil, false, err
 		}
+		current, err := pathIsFile(f, path)
+		if err != nil {
+			f.Close()
+			return nil, false, err
+		}
+		if !current {
+			f.Close()
+			continue
+		}
+		return func() {
+			os.Remove(path)
+			syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			f.Close()
+		}, true, nil
 	}
+}
+
+// pathIsFile reports whether path still names the file f is open on.
+func pathIsFile(f *os.File, path string) (bool, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	pi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(fi, pi), nil
 }
 
 // gitIn runs git in the repo checkout at root. Concurrent reviews share that
