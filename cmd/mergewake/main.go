@@ -42,6 +42,7 @@ Usage: mergewake <command> [flags]
   outcomes   Report or sync the shadow-safe model outcomes ledger
   ci-policy  Check that each configured repo follows the fleet main-CI default (read-only)
   pr-status  Print a PR's last-pass merge-gate snapshot from local state, with no GitHub call unless --fresh
+  round-rule-stats  Count round-ladder calls per ISO week from local decisions (read-only)
   status     Read the daemon's loop status (status --daemon)
 
 All commands accept --help. Acting commands accept --dry-run.
@@ -62,13 +63,14 @@ func main() {
 // ownFlagCommands parse their own flags and do not take the shared
 // --config/--apply/--repo set.
 var ownFlagCommands = map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-	"report":       runReport,
-	"outcomes":     runOutcomes,
-	"archive-jobs": runArchiveJobs,
-	"pr-status":    runPRStatus,
-	"ci-policy":    runCIPolicy,
-	"server":       runServerStore,
-	"liveness":     runLivenessCLI,
+	"report":           runReport,
+	"outcomes":         runOutcomes,
+	"archive-jobs":     runArchiveJobs,
+	"pr-status":        runPRStatus,
+	"round-rule-stats": runRoundRuleStats,
+	"ci-policy":        runCIPolicy,
+	"server":           runServerStore,
+	"liveness":         runLivenessCLI,
 }
 
 // shadowMode decides, in one place, whether a shared-flag command only

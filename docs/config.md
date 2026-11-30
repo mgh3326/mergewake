@@ -1222,6 +1222,13 @@ on it.
     other rc, timeout or missing command is logged (`escalate-author-error`), marked escalated, and
     review continues. The whole step runs under the round-rule state lock, so concurrent evaluations
     of one PR cannot call it twice.
+
+    `mergewake round-rule-stats [--repo owner/name] [--since YYYY-MM-DD] [--json]` counts those ladder rows from
+    each configured repo's `decisions.jsonl`, one row per ISO week (UTC, Monday start): `calls` (every ladder row
+    except notify failures), `landed` (`ladder-escalated`), `pending`, `refused` (`ladder-intact` and
+    `ladder-pane-busy-retry`, with `refused_by_code`; an empty code is `unknown`), `ended`, `errors`
+    (`escalate-author-error`), `prs` (distinct PRs) and `other` (a `ladder-*` command this version does not know).
+    It only reads the local files; malformed lines are counted once as `skipped`.
   - **Round hold (`review.round_rule.hold`, default 7):** mergewake holds the PR (no further review rounds or merges for it; gate blocks with `round_hold`)
     and sends the design lane (the task's lane, else the desk) exactly one `decision` event naming the PR,
     round count, open findings, and the two choices: cut the scope or request one SS consult on the design.
