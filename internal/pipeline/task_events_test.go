@@ -563,6 +563,27 @@ func TestTaskEventPRConcurrentObserversPostOnce(t *testing.T) {
 	wantEvent(t, hk.received()[0], integrations.SourcePR, testPRURL, testPRURL, "", "")
 }
 
+// Event locks are held only while an event is checked and posted, so a settled
+// event leaves no lock file behind: the directory does not grow with every
+// event key an acting pass observes.
+func TestTaskEventLockFilesNotKept(t *testing.T) {
+	s, g, _, r := hkSetup(t)
+	ctx := context.Background()
+	for range 3 {
+		if e := s.ObservePR(ctx, r, g.pull, Options{}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	dir := filepath.Join(s.state(r.Name), "hk-task-event-locks")
+	entries, e := os.ReadDir(dir)
+	if e != nil && !os.IsNotExist(e) {
+		t.Fatal(e)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("%d lock files kept after the event settled, want none", len(entries))
+	}
+}
+
 // Review posts mergewake.review once, when it holds the pass claim and runs
 // a reviewer; a head already reviewed posts nothing.
 func TestTaskEventReview(t *testing.T) {
