@@ -1211,13 +1211,26 @@ on it.
     outcome and delivery are audited as `consult-request` / `consult-state` / `consult-superseded` /
     `consult-outcome` / `consult-delivered`.
   - **Round ladder (`review.round_rule.ladder`, default 5):** on the first done round at or after the ladder round
-    with a critical or high finding open, mergewake runs, once per (task, PR, round ladder), on the daemon host bounded at 60 s:
+    with a critical or high finding open, mergewake starts the step once per (task, PR, round ladder) and runs, on the daemon host bounded at 60 s:
     `panewire escalate-author --task <id> --job <author job id> --pr <owner/repo#n> --round <n> --findings-file <path>`,
     where the file is a JSON array of `{ref, severity, path, line, title, body}` for every unresolved finding so far (resolved threads are left out).
-    rc 0 marks the step escalated (`ladder-escalated`); rc 2 marks it escalated too, the author
-    untouched (`ladder-intact`); rc 124 is pending — audited `ladder-pending`, not marked, and
-    retried by a later evaluation with the same arguments until a 2-hour bound, after which it is
-    treated as rc 1; rc 1 (or pending past the bound) marks it escalated (`ladder-ended-no-successor`)
+    The step is owed until an outcome ends it, and later evaluations ask again while it is owed:
+    - **Order.** On the round that starts the step, the call goes before that round's author batch. rc 0 (`ladder-escalated`)
+      means the successor got every open finding through the file: the author batch is not sent to the old author, its threads are
+      recorded as delivered (a ledger row acked by `escalate-author`), and the head's directive goes with them. Any other answer
+      sends the batch to the old author as before.
+    - **Deferred.** rc 124 whose output carries `PENDING code=deferred reason=<reason> expires_at=<RFC 3339 UTC>` is audited
+      `ladder-deferred` with the reason and expiry, not marked, and asked again on every evaluation with no mergewake-side bound.
+      The hub ends a deferred call with one of the rc 2 codes below.
+    - **Pending.** A rc 124 without `code=deferred` is audited `ladder-pending`, not marked, and retried until a 2-hour bound,
+      after which it is treated as rc 1.
+    - **Unlanded ends.** rc 2 with code `deferred_expired`, `task_closed`, `job_mismatch` or `job_not_live` ends the step without
+      a successor: audited `ladder-intact` with that code, and marked. The hub relays one owner event for each, so mergewake sends
+      none (a hub `notified=none` field still gives mergewake its notice). Other rc 2 refusals are handled as before.
+    - **Busy author (older hub).** rc 2 `pane_busy` keeps the step owed (`ladder-pane-busy-retry`) with no cap; it is asked again
+      once per new done head. mergewake sends no notice of its own; the hub relays its own.
+    - **No job.** With no bound job no call is made. One `ladder-no-job` row is written per head, and the step stays owed.
+    - rc 1 (or pending past the bound) marks it escalated (`ladder-ended-no-successor`)
     and sends the owner lane one `decision` event that the author ended without a successor; any
     other rc, timeout or missing command is logged (`escalate-author-error`), marked escalated, and
     review continues. The whole step runs under the round-rule state lock, so concurrent evaluations
@@ -1231,7 +1244,9 @@ on it.
     It only reads the local files; malformed lines are counted once as `skipped`.
   - **Round hold (`review.round_rule.hold`, default 7):** mergewake holds the PR (no further review rounds or merges for it; gate blocks with `round_hold`)
     and sends the design lane (the task's lane, else the desk) exactly one `decision` event naming the PR,
-    round count, open findings, and the two choices: cut the scope or request one SS consult on the design.
+    round count, open findings, and the two choices: cut the scope or request one SS consult on the design While the ladder step is owed, the
+    event adds `ladder step owed since <first call, UTC>`, with the deferred reason and expiry while panewire defers it;
+    once the author has stepped up it says `author stepped up`.
   - **Releasing the hold:** The hold ends when a PR comment matching `Mergewake-Round-Hold: release` is posted after the hold began
     by a non-bot account — the review login counts, since it is also the operator's account. Comments mergewake generated
     (they carry a `<!-- mergewake` marker, including the hold decision text itself) never count. Once released, review and gate resume;
