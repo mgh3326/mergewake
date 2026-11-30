@@ -182,7 +182,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 		}
 	}
 	// The ladder step runs before this pass's author batch. A call that lands
-	// (rc 0) hands the successor every open finding through its findings file,
+	// (rc 0) hands the successor the findings kept in its bounded findings file,
 	// so the batch is withheld from the old author below. The step runs on the
 	// ladder round, or while a started step is owed (ladderCallDue).
 	startLadder := roundsVerified && done && rounds >= ladderRound && openBlocking && !st.escalated()
@@ -218,7 +218,10 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			// The successor got this batch through escalate-author's findings
 			// file: record its threads as delivered, so they are not sent again.
 			if ladderLanded && batch.scope == "author" {
-				ledger = append(ledger, s.handedOverDelivery(r, pr, route, batch.findings))
+				kept, leftOut := ladderFindingSets(batch.findings, st.ladderKeptThreads)
+				if len(kept) > 0 {
+					ledger = append(ledger, s.handedOverDelivery(r, pr, route, kept))
+				}
 				changed = true
 				// The head's directive went with the handed-over findings: without
 				// this, the forced delivery (forceDirective) would send the same
@@ -228,6 +231,16 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 					st.HubConsultOwed = false
 				}
 				_ = s.saveRoundRuleState(r.Name, n, st)
+				if len(leftOut) > 0 {
+					d, e := s.sendFindings(ctx, r, pr, route, batch.scope, leftOut, o, "", "")
+					if e != nil {
+						if changed && o.Reporting() {
+							e = errors.Join(e, s.saveDeliveries(r.Name, n, ledger))
+						}
+						return errors.Join(followErr, e)
+					}
+					ledger = append(ledger, d)
+				}
 				continue
 			}
 			directive := ""
@@ -280,6 +293,24 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 		followErr = errors.Join(followErr, s.saveDeliveries(r.Name, n, ledger))
 	}
 	return followErr
+}
+
+// ladderFindingSets partitions the author batch by the refs actually written
+// to the successor's bounded findings file, preserving the original batch order.
+func ladderFindingSets(fs []pendingFinding, keptRefs []string) (kept, leftOut []pendingFinding) {
+	remaining := make(map[string]int, len(keptRefs))
+	for _, ref := range keptRefs {
+		remaining[ref]++
+	}
+	for _, f := range fs {
+		if remaining[f.thread] > 0 {
+			kept = append(kept, f)
+			remaining[f.thread]--
+		} else {
+			leftOut = append(leftOut, f)
+		}
+	}
+	return kept, leftOut
 }
 
 // undeliveredFindings lists the unresolved, unanswered findings no delivery

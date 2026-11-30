@@ -181,6 +181,9 @@ var roundHoldReleaseRegex = regexp.MustCompile(`(?i)\bMergewake-Round-Hold:\s*re
 // roundRuleState persists whether consult directive and ladder escalation have run,
 // and whether hold and decision event are active or released.
 type roundRuleState struct {
+	// ladderKeptThreads is the exact author batch carried by the findings file
+	// from the current rc 0 call. It is transient and never persisted.
+	ladderKeptThreads []string
 	// Consult
 	ConsultDirectiveSent bool      `json:"consult_directive_sent,omitempty"`
 	Round3DirectiveSent  bool      `json:"round3_directive_sent,omitempty"` // legacy alias
@@ -238,8 +241,8 @@ type roundRuleState struct {
 	// LadderAttemptHead is the head of that answer.
 	LadderBusy        bool   `json:"ladder_busy,omitempty"`
 	LadderAttemptHead string `json:"ladder_attempt_head,omitempty"`
-	// LadderLanded is set when panewire escalated the author (rc 0); the batch
-	// of findings that call replaced went to the successor, not the old author.
+	// LadderLanded is set when panewire escalated the author (rc 0); findings
+	// kept in that call's file went to the successor, not the old author.
 	LadderLanded bool `json:"ladder_landed,omitempty"`
 	// LadderNoJobHead is the head whose round wrote the one ladder-no-job row.
 	LadderNoJobHead string `json:"ladder_no_job_head,omitempty"`
@@ -458,6 +461,7 @@ type escalateFinding struct {
 // those left out to keep the file within escalateAuthorFindingsMax.
 type findingsFit struct {
 	sent, leftOut int
+	keptRefs      []string
 }
 
 // buildFindingsFile encodes every unresolved thread as an escalateFinding, within
@@ -503,7 +507,11 @@ func buildFindingsFile(fb github.ReviewFeedback) ([]byte, findingsFit, error) {
 		return len(data)
 	})
 	data, err := findingsJSON(list, keep, cut)
-	return data, findingsFit{sent: len(keep), leftOut: len(list) - len(keep)}, err
+	refs := make([]string, 0, len(keep))
+	for _, i := range keep {
+		refs = append(refs, list[i].Ref)
+	}
+	return data, findingsFit{sent: len(keep), leftOut: len(list) - len(keep), keptRefs: refs}, err
 }
 
 // findingsJSON encodes the findings at keep (ascending indices) with each text
@@ -626,6 +634,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	if err == nil {
 		st.setEscalated(true, now, outputStr)
 		st.LadderLanded = true
+		st.ladderKeptThreads = append([]string(nil), fit.keptRefs...)
 		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
 		_ = s.audit(r.Name, "ladder-escalated", map[string]any{
 			"pr":                pr.Number,
