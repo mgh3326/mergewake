@@ -184,6 +184,11 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 	if e != nil {
 		return e
 	}
+	// The first acting sight of an open, ready PR posts mergewake.pr before any
+	// hold below (a watch wait, a merge conflict, a base mismatch), so a held PR
+	// is announced when it opens, not when its hold clears. postOnce keeps it to
+	// one post, whichever observation reaches it first.
+	s.observePRTaskEvent(ctx, r, pr, o)
 	// A pending attempt that watch owns is watch's to settle: Land neither
 	// settles it nor runs the post-merge steps, on any pass kind.
 	pending, e := s.readMergeAttempt(r.Name, n)
