@@ -50,6 +50,14 @@ type ReviewGateRule struct {
 	Classes  []string `yaml:"classes"`
 }
 
+// MergeRules are the policy's merge-time rules.
+type MergeRules struct {
+	// FreshPaths lists path globs. A PR whose diff touches one merges only from
+	// a head that contains the base as it is under the merge lock; see
+	// FreshPathGlob. Empty, the default, leaves every PR's merge unchanged.
+	FreshPaths []string `yaml:"fresh_paths"`
+}
+
 // ReviewGate replaces the raw unresolved-thread count with graded enforcement
 // at the land gate when land is "graded".
 // An absent section uses the default graded rules and requires no CI bots.
@@ -356,6 +364,8 @@ type Policy struct {
 	Blocking     []Rule      `yaml:"blocking"`
 	ReviewGate   *ReviewGate `yaml:"review_gate"`
 	FastLane     *FastLane   `yaml:"fast_lane"`
+	// Merge holds the merge-time rules; see FreshPathGlob.
+	Merge MergeRules `yaml:"merge"`
 	// AnyRefWorkflow names a workflow file in .github/workflows that runs the
 	// watch checks for any commit (workflow_dispatch with input ref). When it
 	// is set, watch dispatches it for a commit bisect needs but has no result
@@ -498,6 +508,16 @@ func (p Policy) Validate() error {
 	}
 	if w := p.AnyRefWorkflow; w != "" && (strings.TrimSpace(w) != w || strings.Contains(w, "/") || !(strings.HasSuffix(w, ".yml") || strings.HasSuffix(w, ".yaml"))) {
 		return fmt.Errorf("any_ref_workflow %q must be a workflow file name ending in .yml or .yaml", w)
+	}
+	if p.Merge.FreshPaths != nil {
+		if len(p.Merge.FreshPaths) == 0 {
+			return errors.New("merge.fresh_paths must name at least one glob")
+		}
+		for _, g := range p.Merge.FreshPaths {
+			if _, err := Match(g, "probe"); err != nil {
+				return err
+			}
+		}
 	}
 	for _, r := range append(append([]Rule{}, p.Blocking...), p.DeployApproval...) {
 		if len(r.Paths) == 0 || strings.TrimSpace(r.Reason) == "" {
@@ -642,6 +662,27 @@ func (p Policy) ClassifyGuarded(files []File, self string) Decision {
 	}
 	return d
 }
+
+// FreshPathGlob returns the first merge.fresh_paths glob, in policy order, that
+// a file in files touches, by its path or by the path it was renamed from. A
+// PR touching one of these paths must merge from a head that contains the
+// current base; see the gate's base_stale_fresh_path reason.
+func (p Policy) FreshPathGlob(files []File) (string, bool) {
+	for _, g := range p.Merge.FreshPaths {
+		for _, f := range files {
+			a, _ := Match(g, f.Path)
+			b := false
+			if f.Previous != "" {
+				b, _ = Match(g, f.Previous)
+			}
+			if a || b {
+				return g, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (p Policy) Classify(files []File) Decision {
 	d := Decision{Class: "routine", Shadow: !p.Enabled, Reasons: []string{}}
 	if len(files) == 0 {

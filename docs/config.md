@@ -1693,6 +1693,7 @@ a successful post and recording it can post that message once more.
 | `blocking` | Empty list | Rules identifying changes whose harm may happen before a revert. Routine is the default for other changes. A change to this policy file itself always counts as blocking. |
 | `review_gate` | Absent | Review-gate settings. With `land: graded` the land gate grades review findings instead of counting unresolved threads; see [Graded review findings](#graded-review-findings). Without `land: graded` the section does not change the land gate (raw count). |
 | `fast_lane` | Absent | `{max_changed_lines: N}`: a PR that touches no blocking path and changes at most `N` lines (additions plus deletions) is held only by block-class findings. See [Graded review findings](#graded-review-findings). |
+| `merge` | Absent | `{fresh_paths: [globs]}`: a PR whose diff touches a fresh path merges only from a head that contains the current base. See [Fresh paths](#fresh-paths). |
 
 Policy files decode strictly: a key not listed here, or in the sections below,
 is an error that names it. These keys were removed, and a policy that still sets
@@ -1701,7 +1702,8 @@ one is refused:
 - `require_up_to_date` and `auto_update_branch`. A PR whose base moved on merges
   on its own head; the land and notify records carry `base_behind: true`, and
   the post-merge CI checks the composed result. mergewake no longer holds a head
-  as `base_stale` and no longer updates a PR branch. Records and state files
+  as `base_stale` and no longer updates a PR branch, except for a PR held by
+  `merge.fresh_paths` (see [Fresh paths](#fresh-paths)). Records and state files
   from earlier releases stay in place and are not read.
 - `main_checks`. `watch_checks` is the one name for the checks that judge a
   main-branch commit.
@@ -1723,6 +1725,39 @@ segment and spans zero or more components. Ordinary `*` never crosses `/`.
 Leading `/`, backslashes, empty segments and `..` are refused. Blocking rules
 combine with OR; there are no per-rule merge overrides, finding severity bypasses,
 or advisory rounds for blocking findings.
+
+### Fresh paths
+
+```yaml
+merge:
+  fresh_paths:
+    - alembic/versions/**
+```
+
+`merge.fresh_paths` lists path globs, matched the way blocking `paths` are: a
+rename counts by either side, and `**` spans zero or more path segments. An
+empty list is refused; an absent key changes nothing.
+
+When a PR's diff touches one of these paths, the land gate reads the base head
+under the repository's merge lock, immediately before the merge, and holds the
+PR unless its head contains that base (`Ancestor(base, head)`). The hold's gate
+reason is `base_stale_fresh_path:<glob>`, naming the first matching glob in
+policy order. The reason appears in the land and notify records like any other.
+
+A held PR is not merged. mergewake updates its branch to the base, as GitHub's
+update-branch, bound to the head the gate read, so GitHub refuses the update if
+the head has moved since. The next pass reviews the composed head and merges it
+as usual. A refused update is written to the audit log as `fresh-path-update`
+with its error, and the hold stands. Because the base is read under the lock,
+two PRs that touch the same fresh path cannot both merge from one stale base.
+A dry run or a shadow pass reports the hold and updates no branch.
+
+The default stale-base rule is unchanged. A PR that touches no fresh path still
+merges on its own head, with `base_behind: true` recorded. The motivating case
+is an Alembic migration directory with a single-head check: two migrations that
+each pass their own gate on a single-head base, and merge close together, leave
+two heads. Declaring `alembic/versions/**` for that repository makes the second
+PR wait for the first, then merge from a head that contains it.
 
 ### Graded review findings
 

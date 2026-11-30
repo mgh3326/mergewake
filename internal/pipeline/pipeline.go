@@ -46,6 +46,7 @@ type GitHub interface {
 	PRsForCommit(context.Context, string, string) ([]github.Pull, error)
 	MergedPulls(context.Context, string, string, time.Time) ([]github.Pull, error)
 	Ancestor(context.Context, string, string, string) (bool, error)
+	UpdateBranch(context.Context, string, int, string) error
 	CommitsSince(context.Context, string, string, string) ([]github.Commit, error)
 	ReadFile(context.Context, string, string, string) ([]byte, error)
 	Revert(context.Context, string, string, string, string, int) (string, error)
@@ -267,11 +268,19 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 	if e = s.recordDecision(r.Name, n, d.Action, d.Shadow, v.SameFamily, o.DryRun); e != nil {
 		return e
 	}
+	// A fresh-path hold is a verdict, not a merge: the branch takes the base,
+	// and the PR's next pass reviews and merges the composed head.
+	if glob, held := freshPathHold(v.Reasons); held && !d.Shadow && !o.DryRun {
+		return s.updateFreshPathBranch(ctx, r, pr, glob)
+	}
 	if v.State != "ready" || d.Shadow || o.DryRun {
 		return nil
 	}
+	var stale *freshPathStaleError
 	if e = s.mergePinned(ctx, r, pr); errors.Is(e, errWaitingOnWatch) {
 		return s.waitOnWatch(r, n)
+	} else if errors.As(e, &stale) {
+		return s.updateFreshPathBranch(ctx, r, pr, stale.glob)
 	} else if e != nil {
 		return e
 	}
@@ -451,6 +460,9 @@ func (s *Service) mergePinned(ctx context.Context, r config.Repo, pr github.Pull
 	v, e := s.mergeGate(ctx, r, freshPR, p, fresh)
 	if e != nil {
 		return e
+	}
+	if glob, held := freshPathHold(v.Reasons); held {
+		return &freshPathStaleError{glob: glob}
 	}
 	if v.State != "ready" {
 		return errors.New("gate changed during decision")
