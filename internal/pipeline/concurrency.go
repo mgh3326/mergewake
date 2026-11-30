@@ -65,6 +65,33 @@ func lockFile(path string) (func(), error) {
 	}
 }
 
+// tryLockFile is lockFile without the wait: free is false when another holder
+// has the lock, and the caller goes on without it. It creates the directory
+// and file.
+func tryLockFile(path string) (unlock func(), free bool, err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, false, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, false, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, true, nil
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			f.Close()
+			return nil, false, nil
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, false, err
+		}
+	}
+}
+
 // gitIn runs git in the repo checkout at root. Concurrent reviews share that
 // checkout: a fetch updates the same remote-tracking refs and a worktree add
 // or remove edits the same worktree list, and git fails a second writer on

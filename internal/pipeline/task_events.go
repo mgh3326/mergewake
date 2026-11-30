@@ -607,9 +607,31 @@ func (s *Service) observeRevertTaskEvent(ctx context.Context, r config.Repo, p g
 	})
 }
 
+// taskEventLock is the cross-process lock of one event key, held from the
+// sent-key check through the post and its record. The daemon and a
+// `mergewake land` run from a shell both observe a PR, so the check, the post
+// and the record of a key must exclude each other across processes.
+func (s *Service) taskEventLock(repo, key string) (unlock func(), free bool, err error) {
+	sum := sha256.Sum256([]byte(key))
+	return tryLockFile(filepath.Join(s.state(repo), "hk-task-event-locks", fmt.Sprintf("%x.lock", sum)))
+}
+
 // postOnce runs post unless key is recorded, and records key when post
-// reports the event settled. Bookkeeping failures are audited, never returned.
+// reports the event settled. An observer that finds another holding the key's
+// lock skips: that holder is posting this event and records it. Bookkeeping
+// failures are audited, never returned.
 func (s *Service) postOnce(ctx context.Context, r config.Repo, key string, post func() bool) {
+	unlock, free, e := s.taskEventLock(r.Name, key)
+	if e != nil {
+		_ = s.audit(r.Name, "hk-task-event", taskEventRecord{SourceRef: key, Error: "event lock unavailable: " + e.Error()}, false)
+		return
+	}
+	if !free {
+		return
+	}
+	defer unlock()
+	// Read the keys under the lock: another holder may have recorded key since
+	// any earlier read.
 	sent, e := s.taskEventKeys(r.Name)
 	if e != nil {
 		_ = s.audit(r.Name, "hk-task-event", taskEventRecord{SourceRef: key, Error: "sent keys unreadable: " + e.Error()}, false)
