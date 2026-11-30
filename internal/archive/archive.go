@@ -336,10 +336,11 @@ func inCheckout(p string, checkouts map[string]bool) bool {
 // non-directory entry. GNU stat is tried first so a BSD -f is never parsed as
 // GNU's --file-system; neither follows symlinks.
 const listScript = `cd "$1" || exit 1
-find . ! -type d -exec sh -c 'for f; do if [ -L "$f" ]; then t=l; elif [ -f "$f" ]; then t=f; else t=o; fi; m=$(stat -c "%s %Y" "$f" 2>/dev/null || stat -f "%z %m" "$f") || exit 1; printf "%s %s %s\0" "$t" "$m" "$f"; done' sh {} +`
+find . ! -type d -exec sh -c 'for f; do if [ -L "$f" ]; then t=l; elif [ -f "$f" ]; then t=f; else t=o; fi; m=$(stat -c "%s %Y" "$f" 2>/dev/null || stat -f "%z %m" "$f") || { if [ -e "$f" ] || [ -L "$f" ]; then exit 1; fi; continue; }; printf "%s %s %s\0" "$t" "$m" "$f"; done' sh {} +`
 
 // refreshListScript treats entries that vanish during the eligible-job
-// refresh as absent from that snapshot. Plan's original listScript stays strict.
+// refresh as absent from that snapshot. listScript skips such entries too,
+// but still fails when an entry that exists cannot be stat'ed.
 const refreshListScript = `cd "$1" || exit 1
 find . ! -type d -exec sh -c 'for f; do if [ -L "$f" ]; then t=l; elif [ -f "$f" ]; then t=f; else t=o; fi; m=$(stat -c "%s %Y" "$f" 2>/dev/null || stat -f "%z %m" "$f") || continue; printf "%s %s %s\0" "$t" "$m" "$f"; done' sh {} +`
 
