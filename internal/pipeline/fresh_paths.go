@@ -33,14 +33,15 @@ func (s *Service) freshUpdateRefused(repo string, pr int, head string) bool {
 // refusedUpdate reports whether err is GitHub refusing the update outright:
 // the head is not writable by mergewake, or the update cannot be applied to
 // it. A rate limit is delayed, not refused, and 409 and 5xx may pass by the
-// next pass, so neither is recorded.
+// next pass, so neither is recorded. A 403 with the primary budget spent is a
+// rate limit too, even without Retry-After.
 func refusedUpdate(err error) bool {
 	var limited *github.RateLimitedError
 	if errors.As(err, &limited) {
 		return false
 	}
 	var api *github.APIError
-	if !errors.As(err, &api) {
+	if !errors.As(err, &api) || api.BudgetExhausted {
 		return false
 	}
 	switch api.Code {

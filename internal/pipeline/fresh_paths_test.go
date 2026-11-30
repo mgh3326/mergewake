@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -287,6 +289,48 @@ func TestFreshPathRefusedUpdateRetriedOnNewHead(t *testing.T) {
 	}
 	if want := []string{"7@" + shaD, "7@" + newHead}; fmt.Sprint(u.updates) != fmt.Sprint(want) {
 		t.Fatalf("updates=%v, want %v", u.updates, want)
+	}
+}
+
+// exhaustedBudgetUpdateErr is the error a real client returns when GitHub
+// refuses an update with its primary rate budget spent: a 403 with
+// X-RateLimit-Remaining 0, and neither Retry-After nor a secondary-limit body.
+func exhaustedBudgetUpdateErr(t *testing.T) error {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := github.New("placeholder")
+	c.BaseURL = srv.URL
+	c.HTTP = srv.Client()
+	err := c.UpdateBranch(context.Background(), "example/project", 7, shaD)
+	if err == nil {
+		t.Fatal("UpdateBranch: want the 403 refusal")
+	}
+	return err
+}
+
+// A spent primary budget refuses the update with a 403 too, but that is a
+// wait, not a refusal: the next pass sends the same head's update again.
+func TestFreshPathBudgetExhaustedUpdateRetriedOnSameHead(t *testing.T) {
+	s, u, r := freshPathSetup(t, freshPathsPolicy, alembicChange)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	u.updateErr = exhaustedBudgetUpdateErr(t)
+	secondPR(u)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatalf("pass 1: %v", e)
+	}
+	u.updateErr = nil
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatalf("pass 2: %v", e)
+	}
+	if want := []string{"7@" + shaD, "7@" + shaD}; fmt.Sprint(u.updates) != fmt.Sprint(want) {
+		t.Fatalf("updates=%v, want %v: a budget wait is not a refusal", u.updates, want)
 	}
 }
 
