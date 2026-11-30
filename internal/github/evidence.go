@@ -41,6 +41,11 @@ func FreshEvidence(ctx context.Context) context.Context {
 	return context.WithValue(ctx, freshEvidenceKey{}, true)
 }
 
+// IsFresh reports whether ctx asks for decision-critical evidence, so reads
+// under it skip the pass memo. A caller that answers reads itself, such as a
+// test double, follows the same rule.
+func IsFresh(ctx context.Context) bool { return isFresh(ctx) }
+
 // InvalidateEvidence discards all evidence for a repository on a relevant delivery.
 // A generation prevents an in-flight read from restoring invalidated evidence.
 func (c *Client) InvalidateEvidence(repo string) {

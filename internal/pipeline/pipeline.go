@@ -446,7 +446,10 @@ func (s *Service) mergePinned(ctx context.Context, r config.Repo, pr github.Pull
 	if freshPR.Head.SHA != pr.Head.SHA || freshPR.State != "open" || freshPR.Draft || freshPR.Base.Ref != r.Branch {
 		return errors.New("PR changed during decision")
 	}
-	fresh, e := s.GH.Head(ctx, r.Name, r.Branch)
+	// The base the merge is gated against is read under the lock, and it must
+	// be the base as it is now: a pass-memoized read could return the base
+	// Land gated on before the wait for the lock.
+	fresh, e := s.GH.Head(github.FreshEvidence(ctx), r.Name, r.Branch)
 	if e != nil {
 		return e
 	}

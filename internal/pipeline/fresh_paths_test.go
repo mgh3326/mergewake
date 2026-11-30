@@ -207,3 +207,36 @@ func TestFreshPathRefusedUpdateStillHolds(t *testing.T) {
 		t.Fatalf("merges=%d updates=%v", u.mergeCount, u.updates)
 	}
 }
+
+// passMemoHead answers Head the way the pass memo does: a read under a context
+// that does not ask for fresh evidence returns the value the pass first read
+// (memo), and only a fresh read returns the base as it now is.
+type passMemoHead struct {
+	*updateRecorder
+	memo string
+}
+
+func (p *passMemoHead) Head(ctx context.Context, repo, branch string) (string, error) {
+	if !github.IsFresh(ctx) {
+		return p.memo, nil
+	}
+	return p.updateRecorder.Head(ctx, repo, branch)
+}
+
+// The lock-time base read asks for fresh evidence itself. Land marks its
+// context fresh today, but a caller that passes a plain pass context must not
+// get the pre-gate base from the memo, or a base moved past the head would
+// merge.
+func TestFreshPathLockReadIgnoresPassMemo(t *testing.T) {
+	s, u, r := freshPathSetup(t, freshPathsPolicy, alembicChange)
+	secondPR(u)
+	s.GH = &passMemoHead{updateRecorder: u, memo: shaB}
+	err := s.mergePinned(context.Background(), r, u.pull)
+	var stale *freshPathStaleError
+	if !errors.As(err, &stale) {
+		t.Fatalf("mergePinned: %v, want a fresh-path hold on the moved base", err)
+	}
+	if u.mergeCount != 0 {
+		t.Fatalf("merged on the memoized base: merges=%d", u.mergeCount)
+	}
+}
