@@ -1740,7 +1740,8 @@ grades each thread by the author and severity of its first comment instead:
 | advisory | never holds and is not counted as unanswered. Threads from authors no rule names are advisory. | none |
 
 A thread answered with a disposition counts as answered whether or not it is
-resolved. A dismissed critical/high no longer holds the gate; the land record
+resolved. The same dispositions can also be given in one PR comment per round
+(see [Dispositions block](#dispositions-block)). A dismissed critical/high no longer holds the gate; the land record
 counts it as `dismissed_blocking`, and the READY decision row's summary says
 `<n> critical/high dismissed: check the evidence` so the desk checks the
 dismissal before merging (`fleet-review` §Triage rubric).
@@ -1775,6 +1776,58 @@ true) clears an outdated finding by anyone but `review.login`: a block finding
 (a CodeRabbit `major` included) once its reviewer has reviewed the current
 head. The other `review_gate` keys stay parseable but do not affect the land
 gate.
+
+#### Dispositions block
+
+A PR conversation comment (an issue comment, not a review comment) can answer
+review threads in one place. Its header line opens a block, and the first blank
+line or the end of the comment closes it. Text before the header is ignored, and
+a comment may carry more than one block.
+
+```
+Mergewake-Dispositions:
+r<thread> fixed <sha>
+r<thread> dismiss <evidence>
+r<thread> defer hk <task id>
+```
+
+- `r<thread>` is `r` plus the numeric id of the finding's first comment: the
+  `<id>` in its `#discussion_r<id>` link.
+- The verbs are case-insensitive: `fixed <7-40 hex>`, `dismiss <evidence>` (the
+  rest of the line, with at least one word), and `defer hk <id>`.
+
+Each line is checked the way a reply on its thread is checked:
+
+1. **Who:** the comment's author must be able to answer that thread by a reply:
+   not the finding's own author, under the same fleet-author and own-login rules.
+2. **fixed:** the same check as a `Fixed in <sha>` reply: the commit must come
+   after the head the finding was posted on and be in the PR head's history.
+3. **defer:** the same check as a `Disposition: defer` reply: the task must be an
+   existing hk task other than the PR's own task.
+4. **dismiss:** the same as a `Dismiss:` reply. For a critical/high finding, the
+   rules for when a dismissal counts apply unchanged.
+5. **Both grades:** a line answers critical/high findings (`blocking_findings`)
+   and medium/low triage (`triage_unanswered`) alike.
+6. **Precedence:** for one thread, the newest valid disposition wins by creation
+   time, across thread replies and block lines. Two blocks naming the same
+   thread: the newer comment's line wins. A refused line never overrides an
+   earlier valid disposition. A thread resolved on GitHub stays as it is.
+
+A refused line is one that fails any rule above, names no thread, or does not
+parse. For each one, mergewake:
+
+- writes nothing to GitHub;
+- leaves the thread unanswered, with its existing hold reason;
+- names it to the author in the next findings delivery as
+  `disposition refused: r<thread> <reason>`, on the thread when the thread still
+  holds, or as a note alone when the line names no thread;
+- writes one audit row, `disposition-block-refused`, with the PR, the comment id,
+  the thread and the reason;
+- counts it in `mergewake pr-status` as `dispositions_refused:<n>`.
+
+Each block comment is audited once, as a `disposition-block` row with the PR, the
+comment id, its lines, and the accepted and refused counts. Thread replies work
+as before.
 
 ### Patch-id review verdicts
 

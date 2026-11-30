@@ -121,6 +121,9 @@ type Snapshot struct {
 	Fresh      *github.PRFresh `json:"fresh"`
 	FreshAt    *time.Time      `json:"fresh_at"`
 	Source     string          `json:"source"`
+
+	// DispositionsRefused counts the dispositions-block lines the last pass refused.
+	DispositionsRefused int `json:"dispositions_refused"`
 }
 
 // Open reports whether the PR was still open when observed.

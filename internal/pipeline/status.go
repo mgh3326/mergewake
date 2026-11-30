@@ -20,13 +20,14 @@ func (s *Service) recordStatus(r config.Repo, pr github.Pull, v gateVerdict, sta
 	}
 	snap := prstatus.Snapshot{
 		Repo: r.Name, PR: pr.Number, Head: pr.Head.SHA, State: v.State, Reasons: v.Reasons,
-		Checks:     v.Status.Checks,
-		Review:     prstatus.Review{Passes: passes, Done: v.Status.Done, Inherited: v.Review.Inherited},
-		Threads:    v.Status.Threads,
-		Findings:   v.Status.Findings,
-		BaseFresh:  v.Status.BaseFresh,
-		BaseBehind: v.Review.BaseBehind,
-		ObservedAt: s.now().UTC(),
+		Checks:              v.Status.Checks,
+		Review:              prstatus.Review{Passes: passes, Done: v.Status.Done, Inherited: v.Review.Inherited},
+		Threads:             v.Status.Threads,
+		Findings:            v.Status.Findings,
+		BaseFresh:           v.Status.BaseFresh,
+		BaseBehind:          v.Review.BaseBehind,
+		DispositionsRefused: v.Status.DispositionsRefused,
+		ObservedAt:          s.now().UTC(),
 	}
 	if s.writeStatus(r, snap) {
 		// The decision covers any re-evaluation requested before the pass began.

@@ -65,6 +65,8 @@ type gateEvidence struct {
 	Threads   prstatus.Threads
 	Findings  []prstatus.Finding
 	BaseFresh *bool
+	// DispositionsRefused counts the dispositions-block lines this pass refused.
+	DispositionsRefused int
 }
 
 // reviewRecord is what the gate knows about a PR's review, printed by
@@ -404,6 +406,14 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 	}
 	fixes := s.fixVerifier(ctx, r.Name, pr)
 	deferRule := s.deferTaskRule(ctx, r, pr)
+	// The dispositions blocks in the conversation count as replies on their
+	// threads, so every read below sees them (see dispositions.go).
+	var refused int
+	fb, refused, e = s.foldDispositionsPass(ctx, r, pr, fb, dispositionCheck{fixes: fixes, defers: deferRule, own: login, fleet: s.Config.Review.FleetAuthors}, false /* gate reads only */)
+	if e != nil {
+		return v, e
+	}
+	v.Status.DispositionsRefused = refused
 	var holding map[string]bool
 	_, _, v.Review.Findings, holding = gradeThreadsDetailedWithDefer(fb, gate.WithOwnLogin(login), login, class, fastLane, fixes.verified, deferRule, s.Config.Review.FleetAuthors)
 	if deferRule != nil && deferRule.err != nil {
