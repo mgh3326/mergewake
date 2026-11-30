@@ -934,7 +934,10 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// and an ended one fails the pass here rather than spawning a
 		// replacement that no one counts.
 		if async && resumed && (!placed || unlanded) {
-			if code, why, ended := x.reviewerRequestEnded(ctx, rj); ended {
+			if code, why, status, ended := x.reviewerRequestEnded(ctx, rj); ended {
+				if kind, refused := secretRefusalKind(status); refused {
+					return out, x.holdSecretRefusal(ctx, plan, rj, kind, leaseSHA)
+				}
 				if e := x.failEndedRequest(ctx, plan, rj, code, why, leaseSHA); e != nil {
 					return out, e
 				}
@@ -972,6 +975,13 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			// recorded value stays.
 			args = withoutWaitFlags(rj.Args)
 		} else {
+			// A head whose brief hk refused for secret-like content is held, not
+			// respawned: the gate fails the pass as a block, and it spawns only the
+			// one retry an hour after the refusal.
+			if e := s.secretHoldGate(ctx, x.repo, pr); e != nil {
+				x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
+				return out, e
+			}
 			// The lost reviewers of this pass outlive the record they were replaced
 			// under: a fresh spawn after a refused or dead one still excludes their pools.
 			durable, loadErr := s.loadReplacedReviewers(x.repo.Name, pr.Number, plan.pass, pr.Head.SHA)
@@ -1680,10 +1690,10 @@ var spawnRequestID = regexp.MustCompile(`\brequest=(\S+)`)
 // request instead starts a new attempt that is refused again on every
 // evaluation (hk 5001). The JSON distinguishes the request state and its rc
 // from status-read errors, whose exit codes can overlap the hub's rc.
-func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewerJob) (int, string, bool) {
+func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewerJob) (int, string, string, bool) {
 	m := spawnRequestID.FindStringSubmatch(rj.Spawned)
 	if m == nil {
-		return 0, "", false
+		return 0, "", "", false
 	}
 	id := m[1]
 	timeout := 10 * time.Second
@@ -1704,13 +1714,44 @@ func (x *panewireExecutor) reviewerRequestEnded(ctx context.Context, rj reviewer
 	}
 	status, ended := spawnStatusJSONEndsRequest(output, id)
 	if !ended {
-		return 0, "", false
+		return 0, "", "", false
 	}
 	code := status.RC
 	if code == 0 {
 		code = exitStatus(err)
 	}
-	return code, fmt.Sprintf("request %s ended with exit %d", id, code), true
+	// The raw status comes back too: it carries hk's refusal reason, which
+	// secretRefusalKind reads.
+	return code, fmt.Sprintf("request %s ended with exit %d", id, code), string(output), true
+}
+
+// holdSecretRefusal answers a resumed record whose hub request hk refused for
+// secret-like content in the brief. A respawn would meet the same refusal, so
+// the head is held (see review_secret_hold.go) instead of failing the pass as
+// a reviewer failure. The record and its checkout go, and the lease is
+// released. The returned error is an ErrReviewBlocked, which counts no failure.
+// The record is kept if the hold cannot be written, so the next run reads the
+// request again.
+func (x *panewireExecutor) holdSecretRefusal(ctx context.Context, plan *passPlan, rj reviewerJob, kind, leaseSHA string) error {
+	s, pr := x.s, x.pr
+	if e := s.recordSecretRefusal(ctx, x.repo, pr, kind); e != nil {
+		return e
+	}
+	// The next run's label comes from the clock, as in failEndedRequest.
+	if e := s.saveDeadLabel(x.repo.Name, pr.Number, plan.pass, deadReviewerLabel{Head: pr.Head.SHA, Label: rj.Label, Replacements: rj.Replacements}); e != nil {
+		return e
+	}
+	if e := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); e != nil {
+		return e
+	}
+	// No pane was placed, so the dead checkout runs nothing and goes.
+	if rj.Checkout != "" {
+		c, cancel := reportContext(ctx)
+		_, _ = s.gitIn(c, config.Expand(x.repo.Root), "worktree", "remove", "--force", rj.Checkout)
+		cancel()
+	}
+	x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", kind)
+	return fmt.Errorf("%w: hk refused the reviewer brief for secret-like content (%s)", ErrReviewBlocked, kind)
 }
 
 // syncWait is how far a synchronous pass got with the reviewer its spawn
