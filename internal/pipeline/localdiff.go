@@ -126,8 +126,10 @@ func (s *Service) localDiff(ctx context.Context, r config.Repo, pr github.Pull) 
 // head carries it verbatim, count-aware per path, looked up under the path the
 // file has at head (following the merge's rename and any rename up to head).
 // An edit kept from a merge resolution is a drop; intentional edits belong in a
-// regular commit after the merge (hk 7021, hk 7032). The verdict is cached for
-// an unchanged base/head pair.
+// regular commit after the merge (hk 7021, hk 7032). A lost line the current
+// base no longer carries is not a drop: the base rewrote or deleted it on its
+// own, so the PR did not lose it (hk 7636). The verdict is cached for an
+// unchanged base/head pair.
 func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr github.Pull) ([]string, error) {
 	root := config.Expand(r.Root)
 	if root == "" || s.Runner == nil || pr.Head.SHA == "" || pr.Base.SHA == "" {
@@ -221,9 +223,10 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 		if err != nil || forkPoint == "" {
 			return nil, fmt.Errorf("find fork point for merge %s", merge)
 		}
-		// headRenames maps each path this merge renamed to its path at head. It
-		// is read once per merge, and only when the merge lost a line.
-		var headRenames map[string]string
+		// headRenames and baseRenames map each path this merge renamed to its path
+		// at head and at the current base. Each is read once per merge, and only
+		// when the merge lost a line.
+		var headRenames, baseRenames map[string]string
 		introducedText, err := field("rev-list", parents[2], "^"+forkPoint)
 		if err != nil {
 			return nil, fmt.Errorf("list commits introduced by merge %s: %w", merge, err)
@@ -288,7 +291,18 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 					if renamed, ok := headRenames[mergePath]; ok {
 						headPath = renamed
 					}
-					key := dropCandidate{commit: commit, base: parents[2], path: path, headPath: headPath}
+					if baseRenames == nil {
+						renamesToBase, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", merge, pr.Base.SHA)
+						if err != nil {
+							return nil, fmt.Errorf("read renames from merge %s to base: %w", merge, err)
+						}
+						baseRenames = renamedPaths(renamesToBase)
+					}
+					basePath := mergePath
+					if renamed, ok := baseRenames[mergePath]; ok {
+						basePath = renamed
+					}
+					key := dropCandidate{commit: commit, base: parents[2], path: path, headPath: headPath, basePath: basePath}
 					if !candidateSeen[key] {
 						candidateSeen[key] = true
 						dropCandidates = append(dropCandidates, key)
@@ -331,12 +345,28 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 		for _, line := range headOriginalLines {
 			headOriginalAll[line.text]++
 		}
+		// The current base is read only for a line that would be a drop, so a
+		// base that never moved past the line costs no extra blame. The PR is
+		// blamed for a copy only when the current base still holds more copies
+		// than the head does: a head that already carries every copy the base
+		// holds lost nothing the base still has (hk 7636).
+		var currentAll map[string]int
 		for _, line := range baseLines {
 			carried := max(headAll[line.text], headOriginalAll[line.text])
-			if line.origin == c.commit && baseAll[line.text] > carried {
-				affected[c.commit] = true
-				break
+			if line.origin != c.commit || baseAll[line.text] <= carried {
+				continue
 			}
+			if currentAll == nil {
+				currentAll, err = currentBaseCounts(git, pr.Base.SHA, c, blames)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if currentAll[line.text] <= carried {
+				continue
+			}
+			affected[c.commit] = true
+			break
 		}
 	}
 	var dropped []string
@@ -433,12 +463,43 @@ func renamedPaths(status string) map[string]string {
 // (a merge's second parent) carries them at path and the merge does not. The
 // head's copy of them lives at headPath, which equals path unless a rename
 // moved the file; a copy at path itself, if the head still has that path,
-// also carries them.
+// also carries them. basePath is the file's path at the current base, and the
+// base's copy of them lives there, as headPath does at head.
 type dropCandidate struct {
 	commit   string
 	base     string
 	path     string
 	headPath string
+	basePath string
+}
+
+// currentBaseCounts counts the line texts the current base holds for a
+// candidate's file, the way the head check counts them: at basePath, and at
+// path too when a rename moved the file, taking the larger count per text.
+func currentBaseCounts(git func(...string) (string, error), base string, c dropCandidate, blames map[string][]blameLine) (map[string]int, error) {
+	lines, err := fileBlame(git, base, c.basePath, blames)
+	if err != nil {
+		return nil, fmt.Errorf("read current base line texts for %s: %w", c.basePath, err)
+	}
+	counts := map[string]int{}
+	for _, line := range lines {
+		counts[line.text]++
+	}
+	if c.basePath == c.path {
+		return counts, nil
+	}
+	original, err := fileBlame(git, base, c.path, blames)
+	if err != nil {
+		return nil, fmt.Errorf("read current base line texts for %s: %w", c.path, err)
+	}
+	originalCounts := map[string]int{}
+	for _, line := range original {
+		originalCounts[line.text]++
+	}
+	for text, n := range originalCounts {
+		counts[text] = max(counts[text], n)
+	}
+	return counts, nil
 }
 
 // blameLine is one line of a file at a revision and the commit that last set it.

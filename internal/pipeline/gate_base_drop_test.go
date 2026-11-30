@@ -109,6 +109,9 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 		if err := os.WriteFile(filepath.Join(src, "large.txt"), []byte(strings.Repeat("z", (4<<20)+1024)+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
+	} else if mode == "two_copies" {
+		// The base adds the same line twice in one commit; the merge drops both.
+		write("legacy line\nbase addition\nbase addition\n")
 	} else {
 		write("legacy line\nbase addition\n")
 	}
@@ -125,7 +128,7 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 		write("feature top\nlegacy line\nmiddle\nend\n")
 		baseDropGit(t, src, "commit", "-am", "feature adds a line at the top")
 		baseDropGit(t, src, "merge", "--no-ff", "-s", "ours", "main", "-m", "drop base addition")
-	case "duplicate", "doubleplus", "paths", "literal_path", "long_blame", "large":
+	case "duplicate", "doubleplus", "paths", "literal_path", "long_blame", "large", "two_copies":
 		baseDropGit(t, src, "merge", "--no-ff", "-s", "ours", "main", "-m", "drop base addition")
 	case "duplicate_other_occurrence":
 		write("func A() {\n}\nfunc B() {\nreturn errors.New(\"x\")\n}\n")
@@ -745,6 +748,172 @@ func TestGateBaseDropBlameOverflowIsBlameLimit(t *testing.T) {
 	}
 	if !slices.Contains(v.Reasons, "base_drop_unverified:blame_limit") {
 		t.Fatalf("overflowing blame reasons = %v, want base_drop_unverified:blame_limit", v.Reasons)
+	}
+}
+
+// baseMovedDropRepo is a drop fixture after the base moves on: the PR merged
+// the base's added line away, then the base commits a change to that line. The
+// PR head either catches up with the new base (rewrite, delete) or has not
+// caught up yet (still_carries, partly_carries). The returned base is the new
+// base tip.
+func baseMovedDropRepo(t *testing.T, mode string) (root, base, head string) {
+	t.Helper()
+	dropMode := "drop"
+	if mode == "partly_carries" {
+		// The base side holds two copies of the line, so one copy can outlive the drop.
+		dropMode = "two_copies"
+	}
+	root, _, head = baseDropRepo(t, dropMode)
+	baseDropGit(t, root, "config", "user.email", "test@example.com")
+	baseDropGit(t, root, "config", "user.name", "test")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "tracked.txt"), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseDropGit(t, root, "switch", "main")
+	switch mode {
+	case "rewrite":
+		write("legacy line\nbase rewritten\n")
+	case "delete":
+		write("legacy line\n")
+	case "still_carries":
+		write("legacy line\nbase addition\nbase other\n")
+	case "partly_carries":
+		write("legacy line\nbase addition\n")
+	default:
+		t.Fatalf("unknown mode %q", mode)
+	}
+	baseDropGit(t, root, "commit", "-am", "base moves on")
+	base = baseDropGit(t, root, "rev-parse", "HEAD")
+	baseDropGit(t, root, "switch", "feature")
+	if mode == "rewrite" || mode == "delete" {
+		merge := exec.Command("git", "-C", root, "merge", "--no-ff", "main", "-m", "catch up with base")
+		if mode == "rewrite" {
+			// The drop merge and the base both changed the same line, so the catch-up
+			// conflicts. The PR resolves it to the base's new text, as a real author does.
+			if out, err := merge.CombinedOutput(); err == nil {
+				t.Fatalf("expected merge conflict, got success: %s", out)
+			}
+			write("legacy line\nbase rewritten\n")
+			baseDropGit(t, root, "add", "tracked.txt")
+			baseDropGit(t, root, "commit", "-m", "catch up with base")
+		} else if out, err := merge.CombinedOutput(); err != nil {
+			t.Fatalf("catch-up merge: %v\n%s", err, out)
+		}
+	}
+	head = baseDropGit(t, root, "rev-parse", "HEAD")
+	// The PR head is fetched from the source repository's pull ref, so the source
+	// must hold the head this fixture returns.
+	baseDropGit(t, root, "push", "origin", head+":refs/pull/7/head")
+	return root, base, head
+}
+
+// baseMovedCheck runs the base-drop check for PR 7 with its head fetched from the
+// pull ref, the same path the pipeline takes for a real PR.
+func baseMovedCheck(t *testing.T, root, base, head string) []string {
+	t.Helper()
+	s, _, _, _, r := setup(t)
+	r.Root = root
+	s.Runner = &realGitRunner{fakeRunner: *s.Runner.(*fakeRunner)}
+	pr := github.Pull{Number: 7, Base: github.Ref{Ref: "main", SHA: base}, Head: github.Ref{Ref: "feature", SHA: head}}
+	pr.Head.Repo.FullName = r.Name
+	got, err := s.baseChangesDropped(context.Background(), r, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A merge drops a base line, the base then rewrites that line, and the PR head
+// carries the new base: the drop is the base's own change, not the PR's.
+func TestBaseDropExcusesLineBaseRewrote(t *testing.T) {
+	root, base, head := baseMovedDropRepo(t, "rewrite")
+	if got := baseMovedCheck(t, root, base, head); len(got) != 0 {
+		t.Fatalf("base rewrote the dropped line, but the check reports a drop: %v", got)
+	}
+}
+
+// The base deleted the dropped line entirely, so it no longer carries it.
+func TestBaseDropExcusesLineBaseDeleted(t *testing.T) {
+	root, base, head := baseMovedDropRepo(t, "delete")
+	if got := baseMovedCheck(t, root, base, head); len(got) != 0 {
+		t.Fatalf("base deleted the dropped line, but the check reports a drop: %v", got)
+	}
+}
+
+// The base still carries the dropped line, so the merge's loss is still a drop
+// unless the head carries it. The head has not caught up with the base here.
+func TestBaseDropKeepsLineBaseStillCarries(t *testing.T) {
+	root, base, head := baseMovedDropRepo(t, "still_carries")
+	if got := baseMovedCheck(t, root, base, head); len(got) != 1 {
+		t.Fatalf("base still carries the dropped line, want one drop commit: %v", got)
+	}
+}
+
+// The base side holds two copies of the line, the merge drops both, and the base
+// later removes one copy. The base still holds a copy the head does not, so the
+// drop stands even though the base no longer holds every copy it had.
+func TestBaseDropKeepsWhenBaseStillCarriesOneCopy(t *testing.T) {
+	root, base, head := baseMovedDropRepo(t, "partly_carries")
+	if got := baseMovedCheck(t, root, base, head); len(got) != 1 {
+		t.Fatalf("base still carries one copy the head lacks, want one drop commit: %v", got)
+	}
+}
+
+// baseRenamedDropRepo is the rename form of the drop: the PR renames the file
+// and a merge keeps the renamed side, losing the base's added line. The base
+// then renames the file again and keeps the line under its new path, so the
+// base still carries the line and the drop must stand.
+func baseRenamedDropRepo(t *testing.T) (root, base, head string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "source")
+	if err := os.MkdirAll(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	baseDropGit(t, src, "init", "-b", "main")
+	baseDropGit(t, src, "config", "user.email", "test@example.com")
+	baseDropGit(t, src, "config", "user.name", "test")
+	write := func(dir, name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(src, "tracked.txt", renameFork)
+	baseDropGit(t, src, "add", ".")
+	baseDropGit(t, src, "commit", "-m", "fork point")
+	fork := baseDropGit(t, src, "rev-parse", "HEAD")
+	write(src, "tracked.txt", renameFork+"base addition\n")
+	baseDropGit(t, src, "commit", "-am", "base adds line")
+	baseDropGit(t, src, "switch", "-c", "feature", fork)
+	baseDropGit(t, src, "mv", "tracked.txt", "renamed.txt")
+	baseDropGit(t, src, "commit", "-m", "rename file")
+	baseDropGit(t, src, "merge", "--no-ff", "-s", "ours", "main", "-m", "drop base addition")
+	baseDropGit(t, src, "update-ref", "refs/pull/7/head", "HEAD")
+	root = filepath.Join(t.TempDir(), "checkout")
+	if out, err := exec.Command("git", "clone", src, root).CombinedOutput(); err != nil {
+		t.Fatalf("clone test repo: %v\n%s", err, out)
+	}
+	baseDropGit(t, root, "config", "user.email", "test@example.com")
+	baseDropGit(t, root, "config", "user.name", "test")
+	baseDropGit(t, root, "switch", "main")
+	baseDropGit(t, root, "mv", "tracked.txt", "final.txt")
+	baseDropGit(t, root, "commit", "-m", "base renames the file and keeps the line")
+	base = baseDropGit(t, root, "rev-parse", "HEAD")
+	baseDropGit(t, root, "switch", "feature")
+	head = baseDropGit(t, root, "rev-parse", "HEAD")
+	return root, base, head
+}
+
+// The base renames the file after the drop merge and keeps the line under the
+// new path. The check must follow that rename, or it would read the base's file
+// as missing and excuse a drop the base still carries.
+func TestBaseDropFollowsBaseRenameToKeptLine(t *testing.T) {
+	root, base, head := baseRenamedDropRepo(t)
+	if got := baseMovedCheck(t, root, base, head); len(got) != 1 {
+		t.Fatalf("base renamed the file and still carries the dropped line, want one drop commit: %v", got)
 	}
 }
 
