@@ -60,6 +60,27 @@ func TestRateLimitedMergeRemainsDefiniteRefusal(t *testing.T) {
 	}
 }
 
+func TestNewClientDoesNotPaceContentPosts(t *testing.T) {
+	posts := 0
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		w.WriteHeader(http.StatusCreated)
+	})
+	waits := 0
+	c.waitUntil = func(context.Context, time.Time) error {
+		waits++
+		return nil
+	}
+	for range 2 {
+		if _, err := c.request(context.Background(), http.MethodPost, "/repos/example/project/issues/7/comments", "application/json", []byte(`{"body":"hello"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if posts != 2 || waits != 0 {
+		t.Fatalf("posts=%d sleeper calls=%d; fresh clients should not pace content posts", posts, waits)
+	}
+}
+
 func TestContentPostsPacedPerCredentialWithFakeClock(t *testing.T) {
 	clock := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
 	var starts []time.Time
@@ -68,6 +89,7 @@ func TestContentPostsPacedPerCredentialWithFakeClock(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	})
 	c.Now = func() time.Time { return clock }
+	c.ContentPostInterval = time.Second
 	c.waitUntil = func(_ context.Context, until time.Time) error {
 		if until.After(clock) {
 			clock = until

@@ -23,6 +23,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// GitHub request timing defaults keep content creation below GitHub's
+// secondary limit while allowing tests and HTTP fakes to opt in explicitly.
+const (
+	DefaultGitHubContentPostInterval = time.Second
+	DefaultGitHubSecondaryLimitWait  = time.Minute
+	DefaultGitHubSecondaryLimitMax   = 15 * time.Minute
+)
+
 type Reviewer struct {
 	Family      string   `yaml:"family"`
 	Command     string   `yaml:"command"`

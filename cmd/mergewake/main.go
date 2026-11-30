@@ -26,6 +26,12 @@ import (
 var version = "dev"
 var commit = "unknown"
 
+func configureGitHubClient(gh *github.Client) {
+	gh.ContentPostInterval = config.DefaultGitHubContentPostInterval
+	gh.SecondaryLimitInitial = config.DefaultGitHubSecondaryLimitWait
+	gh.SecondaryLimitMaximum = config.DefaultGitHubSecondaryLimitMax
+}
+
 const usage = `mergewake: the after-merge pipeline for your agent fleet
 
 Usage: mergewake <command> [flags]
@@ -194,6 +200,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return e
 	}
 	gh := github.New(token)
+	configureGitHubClient(gh)
 	if !*dry {
 		gh.Changes = integrations.NewChangeWriter(nil, c.StateDir)
 		gh.ChangeLogin = c.Review.Login

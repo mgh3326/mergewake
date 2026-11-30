@@ -145,6 +145,9 @@ func waitUntil(ctx context.Context, until time.Time) error {
 }
 
 func (c *Client) wait(ctx context.Context, until time.Time) error {
+	if !until.After(c.now()) {
+		return ctx.Err()
+	}
 	if c.waitUntil != nil {
 		return c.waitUntil(ctx, until)
 	}
@@ -223,7 +226,7 @@ func (c *Client) beginRequest(ctx context.Context, key string, fresh bool, cred 
 		p.mu.Lock()
 		rateWait := p.rate[cred]
 		wait := rateWait
-		if content && p.contentNext[cred].After(wait.until) {
+		if content && c.ContentPostInterval > 0 && p.contentNext[cred].After(wait.until) {
 			wait.until = p.contentNext[cred]
 			wait.reason = "content pacing"
 		}
@@ -264,13 +267,13 @@ func (c *Client) beginRequest(ctx context.Context, key string, fresh bool, cred 
 		}
 		p.mu.Unlock()
 		if !again.until.After(c.now()) {
-			if content {
+			if content && c.ContentPostInterval > 0 {
 				p.mu.Lock()
 				at := c.now()
 				if p.contentNext[cred].After(at) {
 					at = p.contentNext[cred]
 				}
-				p.contentNext[cred] = at.Add(time.Second)
+				p.contentNext[cred] = at.Add(c.ContentPostInterval)
 				p.mu.Unlock()
 				if err := c.wait(ctx, at); err != nil {
 					<-gate
@@ -379,7 +382,15 @@ func (c *Client) observeRateLimit(cred string, h http.Header, code int, secondar
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := c.now()
-	until := now.Add(time.Minute)
+	initial := c.SecondaryLimitInitial
+	if initial <= 0 {
+		initial = time.Minute
+	}
+	maximum := c.SecondaryLimitMaximum
+	if maximum <= 0 {
+		maximum = 15 * time.Minute
+	}
+	until := now.Add(initial)
 	retryAfter := h.Get("Retry-After")
 	if retryAfter != "" {
 		if n, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && n >= 0 {
@@ -389,9 +400,9 @@ func (c *Client) observeRateLimit(cred string, h http.Header, code int, secondar
 		}
 	} else if secondary {
 		p.secondaryRetries[cred]++
-		delay := time.Minute
-		for i := 1; i < p.secondaryRetries[cred] && delay < 15*time.Minute; i++ {
-			delay = min(delay*2, 15*time.Minute)
+		delay := initial
+		for i := 1; i < p.secondaryRetries[cred] && delay < maximum; i++ {
+			delay = min(delay*2, maximum)
 		}
 		until = now.Add(delay)
 	}

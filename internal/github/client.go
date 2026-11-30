@@ -52,6 +52,14 @@ type Client struct {
 	// Now supplies the client's current time; nil means time.Now. Rate-limit
 	// waits remain real, context-aware sleeps in production.
 	Now func() time.Time
+	// ContentPostInterval spaces content-creating POST requests per credential.
+	// It is zero on New clients used by tests and HTTP fakes; production wires
+	// the operator config default.
+	ContentPostInterval time.Duration
+	// SecondaryLimitInitial and SecondaryLimitMaximum configure secondary-limit
+	// backoff. Zero values use the GitHub defaults.
+	SecondaryLimitInitial time.Duration
+	SecondaryLimitMaximum time.Duration
 	// waitUntil is replaceable in tests; production waits remain context-aware timers.
 	waitUntil func(context.Context, time.Time) error
 	// Polling honours X-Poll-Interval waits between requests sharing a key.

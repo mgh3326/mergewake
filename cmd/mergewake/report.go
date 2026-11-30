@@ -51,6 +51,7 @@ func runReport(ctx context.Context, args []string, out, stderr io.Writer) error 
 		return e
 	}
 	gh := github.New(token)
+	configureGitHubClient(gh)
 	gh.Stderr = stderr
 	report, e := pipeline.ReviewLatency(ctx, c.StateDir, repos, c.Review.Login, time.Now().Add(-time.Duration(*days)*24*time.Hour), gh)
 	if e != nil {
