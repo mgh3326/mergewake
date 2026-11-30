@@ -525,6 +525,14 @@ func TestGateFixClaimAfterARebuild(t *testing.T) {
 			g.pullCommits = []github.Commit{commit(x1, "t-p1"), commit(x2, "t-p2"), commit(fix, "t-fix"), commit(p2, "t-p2"), commit(shaA, "t-fix")}
 			g.notAncestor[[2]string{p2, fix}] = true
 		}, "blocking_findings:1", false},
+		{"a posted head past the PR commit list's cut, still in history, keeps the strict rule", []string{p1, p2}, func(g *fakeGH) {
+			// The PR has more than 250 commits, so the list stops before P2
+			// and shows an earlier X2 with P2's tree. X2 comes before F, and
+			// F is not after P2, which is still in the head's history.
+			g.trees[p2] = "t-p2"
+			g.pullCommits = []github.Commit{commit(x1, "t-p1"), commit(x2, "t-p2"), commit(fix, "t-fix"), commit(shaA, "t-fix")}
+			g.notAncestor[[2]string{p2, fix}] = true
+		}, "blocking_findings:1", false},
 		{"a PR commit list GitHub cannot read holds the verdict", []string{p1}, func(g *fakeGH) {
 			g.pullCommitsErr = errors.New("GitHub GET /pulls/7/commits: HTTP 502")
 		}, "", true},
@@ -577,7 +585,7 @@ func TestFixVerifierReadsThePRCommitsOncePerPass(t *testing.T) {
 	xc := github.Commit{SHA: x}
 	xc.Commit.Tree.SHA = "t"
 	g.pullCommits = []github.Commit{xc, {SHA: fix}, {SHA: shaA}}
-	g.notAncestor = map[[2]string]bool{{p1, fix}: true, {p2, fix}: true}
+	g.notAncestor = map[[2]string]bool{{p1, fix}: true, {p2, fix}: true, {p1, g.pull.Head.SHA}: true, {p2, g.pull.Head.SHA}: true}
 	v := s.fixVerifier(context.Background(), r.Name, g.pull)
 	for _, posted := range []string{p1, p2, p1} {
 		if !v.verified(fix, posted) {
