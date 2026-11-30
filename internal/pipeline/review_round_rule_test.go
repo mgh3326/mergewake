@@ -1320,29 +1320,26 @@ func TestRoundRule_LadderRc2Refusals(t *testing.T) {
 
 	t.Run("pane_busy_retries_but_hub_job_not_live_does_not", func(t *testing.T) {
 		t.Run("pane_busy", func(t *testing.T) {
+			// Owed, not capped: the same head asks once, and the step stays
+			// unsettled with no notice of mergewake's own.
 			s, _, n, run, r := setup(t, "panewire: pane_busy: the author pane is busy")
-			for i := 0; i < ladderPaneBusyMaxCalls; i++ {
-				deliver(t, s, r)
-				st := s.loadRoundRuleState(r.Name, 7)
-				if i < ladderPaneBusyMaxCalls-1 && st.escalated() {
-					t.Fatalf("pane_busy settled after call %d", i+1)
-				}
+			deliver(t, s, r)
+			deliver(t, s, r)
+			if calls, _, _ := escalateSnapshot(run); calls != 1 {
+				t.Fatalf("pane_busy calls on one head = %d, want 1", calls)
 			}
-			if calls, _, _ := escalateSnapshot(run); calls != ladderPaneBusyMaxCalls {
-				t.Fatalf("pane_busy calls = %d, want %d", calls, ladderPaneBusyMaxCalls)
-			}
-			if st := s.loadRoundRuleState(r.Name, 7); st.LadderRefusalCode != "pane_busy" {
+			st := s.loadRoundRuleState(r.Name, 7)
+			if st.LadderRefusalCode != "pane_busy" {
 				t.Fatalf("pane_busy code in state = %q", st.LadderRefusalCode)
+			}
+			if st.escalated() {
+				t.Fatal("pane_busy settled the owed step")
 			}
 			if !strings.Contains(strings.Join(auditLines(t, s, r.Name), "\n"), `"code":"pane_busy"`) {
 				t.Fatal("pane_busy code missing from audit")
 			}
 			if len(refusalEvents(n)) != 0 {
 				t.Fatalf("pane_busy sent CLI refusal notice: %+v", n.events)
-			}
-			st := s.loadRoundRuleState(r.Name, 7)
-			if !st.escalated() {
-				t.Fatal("pane_busy did not settle at retry bound")
 			}
 		})
 		t.Run("hub_pane_not_closed", func(t *testing.T) {
@@ -1419,43 +1416,36 @@ func TestRoundRule_LadderRc2Refusals(t *testing.T) {
 				t.Fatalf("notified value missing from ladder audit: %v", auditLines(t, s, r.Name))
 			}
 		})
-		t.Run("pane_busy_owner_lane_retries_then_no_notice", func(t *testing.T) {
-			// pane_busy keeps its retries whatever the field says; at the bound
-			// the owner-lane field means the hub already told the owner.
+		t.Run("pane_busy_owner_lane_no_notice", func(t *testing.T) {
+			// pane_busy is owed whatever the field says; mergewake sends no
+			// notice for it, the hub relays its own.
 			s, _, n, run, r := setup(t, "panewire: pane_busy: the author pane is busy notified=owner-lane")
-			for i := 0; i < ladderPaneBusyMaxCalls; i++ {
-				deliver(t, s, r)
+			deliver(t, s, r)
+			deliver(t, s, r)
+			if calls, _, _ := escalateSnapshot(run); calls != 1 {
+				t.Fatalf("pane_busy owner-lane calls on one head = %d, want 1", calls)
 			}
-			if calls, _, _ := escalateSnapshot(run); calls != ladderPaneBusyMaxCalls {
-				t.Fatalf("pane_busy owner-lane calls = %d, want %d", calls, ladderPaneBusyMaxCalls)
-			}
-			if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
-				t.Fatal("pane_busy owner-lane did not settle at retry bound")
+			if st := s.loadRoundRuleState(r.Name, 7); st.escalated() {
+				t.Fatal("pane_busy owner-lane settled the owed step")
 			}
 			if len(refusalEvents(n)) != 0 {
 				t.Fatalf("pane_busy owner-lane sent a notice: %+v", n.events)
 			}
 		})
-		t.Run("pane_busy_none_retries_then_notifies_once", func(t *testing.T) {
-			// The hub failed to relay: mergewake's one notice comes at the bound,
-			// after the retries, not before them.
+		t.Run("pane_busy_none_no_notice", func(t *testing.T) {
+			// Even when the hub did not relay, pane_busy stays owed and
+			// mergewake sends no notice of its own.
 			s, _, n, run, r := setup(t, "panewire: pane_busy: the author pane is busy notified=none")
-			for i := 0; i < ladderPaneBusyMaxCalls-1; i++ {
-				deliver(t, s, r)
+			deliver(t, s, r)
+			deliver(t, s, r)
+			if calls, _, _ := escalateSnapshot(run); calls != 1 {
+				t.Fatalf("pane_busy none calls on one head = %d, want 1", calls)
+			}
+			if st := s.loadRoundRuleState(r.Name, 7); st.escalated() {
+				t.Fatal("pane_busy none settled the owed step")
 			}
 			if len(refusalEvents(n)) != 0 {
-				t.Fatalf("pane_busy none notified before the retry bound: %+v", n.events)
-			}
-			deliver(t, s, r)
-			if calls, _, _ := escalateSnapshot(run); calls != ladderPaneBusyMaxCalls {
-				t.Fatalf("pane_busy none calls = %d, want %d", calls, ladderPaneBusyMaxCalls)
-			}
-			events := refusalEvents(n)
-			if len(events) != 1 {
-				t.Fatalf("pane_busy none notices = %d, want 1: %+v", len(events), n.events)
-			}
-			if strings.Contains(events[0].Text, "notified=") {
-				t.Errorf("notice carries the field: %s", events[0].Text)
+				t.Fatalf("pane_busy none sent a notice: %+v", n.events)
 			}
 		})
 		t.Run("none_on_listed_code_notifies_once", func(t *testing.T) {

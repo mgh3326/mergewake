@@ -27,11 +27,10 @@ const roundHoldNotifyDetailLimit = 512
 var errRoundHoldState = errors.New("round hold state persistence failed")
 
 // ladderPendingBound bounds how long a pending (rc 124) escalate-author may
-// be retried before the outcome is treated as ended without a successor.
+// be retried before the outcome is treated as ended without a successor. A
+// deferred call (rc 124 with code=deferred) has no such bound: the hub's lapse
+// ends it.
 const ladderPendingBound = 2 * time.Hour
-
-// ladderPaneBusyMaxCalls bounds retries after panewire cannot reach the author pane.
-const ladderPaneBusyMaxCalls = 3
 
 // ladderHubRefusalCodes are the rc 2 codes panewire's hub always relays to the
 // owner lane itself (panewire@2b1e4bfe hub_escalate_author.go), so mergewake
@@ -93,6 +92,57 @@ func ladderRefusal(output string) (code string, hub bool) {
 		}
 	}
 	return "", false
+}
+
+// ladderCodeField matches the code=<name> field of a panewire answer.
+var ladderCodeField = regexp.MustCompile(`(?:^|[\s:])code=([a-z_]+)`)
+
+// ladderDeferredFields matches the key=value fields of a deferred 124 answer:
+// "PENDING code=deferred reason=<reason> expires_at=<RFC 3339 UTC>".
+var (
+	ladderReasonField  = regexp.MustCompile(`(?:^|\s)reason=([a-z_]+)`)
+	ladderExpiresField = regexp.MustCompile(`(?:^|\s)expires_at=(\S+)`)
+)
+
+// ladderUnlandedEnds are the rc 2 codes that end an owed step without a
+// successor. The hub relays one owner event for each, so mergewake sends none
+// of its own for them.
+var ladderUnlandedEnds = []string{"deferred_expired", "task_closed", "job_mismatch", "job_not_live"}
+
+// ladderDeferredCode reads the deferred code of a panewire answer: "deferred"
+// on the rc 124 that the hub holds until the author is idle. Any other answer
+// returns "".
+func ladderDeferredCode(output string) string {
+	text := strings.TrimPrefix(strings.TrimSpace(output), "panewire: ")
+	if m := ladderCodeField.FindStringSubmatch(text); m != nil && m[1] == "deferred" {
+		return "deferred"
+	}
+	return ""
+}
+
+// ladderDeferredFieldValues returns the reason and expires_at of a deferred
+// answer, each "" when absent.
+func ladderDeferredFieldValues(output string) (reason, expires string) {
+	if m := ladderReasonField.FindStringSubmatch(output); m != nil {
+		reason = m[1]
+	}
+	if m := ladderExpiresField.FindStringSubmatch(output); m != nil {
+		expires = m[1]
+	}
+	return reason, expires
+}
+
+// ladderUnlandedEndCode reads an rc 2 answer that ends the step without a
+// successor: the leading code of the refusal, or "" when it is not one of the
+// ladderUnlandedEnds codes.
+func ladderUnlandedEndCode(text string) string {
+	text = strings.TrimPrefix(strings.TrimSpace(text), "panewire: ")
+	for _, code := range ladderUnlandedEnds {
+		if text == code || strings.HasPrefix(text, code+":") || strings.HasPrefix(text, code+" ") {
+			return code
+		}
+	}
+	return ""
 }
 
 // roundHoldNotifyDetail is a failed notify's error with panewire's stderr,
@@ -175,8 +225,28 @@ type roundRuleState struct {
 	LadderOutput    string    `json:"ladder_output,omitempty"`
 	LadderAt        time.Time `json:"ladder_at,omitzero"`
 	// LadderPendingSince is the first pending (rc 124) outcome; retries stop
-	// at ladderPendingBound and the step is treated as ended.
+	// at ladderPendingBound and the step is treated as ended. A deferred
+	// outcome does not set it.
 	LadderPendingSince time.Time `json:"ladder_pending_since,omitzero"`
+	// LadderOwed marks a started step that no outcome has ended yet (see
+	// setEscalated). LadderOwedSince is its first call; the round hold's event
+	// names it.
+	LadderOwed      bool      `json:"ladder_owed,omitempty"`
+	LadderOwedSince time.Time `json:"ladder_owed_since,omitzero"`
+	// LadderBusy is set when an older hub answered pane_busy. The owed step is
+	// then asked again once per new done head, not on every evaluation:
+	// LadderAttemptHead is the head of that answer.
+	LadderBusy        bool   `json:"ladder_busy,omitempty"`
+	LadderAttemptHead string `json:"ladder_attempt_head,omitempty"`
+	// LadderLanded is set when panewire escalated the author (rc 0); the batch
+	// of findings that call replaced went to the successor, not the old author.
+	LadderLanded bool `json:"ladder_landed,omitempty"`
+	// LadderNoJobHead is the head whose round wrote the one ladder-no-job row.
+	LadderNoJobHead string `json:"ladder_no_job_head,omitempty"`
+	// LadderDeferredReason and LadderDeferredExpires are the last deferred
+	// answer's reason and expires_at (RFC 3339 UTC); the round hold names them.
+	LadderDeferredReason  string `json:"ladder_deferred_reason,omitempty"`
+	LadderDeferredExpires string `json:"ladder_deferred_expires,omitempty"`
 	// LadderEndedNoSuccessor records an ended or unconfirmed outcome;
 	// LadderEndedEventSent marks its one owner-lane decision event delivered.
 	LadderEndedNoSuccessor bool   `json:"ladder_ended_no_successor,omitempty"`
@@ -218,12 +288,37 @@ func (st *roundRuleState) escalated() bool {
 	return st.LadderEscalated || st.Round3Escalated
 }
 
+// setEscalated records a terminal outcome: the step is over and no longer owed.
 func (st *roundRuleState) setEscalated(v bool, now time.Time, output string) {
 	st.LadderEscalated = v
 	st.Round3Escalated = v
 	st.LadderAt = now
 	st.LadderOutput = output
 	st.LadderPendingSince = time.Time{}
+	st.LadderOwed = false
+	st.LadderBusy = false
+}
+
+// ladderOwedNow reports whether a started ladder step is still owed. A state
+// written before LadderOwed existed counts as owed while its pending bound runs.
+func (st roundRuleState) ladderOwedNow() bool {
+	return !st.escalated() && (st.LadderOwed || !st.LadderPendingSince.IsZero())
+}
+
+// ladderCallDue reports whether an owed step is asked again on this pass.
+// Pending and deferred answers are asked on every pass; an old hub's pane_busy
+// waits for a new done head, so each review round asks once.
+func (st roundRuleState) ladderCallDue(head string, done bool) bool {
+	if !st.LadderBusy {
+		return true
+	}
+	return done && head != st.LadderAttemptHead
+}
+
+// ladderNoticesOwed reports whether an ended or refused step still owes its
+// owner-lane notice.
+func (st roundRuleState) ladderNoticesOwed() bool {
+	return (st.LadderEndedNoSuccessor && !st.LadderEndedEventSent) || st.ladderRefusalOwed()
 }
 
 func (st *roundRuleState) held() bool {
@@ -429,13 +524,16 @@ func (s *Service) escalateAuthorRound3(ctx context.Context, r config.Repo, pr gi
 	s.escalateAuthorLadder(ctx, r, pr, fb, o, 3, st)
 }
 
-// escalateAuthorLadder executes `panewire escalate-author` once per (task, PR, round ladder)
+// escalateAuthorLadder executes `panewire escalate-author` for the ladder step
 // and acts on its exit code (panewire docs/escalate-author.md): 0 escalated,
-// 2 intact, 124 pending — retried by a later evaluation, the call is
-// idempotent — and 1 ended or unconfirmed. Any other code or a run error keeps
-// the old behaviour: marked escalated and audited as an error. The whole step
-// runs under the round-rule state lock, so two evaluations of the same PR
-// cannot call panewire twice.
+// 2 intact, 124 pending or deferred, 1 ended or unconfirmed. Any other code or
+// a run error keeps the old behaviour: marked escalated and audited as an error.
+// A started step stays owed until one of those outcomes ends it (setEscalated):
+// a pending call is retried by a later evaluation, a deferred one until the
+// hub ends it, and an old hub's pane_busy once per new done head. The whole
+// step runs under the round-rule state lock, so two evaluations of the same PR
+// cannot call panewire twice. The caller reads st.LadderLanded to learn whether
+// this call escalated the author.
 func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, o Options, ladderRound int, st *roundRuleState) {
 	if o.DryRun {
 		return
@@ -460,8 +558,24 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		return
 	}
 
+	now := s.now().UTC()
+	if st.LadderOwedSince.IsZero() {
+		st.LadderOwedSince = now
+	}
+	st.LadderOwed = true
+
 	task, _ := s.prTask(ctx, r, pr)
 	job, _, _, _ := s.boundJob(ctx, task)
+	if job == "" {
+		// Nothing is bound to escalate yet: the step stays owed for a later
+		// evaluation, and the round records the gap once.
+		if st.LadderNoJobHead != pr.Head.SHA {
+			st.LadderNoJobHead = pr.Head.SHA
+			_ = s.audit(r.Name, "ladder-no-job", map[string]any{"pr": pr.Number, "round": ladderRound, "head": pr.Head.SHA, "task": task}, o.DryRun)
+		}
+		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		return
+	}
 
 	data, fit, err := buildFindingsFile(fb)
 	if err != nil {
@@ -507,10 +621,11 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		out, err = s.Runner.Run(cmdCtx, "panewire", args, "", "")
 	}
 	outputStr := strings.TrimSpace(string(out))
-	now := s.now().UTC()
+	now = s.now().UTC()
 
 	if err == nil {
 		st.setEscalated(true, now, outputStr)
+		st.LadderLanded = true
 		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
 		_ = s.audit(r.Name, "ladder-escalated", map[string]any{
 			"pr":                pr.Number,
@@ -536,22 +651,31 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	case 2:
 		notified, text := ladderNotified(outputStr)
 		code, hub := ladderRefusal(text)
+		if code == "" {
+			if end := ladderUnlandedEndCode(text); end != "" {
+				code, hub = end, true
+			}
+		}
 		st.LadderRefusalCode = code
 		if hub && code == "pane_busy" {
+			// An old hub's pane_busy keeps the step owed, with no cap. The hub
+			// relays its own notice, so mergewake sends none; the next call
+			// waits for a new done head.
 			st.LadderPaneBusyCalls++
-			if st.LadderPaneBusyCalls < ladderPaneBusyMaxCalls {
-				st.LadderOutput = outputStr
-				_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-				retry := map[string]any{
-					"pr": pr.Number, "round": ladderRound, "rc": 2,
-					"code": code, "calls": st.LadderPaneBusyCalls, "output": outputStr,
-				}
-				if notified != "" {
-					retry["notified"] = notified
-				}
-				_ = s.audit(r.Name, "ladder-pane-busy-retry", retry, o.DryRun)
-				return
+			st.LadderBusy = true
+			st.LadderAttemptHead = pr.Head.SHA
+			st.LadderOutput = outputStr
+			_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+			retry := map[string]any{
+				"pr": pr.Number, "round": ladderRound, "rc": 2,
+				"code": code, "calls": st.LadderPaneBusyCalls, "output": outputStr,
+				"head": pr.Head.SHA,
 			}
+			if notified != "" {
+				retry["notified"] = notified
+			}
+			_ = s.audit(r.Name, "ladder-pane-busy-retry", retry, o.DryRun)
+			return
 		}
 		// The hub's notified field decides whether the owner already has the
 		// refusal: owner-lane means the relay was enqueued, none means it was
@@ -593,6 +717,34 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			s.Log.Info("escalate-author intact", "pr", pr.Number, "output", outputStr)
 		}
 	case 124:
+		if ladderDeferredCode(outputStr) == "deferred" {
+			// A deferred call has no mergewake-side bound: the hub ends it with
+			// an rc 2 code (see ladderUnlandedEnds), and until then it stays owed.
+			reason, expires := ladderDeferredFieldValues(outputStr)
+			st.LadderPendingSince = time.Time{}
+			st.LadderBusy = false
+			st.LadderDeferredReason = reason
+			st.LadderDeferredExpires = expires
+			st.LadderOutput = outputStr
+			_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+			_ = s.audit(r.Name, "ladder-deferred", map[string]any{
+				"pr":                pr.Number,
+				"round":             ladderRound,
+				"rc":                exitCode,
+				"code":              "deferred",
+				"reason":            reason,
+				"expires_at":        expires,
+				"output":            outputStr,
+				"findings_sent":     fit.sent,
+				"findings_left_out": fit.leftOut,
+			}, o.DryRun)
+			if s.Log != nil {
+				s.Log.Info("escalate-author deferred", "pr", pr.Number, "reason", reason, "expires_at", expires)
+			}
+			return
+		}
+		st.LadderBusy = false
+		st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 		if st.LadderPendingSince.IsZero() {
 			st.LadderPendingSince = now
 		}
@@ -764,7 +916,28 @@ func emitSafe(s string) string {
 	}, s)
 }
 
-func round5DecisionText(r config.Repo, pr github.Pull, rounds int, open []github.ReviewThread) string {
+// ladderHoldClause tells the hold's design lane where the ladder step stands:
+// owed since its first call (with the deferred reason and expiry while panewire
+// defers it), or that the author stepped up. It is "" otherwise.
+func ladderHoldClause(st roundRuleState) string {
+	switch {
+	case st.LadderLanded:
+		return "; author stepped up"
+	case st.ladderOwedNow():
+		since := st.LadderOwedSince
+		if since.IsZero() {
+			since = st.LadderPendingSince
+		}
+		clause := "; ladder step owed since " + since.UTC().Format(time.RFC3339)
+		if st.LadderDeferredReason != "" || st.LadderDeferredExpires != "" {
+			clause += fmt.Sprintf(" (deferred: %s, expires %s)", st.LadderDeferredReason, st.LadderDeferredExpires)
+		}
+		return clause
+	}
+	return ""
+}
+
+func round5DecisionText(r config.Repo, pr github.Pull, rounds int, open []github.ReviewThread, ladder string) string {
 	head := "<!-- mergewake-round-hold --> " + fmt.Sprintf("[mergewake] ESC %s#%d | round %d ended without a pass (%d open finding(s))", r.Name, pr.Number, rounds, len(open))
 	choices := " | choices: 1) cut the scope (the part that keeps drawing findings goes to a follow-up task, the rest merges) or 2) one SS consult on the design | reply with PR comment: Mergewake-Round-Hold: release"
 
@@ -776,12 +949,12 @@ func round5DecisionText(r config.Repo, pr github.Pull, rounds int, open []github
 		first := t.Comments[0]
 		sev := github.ThreadSeverity(first.Author, first.Body)
 		item := fmt.Sprintf("; finding %d: %s %s:%d %s", i+1, sev, t.Path, t.Line, t.ID)
-		if len(head)+details.Len()+len(item)+len(choices) > findingsLaneText {
+		if len(head)+details.Len()+len(item)+len(ladder)+len(choices) > findingsLaneText {
 			break
 		}
 		details.WriteString(item)
 	}
-	text := emitSafe(head + details.String() + choices)
+	text := emitSafe(head + details.String() + ladder + choices)
 	return clip(text, findingsLaneText)
 }
 
@@ -911,7 +1084,7 @@ func (s *Service) sendRoundHoldDecision(ctx context.Context, r config.Repo, pr g
 		// panewire refuses a lane outside its rule; the desk takes the event.
 		lane = s.deskLane()
 	}
-	text := round5DecisionText(r, pr, rounds, openThreads)
+	text := round5DecisionText(r, pr, rounds, openThreads, ladderHoldClause(st))
 	eventID := fmt.Sprintf("mergewake-round-hold-%s-%d-%d", r.Name, pr.Number, holdRound)
 
 	if o.Reporting() {

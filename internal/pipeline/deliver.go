@@ -181,6 +181,22 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			})
 		}
 	}
+	// The ladder step runs before this pass's author batch. A call that lands
+	// (rc 0) hands the successor every open finding through its findings file,
+	// so the batch is withheld from the old author below. The step runs on the
+	// ladder round, or while a started step is owed (ladderCallDue).
+	startLadder := roundsVerified && done && rounds >= ladderRound && openBlocking && !st.escalated()
+	ladderCall := startLadder
+	if st.ladderOwedNow() {
+		ladderCall = st.ladderCallDue(pr.Head.SHA, done)
+	}
+	ladderLanded := false
+	if ladderCall || st.ladderNoticesOwed() {
+		s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, &st)
+		// A notice-only call finds the step already ended; only a call made
+		// here can have landed.
+		ladderLanded = ladderCall && st.LadderLanded
+	}
 	if len(inScope)+len(outScope) > 0 {
 		route, e := s.findingsRoute(ctx, r, pr)
 		if e != nil {
@@ -197,6 +213,21 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			// A consult still queued or running holds this round's findings;
 			// they go out with its outcome on a later pass.
 			if consultPending && batch.scope == "author" {
+				continue
+			}
+			// The successor got this batch through escalate-author's findings
+			// file: record its threads as delivered, so they are not sent again.
+			if ladderLanded && batch.scope == "author" {
+				ledger = append(ledger, s.handedOverDelivery(r, pr, route, batch.findings))
+				changed = true
+				// The head's directive went with the handed-over findings: without
+				// this, the forced delivery (forceDirective) would send the same
+				// threads again with the directive.
+				st.setDirectiveSent(true, s.now().UTC())
+				if consultOn {
+					st.HubConsultOwed = false
+				}
+				_ = s.saveRoundRuleState(r.Name, n, st)
 				continue
 			}
 			directive := ""
@@ -244,19 +275,6 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	// findings went out: a transient hk failure must not lose it.
 	if consultOn {
 		s.hubConsultCommentRetry(ctx, r, pr, o)
-	}
-	// A pending (rc 124) call retries until its bound and an ended ladder
-	// with an unsent decision retries the notify, even after the ladder
-	// round has passed.
-	ladderOwed := st.LadderEndedNoSuccessor && !st.LadderEndedEventSent
-	ladderRefusalOwed := st.ladderRefusalOwed()
-	ladderRetry := !st.escalated() && (!st.LadderPendingSince.IsZero() || st.LadderPaneBusyCalls > 0)
-	// The ladder runs on the first done round at or after its round that has a
-	// critical/high finding open, once per PR: a round that was not done, or had
-	// nothing open, does not use it up.
-	startLadder := roundsVerified && done && rounds >= ladderRound && openBlocking && !st.escalated()
-	if startLadder || ladderOwed || ladderRefusalOwed || ladderRetry {
-		s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, &st)
 	}
 	if changed && o.Reporting() {
 		followErr = errors.Join(followErr, s.saveDeliveries(r.Name, n, ledger))
@@ -600,6 +618,35 @@ func (s *Service) sendFindings(ctx context.Context, r config.Repo, pr github.Pul
 		return d, s.audit(r.Name, "findings-route-partial", fields, o.DryRun)
 	}
 	return d, nil
+}
+
+// handedOverDelivery records an author batch that escalate-author handed to the
+// successor through its findings file. The row keeps the threads from a second
+// send to the old author: it is acked at once (AckBy "escalate-author"), so no
+// re-send follows it. An ESC still follows open threads past the escalation
+// window, as for any delivery.
+func (s *Service) handedOverDelivery(r config.Repo, pr github.Pull, rt findingsRoute, fs []pendingFinding) findingsDelivery {
+	ids := make([]string, len(fs))
+	for i, f := range fs {
+		ids[i] = f.thread
+	}
+	sum := sha256.Sum256([]byte(strings.Join(ids, "\n") + "\n" + pr.Head.SHA + "\nescalate-author"))
+	now := s.now().UTC()
+	return findingsDelivery{
+		ID:      fmt.Sprintf("mergewake-handed-over-%s-%d-%s", r.Name, pr.Number, hex.EncodeToString(sum[:6])),
+		PR:      pr.Number,
+		Head:    pr.Head.SHA,
+		Scope:   "author",
+		Threads: ids,
+		Lane:    rt.lane,
+		Via:     "escalate-author",
+		Owner:   rt.owner,
+		Text:    fmt.Sprintf("[mergewake] findings for %s#%d went to the successor through escalate-author", r.Name, pr.Number),
+		SentAt:  now,
+		AckedAt: now,
+		AckBy:   "escalate-author",
+		Heads:   []string{pr.Head.SHA},
+	}
 }
 
 // ackReader is the notifier side that can tell which events a lane

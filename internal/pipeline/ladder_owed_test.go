@@ -1,0 +1,350 @@
+package pipeline
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/integrations"
+	"github.com/mgh3326/mergewake/internal/policy"
+)
+
+// The ladder step is owed until its outcome ends it. These tests use only the
+// identifiers that exist on the base commit, so the same file runs against
+// base to show which of them fail there.
+
+// ladderOrder records the order of escalate-author calls and findings sends.
+type ladderOrder struct {
+	mu  sync.Mutex
+	seq []string
+}
+
+func (o *ladderOrder) add(step string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.seq = append(o.seq, step)
+}
+
+func (o *ladderOrder) steps() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.seq...)
+}
+
+type orderedRunner struct {
+	*roundRuleRunner
+	order *ladderOrder
+}
+
+func (r *orderedRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	if command == "panewire" && len(args) > 0 && args[0] == "escalate-author" {
+		r.order.add("escalate")
+	}
+	return r.roundRuleRunner.Run(ctx, command, args, input, dir)
+}
+
+type orderedNotifier struct {
+	*ackNotifier
+	order *ladderOrder
+}
+
+func (n *orderedNotifier) Notify(ctx context.Context, e integrations.Event) error {
+	if e.Type == "findings" {
+		n.order.add("findings:" + e.Lane)
+	}
+	return n.ackNotifier.Notify(ctx, e)
+}
+
+// ladderNoticeCount counts mergewake's own ladder notices (ended, refusal).
+func ladderNoticeCount(n *ackNotifier) int {
+	count := 0
+	for _, e := range n.events {
+		if strings.HasPrefix(e.ID, "mergewake-ladder-") {
+			count++
+		}
+	}
+	return count
+}
+
+// auditRow returns the first audit line of command, or "".
+func auditRow(t *testing.T, s *Service, repo, command string) string {
+	t.Helper()
+	for _, line := range auditLines(t, s, repo) {
+		if strings.Contains(line, `"command":"`+command+`"`) {
+			return line
+		}
+	}
+	return ""
+}
+
+func auditCount(t *testing.T, s *Service, repo, command string) int {
+	t.Helper()
+	count := 0
+	for _, line := range auditLines(t, s, repo) {
+		if strings.Contains(line, `"command":"`+command+`"`) {
+			count++
+		}
+	}
+	return count
+}
+
+// ladderDeferredPending is panewire's rc 124 answer for a deferred call.
+const ladderDeferredPending = "PENDING code=deferred reason=busy expires_at=2026-11-02T09:00:00Z\n"
+
+// Acceptance 1: at the ladder round, escalate-author runs before the author
+// batch. On rc 0 the old author gets no batch, and the threads are not sent
+// again on a later pass.
+func TestLadderLandedBatchGoesToSuccessorOnly(t *testing.T) {
+	t.Run("landed_withholds_batch", func(t *testing.T) {
+		s, g, n, _, run, r := roundRuleSetup(t, 5)
+		order := &ladderOrder{}
+		s.Runner = &orderedRunner{roundRuleRunner: run, order: order}
+		s.Notifier = &orderedNotifier{ackNotifier: n, order: order}
+		g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+		run.escalateRC = 0
+
+		deliver(t, s, r)
+		deliver(t, s, r)
+
+		if calls, _, _ := escalateSnapshot(run); calls != 1 {
+			t.Fatalf("escalate-author calls = %d, want 1", calls)
+		}
+		if got := order.steps(); !slices.Equal(got, []string{"escalate"}) {
+			t.Fatalf("call order = %v, want [escalate]: a landed call must not be followed by the author batch", got)
+		}
+		if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
+			t.Fatal("rc 0 did not settle the step")
+		}
+	})
+
+	t.Run("unlanded_call_sends_batch_after_it", func(t *testing.T) {
+		s, g, n, _, run, r := roundRuleSetup(t, 5)
+		order := &ladderOrder{}
+		s.Runner = &orderedRunner{roundRuleRunner: run, order: order}
+		s.Notifier = &orderedNotifier{ackNotifier: n, order: order}
+		g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+		run.escalateRC = 2
+		run.escalateOutput = "panewire: quota_refused: no quota\n"
+
+		deliver(t, s, r)
+
+		if got := order.steps(); !slices.Equal(got, []string{"escalate", "findings:w-7"}) {
+			t.Fatalf("call order = %v, want [escalate findings:w-7]", got)
+		}
+	})
+}
+
+// Acceptance 2: four pane_busy answers on four new done heads make four calls,
+// and the step stays owed. A fifth round that lands marks it landed.
+func TestLadderPaneBusyOwedOncePerRound(t *testing.T) {
+	s, g, _, _, run, r := roundRuleSetup(t, 5)
+	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+	run.escalateRC = 2
+	run.escalateOutput = "panewire: pane_busy: the author pane is busy\n"
+
+	// Round 5 on shaA is the first call; three more done heads each get one
+	// pane_busy answer, so four rounds ask four times.
+	heads := []string{strings.Repeat("c", 40), strings.Repeat("d", 40), strings.Repeat("e", 40)}
+	deliver(t, s, r)
+	for _, head := range heads {
+		g.pull.Head.SHA = head
+		g.refs[doneRef(7, head)] = true
+		deliver(t, s, r)
+		deliver(t, s, r) // the same done head does not ask again
+	}
+
+	if calls, _, _ := escalateSnapshot(run); calls != 4 {
+		t.Fatalf("pane_busy calls over four done rounds = %d, want 4", calls)
+	}
+	if st := s.loadRoundRuleState(r.Name, 7); st.escalated() {
+		t.Fatal("pane_busy answers settled the owed step")
+	}
+
+	// A fifth done round lands.
+	g.pull.Head.SHA = strings.Repeat("f", 40)
+	g.refs[doneRef(7, g.pull.Head.SHA)] = true
+	run.escalateRC = 0
+	run.escalateOutput = ""
+	deliver(t, s, r)
+
+	if calls, _, _ := escalateSnapshot(run); calls != 5 {
+		t.Fatalf("calls after the landing round = %d, want 5", calls)
+	}
+	if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
+		t.Fatal("landing round did not settle the step")
+	}
+}
+
+// Acceptance 3: a deferred 124 stays owed past the two-hour pending bound with
+// no "ended without successor". Its PENDING line is parsed into the reason and
+// expires_at on the ladder-deferred row.
+func TestLadderDeferredStaysOwedPastPendingBound(t *testing.T) {
+	s, g, n, _, run, r := roundRuleSetup(t, 5)
+	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+	t0 := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return t0 }
+	run.escalateRC = 124
+	run.escalateOutput = ladderDeferredPending
+
+	deliver(t, s, r)
+	row := auditRow(t, s, r.Name, "ladder-deferred")
+	if row == "" {
+		t.Fatalf("deferred 124 missing ladder-deferred audit: %v", auditLines(t, s, r.Name))
+	}
+	for _, want := range []string{`"reason":"busy"`, `"expires_at":"2026-11-02T09:00:00Z"`} {
+		if !strings.Contains(row, want) {
+			t.Fatalf("ladder-deferred row missing %s: %s", want, row)
+		}
+	}
+
+	s.Now = func() time.Time { return t0.Add(3 * time.Hour) }
+	deliver(t, s, r)
+
+	if calls, _, _ := escalateSnapshot(run); calls != 2 {
+		t.Fatalf("deferred step asked %d times, want 2 (owed, retried)", calls)
+	}
+	if st := s.loadRoundRuleState(r.Name, 7); st.escalated() {
+		t.Fatal("deferred step ended past the pending bound")
+	}
+	if auditHas(t, s, r.Name, "ladder-ended-no-successor") {
+		t.Fatal("deferred step recorded ended-without-successor")
+	}
+	if got := ladderNoticeCount(n); got != 0 {
+		t.Fatalf("deferred step sent %d ladder notices, want 0: %+v", got, n.events)
+	}
+}
+
+// Acceptance 3 (end): each rc 2 end without a successor is recorded as
+// ladder-intact with its code. The hub relays it, so mergewake sends no notice,
+// and no later pass asks again.
+func TestLadderUnlandedEndsRecordedWithoutNotice(t *testing.T) {
+	for _, code := range []string{"deferred_expired", "task_closed", "job_mismatch", "job_not_live"} {
+		t.Run(code, func(t *testing.T) {
+			s, g, n, _, run, r := roundRuleSetup(t, 5)
+			g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+			t0 := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+			s.Now = func() time.Time { return t0 }
+			run.escalateRC = 124
+			run.escalateOutput = ladderDeferredPending
+			deliver(t, s, r)
+
+			s.Now = func() time.Time { return t0.Add(3 * time.Hour) }
+			run.escalateRC = 2
+			run.escalateOutput = fmt.Sprintf("panewire: %s: the step cannot land\n", code)
+			deliver(t, s, r)
+
+			if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
+				t.Fatalf("%s did not end the step", code)
+			}
+			row := auditRow(t, s, r.Name, "ladder-intact")
+			if !strings.Contains(row, fmt.Sprintf(`"code":"%s"`, code)) {
+				t.Fatalf("ladder-intact row lacks code %s: %s", code, row)
+			}
+			if got := ladderNoticeCount(n); got != 0 {
+				t.Fatalf("%s sent %d ladder notices, want 0", code, got)
+			}
+			deliver(t, s, r)
+			if calls, _, _ := escalateSnapshot(run); calls != 2 {
+				t.Fatalf("%s: calls after the end = %d, want 2", code, calls)
+			}
+		})
+	}
+}
+
+// Acceptance 4: with no bound job, no escalate-author call is made. One
+// ladder-no-job row is written for the round, and the step stays owed until a
+// later pass has a job.
+func TestLadderNoJobMakesNoCall(t *testing.T) {
+	s, g, _, sink, run, r := roundRuleSetup(t, 5)
+	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+	job := sink.jobs["2481"]
+	delete(sink.jobs, "2481")
+	run.escalateRC = 0
+
+	deliver(t, s, r)
+	deliver(t, s, r)
+
+	if calls, _, _ := escalateSnapshot(run); calls != 0 {
+		t.Fatalf("no bound job made %d escalate-author calls, want 0", calls)
+	}
+	if got := auditCount(t, s, r.Name, "ladder-no-job"); got != 1 {
+		t.Fatalf("ladder-no-job rows = %d, want 1 for the round", got)
+	}
+	if st := s.loadRoundRuleState(r.Name, 7); st.escalated() {
+		t.Fatal("no bound job settled the step")
+	}
+
+	sink.jobs["2481"] = job
+	deliver(t, s, r)
+
+	calls, args, _ := escalateSnapshot(run)
+	if calls != 1 {
+		t.Fatalf("escalate-author calls once a job is bound = %d, want 1", calls)
+	}
+	if !slices.Contains(args, job) {
+		t.Fatalf("escalate-author args %v do not carry job %q", args, job)
+	}
+	if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
+		t.Fatal("the later call did not settle the owed step")
+	}
+}
+
+// Acceptance 5: a round-7 hold with an owed step carries the "ladder step owed
+// since" clause, with the deferred reason and expiry; a landed step says
+// "author stepped up".
+func TestLadderHoldClauseNamesOwedStep(t *testing.T) {
+	holdText := func(t *testing.T, s *Service, n *ackNotifier, g *roundRuleGH, r config.Repo) string {
+		t.Helper()
+		p := policy.Policy{ReviewGate: &policy.ReviewGate{Land: "graded"}}
+		if _, err := s.mergeGate(context.Background(), r, g.pull, p, shaB); err != nil {
+			t.Fatalf("mergeGate err: %v", err)
+		}
+		if err := s.NotifyPR(context.Background(), r, 7, Options{}); err != nil {
+			t.Fatalf("NotifyPR err: %v", err)
+		}
+		for _, e := range n.events {
+			if e.Type == "decision" && e.Lane == "design-lane" {
+				return e.Text
+			}
+		}
+		t.Fatalf("no hold decision event: %+v", n.events)
+		return ""
+	}
+
+	t.Run("owed_names_since_and_deferral", func(t *testing.T) {
+		s, g, n, _, run, r := roundRuleSetup(t, 7)
+		g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+		s.Now = func() time.Time { return time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC) }
+		run.escalateRC = 124
+		run.escalateOutput = ladderDeferredPending
+		deliver(t, s, r)
+
+		text := holdText(t, s, n, g, r)
+		for _, want := range []string{
+			"ladder step owed since 2026-11-01T09:00:00Z",
+			"(deferred: busy, expires 2026-11-02T09:00:00Z)",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("hold decision missing %q: %s", want, text)
+			}
+		}
+	})
+
+	t.Run("landed_says_author_stepped_up", func(t *testing.T) {
+		s, g, n, _, run, r := roundRuleSetup(t, 7)
+		g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+		run.escalateRC = 0
+		deliver(t, s, r)
+
+		text := holdText(t, s, n, g, r)
+		if !strings.Contains(text, "author stepped up") {
+			t.Fatalf("hold decision after a landed step lacks the clause: %s", text)
+		}
+	})
+}
