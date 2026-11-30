@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -51,15 +52,16 @@ type seen struct {
 // fakeGitHub answers App endpoints and every repository route, recording who
 // asked with which credential.
 type fakeGitHub struct {
-	mu        sync.Mutex
-	requests  []seen
-	mints     atomic.Int32
-	lookups   atomic.Int32
-	noInstall map[string]bool
-	denyRead  map[string]int // repo -> status a read with an installation token gets
-	expiresIn time.Duration
-	clock     func() time.Time
-	remaining func(auth string) (int, time.Time, bool)
+	mu             sync.Mutex
+	requests       []seen
+	mints          atomic.Int32
+	lookups        atomic.Int32
+	noInstall      map[string]bool
+	denyRead       map[string]int // repo -> status a read with an installation token gets
+	retryAfterRead bool
+	expiresIn      time.Duration
+	clock          func() time.Time
+	remaining      func(auth string) (int, time.Time, bool)
 	// installationPermissions is what the installation lookup reports and
 	// tokenPermissions what the minted token reports; either may be nil.
 	installationPermissions map[string]string
@@ -90,6 +92,12 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code := f.denyRead[memoRepo(r.URL.Path)]; code != 0 && strings.HasPrefix(auth, "Bearer inst-token-") {
+		if f.retryAfterRead {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(code)
+			fmt.Fprint(w, `{"message":"You have exceeded a rate limit"}`)
+			return
+		}
 		w.WriteHeader(code)
 		return
 	}
@@ -413,6 +421,22 @@ func TestAppRefusalFallsBackToUserTokenAndLogsOnce(t *testing.T) {
 				t.Errorf("still logged %d times", n)
 			}
 		})
+	}
+}
+
+func TestAppRateLimited403StillFallsBackToUserCredential(t *testing.T) {
+	h := newAppHarness(t, true)
+	h.fake.denyRead["o/r"] = http.StatusForbidden
+	h.fake.retryAfterRead = true
+	if err := h.json(context.Background(), "GET", "/repos/o/r/pulls/1", nil, nil); err != nil {
+		t.Fatalf("App 403 with Retry-After did not fall back: %v", err)
+	}
+	reads := h.fake.repoRequests()
+	if len(reads) != 2 || !strings.HasPrefix(reads[0].auth, "Bearer inst-token-") || reads[1].auth != "Bearer "+appTestUserToken {
+		t.Fatalf("read credentials after App refusal: %+v", reads)
+	}
+	if n := fallbackLines(h.stderr, "o/r"); n != 1 {
+		t.Fatalf("fallback notice count=%d logs=%q", n, h.stderr.String())
 	}
 }
 

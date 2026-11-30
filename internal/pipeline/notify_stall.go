@@ -361,6 +361,8 @@ func reviewWaitName(err error) string {
 		kind = "held"
 	case errors.Is(err, ErrReviewQuotaStopped):
 		kind = "quota-stopped"
+	case errors.Is(err, ErrReviewRateLimited):
+		kind = "rate-limited"
 	case errors.Is(err, ErrReviewPending):
 		kind = "pending"
 	case errors.Is(err, github.ErrPollSkipped):

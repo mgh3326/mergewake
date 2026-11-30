@@ -32,6 +32,7 @@ type reviewRetryState struct {
 	// nothing else wrong: nothing failed, but no review completed, so the
 	// daemon must not settle the PR as unchanged.
 	QuotaStopped bool `json:"quota_stopped,omitempty"`
+	RateLimited  bool `json:"rate_limited,omitempty"`
 	// WaitText names the wait Held or QuotaStopped records, with the reason its
 	// audit row carried ("held (round-hold)", "quota-stopped (pool seat)"),
 	// so a pass deferred inside the wait and the review-stall alert name it.
@@ -69,6 +70,7 @@ func reviewErrorText(err error) string {
 // review failure.
 type reviewFailureClass struct {
 	quotas     []*reviewQuotaStopped
+	rateLimits []*github.RateLimitedError
 	roundHold  bool
 	collection bool
 	pending    bool
@@ -122,7 +124,10 @@ func (c *reviewFailureClass) add(err error) {
 	var quota *reviewQuotaStopped
 	var collect *collectionFailure
 	var lost *reviewResultLost
+	var rateLimit *github.RateLimitedError
 	switch {
+	case errors.As(err, &rateLimit):
+		c.rateLimits = append(c.rateLimits, rateLimit)
 	case errors.As(err, &quota):
 		c.quotas = append(c.quotas, quota)
 	case errors.Is(err, ErrReviewHeld):
@@ -220,9 +225,12 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 			return reviewWaitErr(ErrReviewHeld, state.WaitText)
 		case state.QuotaStopped:
 			return reviewWaitErr(ErrReviewQuotaStopped, state.WaitText)
+		case state.RateLimited:
+			return ErrReviewRateLimited
 		}
 		return nil
 	}
+	state.RateLimited = false
 	fresh, err := s.GH.Pull(github.FreshEvidence(ctx), r.Name, pr.Number)
 	if err != nil {
 		return err
@@ -279,9 +287,29 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 	}
 	var class reviewFailureClass
 	class.add(err)
+	if len(class.rateLimits) > 0 {
+		until := class.rateLimits[0].Until
+		for _, limited := range class.rateLimits[1:] {
+			if limited.Until.After(until) {
+				until = limited.Until
+			}
+		}
+		if until.After(state.Next) {
+			state.Next = until
+		}
+		for _, limited := range class.rateLimits {
+			_ = s.audit(r.Name, "review-post-rate-limited", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "until": limited.Until.UTC().Format(time.RFC3339), "secondary": limited.Secondary}, false)
+		}
+		if !class.real && !class.collection && len(class.quotas) == 0 && !class.roundHold && !class.pending {
+			state.RateLimited = true
+			return errors.Join(ErrReviewRateLimited, fsutil.WriteJSON(file, state))
+		}
+	}
 	if class.real || class.collection {
 		state.Backoffs++
-		state.Next = s.now().Add(retryDelay(state.Backoffs, initial, maximum))
+		if next := s.now().Add(retryDelay(state.Backoffs, initial, maximum)); next.After(state.Next) {
+			state.Next = next
+		}
 	}
 	if class.real {
 		state.Failures++

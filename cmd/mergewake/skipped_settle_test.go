@@ -9,8 +9,25 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/daemon"
+	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/pipeline"
 )
+
+type reviewRateLimitedGH struct{ pipeline.GitHub }
+
+func (g reviewRateLimitedGH) PostReview(context.Context, string, int, string, []github.Finding, github.PassReceipt) error {
+	return &github.RateLimitedError{Until: time.Now().Add(time.Minute), Secondary: true}
+}
+
+func (g reviewRateLimitedGH) ClaimReviewWithSHA(ctx context.Context, repo, branch, head string, ttl time.Duration) (string, bool, error) {
+	claimer, ok := g.GitHub.(interface {
+		ClaimReviewWithSHA(context.Context, string, string, string, time.Duration) (string, bool, error)
+	})
+	if !ok {
+		return "", false, nil
+	}
+	return claimer.ClaimReviewWithSHA(ctx, repo, branch, head, ttl)
+}
 
 // The hub lists one changed file for a PR that reports two, so the file list
 // is still settling: the review is a poll the GitHub client skips. A stale
@@ -72,6 +89,25 @@ func TestReviewPRSkippedPollIsUnreviewed(t *testing.T) {
 	for _, e := range f.trace.snapshot() {
 		if e == "merge 1" || e == "notify 1" {
 			t.Fatalf("a skipped poll settled the PR: %v", f.trace.snapshot())
+		}
+	}
+}
+
+func TestReviewPRRateLimitIsUnreviewedAndNotSettled(t *testing.T) {
+	f := newParallelFixture(t, 1, 1)
+	close(f.runner.release)
+	pr, err := f.gh.Pull(context.Background(), f.repo.Name, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.GH = reviewRateLimitedGH{GitHub: f.gh}
+	errs, clean, reviewed, unreviewed, held := reviewPR(context.Background(), f.s, f.repo, pr, pipeline.Options{}, true)
+	if len(errs) != 0 || !clean || reviewed || !unreviewed || held {
+		t.Fatalf("errs=%v clean=%v reviewed=%v unreviewed=%v held=%v, want a clean unreviewed rate limit", errs, clean, reviewed, unreviewed, held)
+	}
+	for _, event := range f.trace.snapshot() {
+		if event == "merge 1" || event == "notify 1" {
+			t.Fatalf("rate-limited review was settled: %v", f.trace.snapshot())
 		}
 	}
 }

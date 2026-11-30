@@ -54,6 +54,7 @@ func runPRStatus(ctx context.Context, args []string, out, stderr io.Writer) erro
 			return e
 		}
 		gh := github.New(token)
+		configureGitHubClient(gh)
 		gh.Stderr = stderr
 		f = gh.PRFresh
 	}
