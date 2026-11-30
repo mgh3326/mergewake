@@ -163,6 +163,7 @@ func TestReadResultsDoNotAlias(t *testing.T) {
 		v.ReviewersByHead = map[string]map[string]string{"head": {"1": "reviewer"}}
 		v.ReviewedHeads = []string{"head"}
 		v.ReviewBlocked = map[string]string{"other": "blocked: x"}
+		v.FreshUpdateRefused = map[string]string{"head": "GitHub 403"}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +175,7 @@ func TestReadResultsDoNotAlias(t *testing.T) {
 	row.ReviewersByHead["head"]["1"] = "changed"
 	row.ReviewedHeads[0] = "changed"
 	row.ReviewBlocked["other"] = "changed"
+	row.FreshUpdateRefused["head"] = "changed"
 	s.Latest[key] = row
 	s.Published["x"] = "y"
 
@@ -181,18 +183,27 @@ func TestReadResultsDoNotAlias(t *testing.T) {
 	if got := again.Latest[key].Findings["high"]; got != 1 {
 		t.Fatalf("caller change reached the cache: Findings[high]=%d", got)
 	}
+	if got := again.Latest[key].FreshUpdateRefused["head"]; got != "GitHub 403" {
+		t.Fatalf("caller change reached the cache: FreshUpdateRefused[head]=%q", got)
+	}
 	if _, ok := again.Published["x"]; ok {
 		t.Fatal("caller change to Published reached the cache")
 	}
 
 	// fn edits the map it is given in place. The cache must still hold the
 	// file's row, so the edit is seen only through what the file says.
-	if err := l.Update(readCacheRepo, 1, func(v *Outcome) { v.Findings["high"] = 42 }); err != nil {
+	if err := l.Update(readCacheRepo, 1, func(v *Outcome) {
+		v.Findings["high"] = 42
+		v.FreshUpdateRefused["head"] = "fn changed"
+	}); err != nil {
 		t.Fatal(err)
 	}
 	cached := ledgerFiles[filepath.Join(dir, "outcomes.jsonl")].state.Latest[key]
 	if got := cached.Findings["high"]; got != 1 {
 		t.Fatalf("fn changed the cached state: Findings[high]=%d", got)
+	}
+	if got := cached.FreshUpdateRefused["head"]; got != "GitHub 403" {
+		t.Fatalf("fn changed the cached FreshUpdateRefused: %q", got)
 	}
 	if got := requireReadMatchesFile(t, l).Latest[key].Findings["high"]; got != 42 {
 		t.Fatalf("Read after Update: Findings[high]=%d, want 42", got)

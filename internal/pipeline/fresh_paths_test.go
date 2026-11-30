@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -238,5 +239,71 @@ func TestFreshPathLockReadIgnoresPassMemo(t *testing.T) {
 	}
 	if u.mergeCount != 0 {
 		t.Fatalf("merged on the memoized base: merges=%d", u.mergeCount)
+	}
+}
+
+// A permanently refused update is not re-issued on the same head: the second
+// pass holds the PR with the refused reason and sends no second update-branch.
+func TestFreshPathRefusedUpdateNotRetriedOnSameHead(t *testing.T) {
+	s, u, r := freshPathSetup(t, freshPathsPolicy, alembicChange)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	u.updateErr = &github.APIError{Code: 403}
+	secondPR(u)
+	for pass := 1; pass <= 2; pass++ {
+		if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+			t.Fatalf("pass %d: %v", pass, e)
+		}
+	}
+	if want := []string{"7@" + shaD}; fmt.Sprint(u.updates) != fmt.Sprint(want) {
+		t.Fatalf("updates=%v, want %v: a refused head must not be retried", u.updates, want)
+	}
+	if u.mergeCount != 1 {
+		t.Fatalf("merges=%d, want 1", u.mergeCount)
+	}
+	if v := gateAt(t, s, u.fakeGH, shaC); v.State != "blocked" || reasons(v) != "base_stale_fresh_path:alembic/versions/**;fresh_path_update_refused" {
+		t.Fatalf("gate: %+v", v)
+	}
+}
+
+// A head that moved after a refusal is a new head: its update is attempted.
+func TestFreshPathRefusedUpdateRetriedOnNewHead(t *testing.T) {
+	s, u, r := freshPathSetup(t, freshPathsPolicy, alembicChange)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	u.updateErr = &github.APIError{Code: 403}
+	secondPR(u)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	newHead := strings.Repeat("e", 40)
+	u.pull.Head.SHA = newHead
+	u.notAncestor = map[[2]string]bool{{shaC, newHead}: true}
+	markReviewed(u.fakeGH)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if want := []string{"7@" + shaD, "7@" + newHead}; fmt.Sprint(u.updates) != fmt.Sprint(want) {
+		t.Fatalf("updates=%v, want %v", u.updates, want)
+	}
+}
+
+// A transient failure is not a refusal: the same head's update is retried.
+func TestFreshPathTransientUpdateFailureRetried(t *testing.T) {
+	s, u, r := freshPathSetup(t, freshPathsPolicy, alembicChange)
+	if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	u.updateErr = &github.APIError{Code: 500}
+	secondPR(u)
+	for pass := 1; pass <= 2; pass++ {
+		if e := s.Land(context.Background(), r, 7, Options{}); e != nil {
+			t.Fatalf("pass %d: %v", pass, e)
+		}
+	}
+	if want := []string{"7@" + shaD, "7@" + shaD}; fmt.Sprint(u.updates) != fmt.Sprint(want) {
+		t.Fatalf("updates=%v, want %v", u.updates, want)
 	}
 }

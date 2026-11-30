@@ -68,6 +68,10 @@ type Outcome struct {
 	// ReviewBlocked holds, by head, why that head's review cannot start, such
 	// as "blocked: missing-task-trailer". A blocked head has no review.
 	ReviewBlocked map[string]string `json:"review_blocked_by_head,omitempty"`
+	// FreshUpdateRefused holds, by head, the error GitHub gave when it refused
+	// to update that head's branch to its base for a merge.fresh_paths hold.
+	// The head is not asked again; a head that moves gets a new attempt.
+	FreshUpdateRefused map[string]string `json:"fresh_update_refused_by_head,omitempty"`
 }
 
 // revisionContent omits reconciliation-only state, which is persisted in the
@@ -202,6 +206,7 @@ func (v Outcome) clone() Outcome {
 	v.ReviewedHeads = slices.Clone(v.ReviewedHeads)
 	v.ReviewersByHead = cloneNested(v.ReviewersByHead)
 	v.ReviewBlocked = maps.Clone(v.ReviewBlocked)
+	v.FreshUpdateRefused = maps.Clone(v.FreshUpdateRefused)
 	return v
 }
 

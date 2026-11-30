@@ -1748,7 +1748,11 @@ A held PR is not merged. mergewake updates its branch to the base, as GitHub's
 update-branch, bound to the head the gate read, so GitHub refuses the update if
 the head has moved since. The next pass reviews the composed head and merges it
 as usual. A refused update is written to the audit log as `fresh-path-update`
-with its error, and the hold stands. Because the base is read under the lock,
+with its error, and the hold stands. An update GitHub refuses outright (403,
+404 or 422) is not sent again for that head: the gate adds the reason
+`fresh_path_update_refused` to the hold, and only a head that moves gets
+another update. Rate limits and other transient failures are retried on the
+next pass. Because the base is read under the lock,
 two PRs that touch the same fresh path cannot both merge from one stale base.
 A dry run or a shadow pass reports the hold and updates no branch.
 
