@@ -526,6 +526,43 @@ func TestTaskEventPRDraftThenReady(t *testing.T) {
 	}
 }
 
+// nestedSink runs beforePost once, inside the first PostTaskEvent: a second
+// observer of the same PR (a manual land racing the daemon) arriving while the
+// first post is in flight.
+type nestedSink struct {
+	*hkSink
+	beforePost func()
+	posts      int
+}
+
+func (s *nestedSink) PostTaskEvent(ctx context.Context, ev integrations.TaskEvent) (integrations.TaskEventResult, error) {
+	s.posts++
+	if s.posts == 1 && s.beforePost != nil {
+		s.beforePost()
+	}
+	return s.hkSink.PostTaskEvent(ctx, ev)
+}
+
+// A second observer of an open PR that arrives while the first is still posting
+// its mergewake.pr does not post it again: the first holds the event's lock
+// and records the key, and the second skips.
+func TestTaskEventPRConcurrentObserversPostOnce(t *testing.T) {
+	s, g, hk, r := hkSetup(t)
+	ctx := context.Background()
+	sink := &nestedSink{hkSink: s.Sink.(*hkSink)}
+	sink.beforePost = func() {
+		s.observePRTaskEvent(ctx, r, g.pull, Options{})
+	}
+	s.Sink = sink
+	if e := s.ObservePR(ctx, r, g.pull, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if got := hk.received(); len(got) != 1 {
+		t.Fatalf("events %+v, want one mergewake.pr", got)
+	}
+	wantEvent(t, hk.received()[0], integrations.SourcePR, testPRURL, testPRURL, "", "")
+}
+
 // Review posts mergewake.review once, when it holds the pass claim and runs
 // a reviewer; a head already reviewed posts nothing.
 func TestTaskEventReview(t *testing.T) {
