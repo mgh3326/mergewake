@@ -59,6 +59,11 @@ type pendingFinding struct {
 	line     int
 	link     string
 	blocking bool
+	// note is a refused dispositions line the author is told about in this
+	// delivery; noteKey identifies it in the dispositions ledger. A finding
+	// with an empty thread is a note alone (see dispositionNote).
+	note    string
+	noteKey string
 }
 
 // findingsRoute is where a PR's findings go: the author lane and the owning
@@ -103,6 +108,13 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	if e != nil {
 		return e
 	}
+	// The dispositions blocks in the conversation answer threads as replies
+	// do, so the feedback this pass judges carries them folded in.
+	fixes := s.fixVerifier(ctx, r.Name, pr)
+	fb, _, dispErr := s.foldDispositionsPass(ctx, r, pr, fb, dispositionCheck{
+		fixes: fixes, defers: s.deferTaskRule(ctx, r, pr),
+		own: policy.NormalizeAuthor(s.Config.Review.Login), fleet: s.Config.Review.FleetAuthors,
+	}, o.Reporting())
 	done, e := s.GH.ReviewClaimed(ctx, r.Name, n, pr.Head.SHA+"-done")
 	if errors.Is(e, github.ErrPollSkipped) {
 		done, e = false, nil
@@ -118,8 +130,9 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	// pass's new deliveries, so an unreachable hub never holds new findings.
 	// A fix claim GitHub could not check reads as not yet disposed: the author
 	// still gets (or keeps being followed up on) that finding.
-	verify := s.fixVerifier(ctx, r.Name, pr).verified
+	verify := fixes.verified
 	changed, followErr := s.followUpDeliveries(ctx, r, pr, fb, ledger, o, verify)
+	followErr = errors.Join(followErr, dispErr)
 	inScope, outScope := s.undeliveredFindings(pr, fb, ledger, done, verify)
 	history, _ := s.GH.ReviewHistory(ctx, r.Name, n, s.Config.Review.Login)
 	var rounds int
@@ -181,6 +194,11 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			})
 		}
 	}
+	// Refused dispositions lines go to the author with the next delivery, on
+	// their thread when it still holds (see dispositionNoteFindings).
+	notes, noteErr := s.dispositionNoteFindings(r.Name, pr, fb, verify, policy.NormalizeAuthor(s.Config.Review.Login), o)
+	followErr = errors.Join(followErr, noteErr)
+	inScope = attachDispositionNotes(inScope, notes)
 	// The ladder step runs before this pass's author batch. A call that lands
 	// (rc 0) hands the successor the findings kept in its bounded findings file,
 	// so the batch is withheld from the old author below. The step runs on the
@@ -221,6 +239,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 				kept, leftOut := ladderFindingSets(batch.findings, st.ladderKeptThreads)
 				if len(kept) > 0 {
 					ledger = append(ledger, s.handedOverDelivery(r, pr, route, kept))
+					followErr = errors.Join(followErr, s.clearDispositionNotes(r.Name, n, kept, o))
 				}
 				changed = true
 				// The head's directive went with the handed-over findings: without
@@ -240,6 +259,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 						return errors.Join(followErr, e)
 					}
 					ledger = append(ledger, d)
+					followErr = errors.Join(followErr, s.clearDispositionNotes(r.Name, n, leftOut, o))
 				}
 				continue
 			}
@@ -282,6 +302,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			}
 			ledger = append(ledger, d)
 			changed = true
+			followErr = errors.Join(followErr, s.clearDispositionNotes(r.Name, n, batch.findings, o))
 		}
 	}
 	// A settled consult's task record retries on its own, even after the
@@ -551,7 +572,13 @@ func findingsText(r config.Repo, pr github.Pull, scope, lane string, fs []pendin
 		tag = "OUT-OF-SCOPE"
 		required = "the reviewer marked these outside the PR's Acceptance contract: the owner decides (dismiss, defer to an hk task, or widen the contract); they do not block"
 	}
-	head := fmt.Sprintf("[mergewake] %s %s#%d head=%s | %d finding(s) for lane %s: ", tag, r.Name, pr.Number, short7(pr.Head.SHA), len(fs), lane)
+	named := 0
+	for _, f := range fs {
+		if f.thread != "" {
+			named++
+		}
+	}
+	head := fmt.Sprintf("[mergewake] %s %s#%d head=%s | %d finding(s) for lane %s: ", tag, r.Name, pr.Number, short7(pr.Head.SHA), named, lane)
 	tail := " | " + required
 	if rule != "" {
 		tail = " | " + rule + tail
@@ -564,19 +591,29 @@ func findingsText(r config.Repo, pr github.Pull, scope, lane string, fs []pendin
 	}
 	var b strings.Builder
 	b.WriteString(head)
+	k := 0
 	for i, f := range fs {
-		sev := f.severity
-		if sev == "" {
-			sev = "unrated"
+		var item string
+		if f.thread == "" {
+			item = f.note + "; "
+		} else {
+			k++
+			sev := f.severity
+			if sev == "" {
+				sev = "unrated"
+			}
+			ref := f.link
+			if ref == "" {
+				ref = f.thread
+			}
+			if f.blocking {
+				sev += " [blocks merge]"
+			}
+			item = fmt.Sprintf("%d) %s %s:%d %s; ", k, sev, f.path, f.line, ref)
+			if f.note != "" {
+				item += f.note + "; "
+			}
 		}
-		ref := f.link
-		if ref == "" {
-			ref = f.thread
-		}
-		if f.blocking {
-			sev += " [blocks merge]"
-		}
-		item := fmt.Sprintf("%d) %s %s:%d %s; ", i+1, sev, f.path, f.line, ref)
 		more := fmt.Sprintf("+%d more on the PR; ", len(fs)-i)
 		if b.Len()+len(item)+len(more)+len(tail) > findingsLaneText {
 			b.WriteString(more)
@@ -604,11 +641,18 @@ func (s *Service) sendFindings(ctx context.Context, r config.Repo, pr github.Pul
 		}
 		return a.line - b.line
 	})
-	ids := make([]string, len(fs))
-	for i, f := range fs {
-		ids[i] = f.thread
+	ids := make([]string, 0, len(fs))
+	for _, f := range fs {
+		if f.thread != "" {
+			ids = append(ids, f.thread)
+		}
 	}
 	key := strings.Join(ids, "\n") + "\n" + directive
+	// A delivery that names a refused line is a different delivery from one
+	// that does not: the note keys make its event ID differ.
+	for _, k := range noteKeys(fs) {
+		key += "\nnote:" + k
+	}
 	sum := sha256.Sum256([]byte(key))
 	lane, via := rt.lane, rt.via
 	d := findingsDelivery{
@@ -722,7 +766,9 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 		if d.PR != pr.Number || d.Scope != "author" || d.AckBy == "disposition" || !d.EscalatedAt.IsZero() {
 			continue
 		}
-		done := true
+		// A delivery that names no thread (a refused line with no thread to
+		// name) is answered only by its author's ACK, not by a vacuous disposition.
+		done := len(d.Threads) > 0
 		for _, id := range d.Threads {
 			if t, ok := threads[id]; ok && !disposed(t, own, verify, s.Config.Review.FleetAuthors) {
 				done = false

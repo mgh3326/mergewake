@@ -1362,6 +1362,7 @@ func (c *Client) PostReview(ctx context.Context, repo string, n int, sha string,
 
 // IssueComment is one comment on a PR's conversation.
 type IssueComment struct {
+	ID        int64     `json:"id"`
 	Body      string    `json:"body"`
 	User      PullUser  `json:"user"`
 	CreatedAt time.Time `json:"created_at"`
