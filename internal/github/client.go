@@ -116,6 +116,11 @@ type APIError struct {
 	// Message is GitHub's own error text from the response body, bounded and
 	// redacted (see apiMessage). Empty when the body had none.
 	Message string
+	// BudgetExhausted marks a 403 that GitHub sent with the primary budget
+	// spent (X-RateLimit-Remaining 0) and without Retry-After or a
+	// secondary-limit body. It is a wait for the budget's reset, not a refusal
+	// of the request.
+	BudgetExhausted bool
 }
 
 // RateLimitedError marks a request GitHub asked the client to delay.
@@ -273,7 +278,8 @@ func (c *Client) send(ctx context.Context, method, route, accept string, data []
 		if len(errorBody) > 0 {
 			resp.Body = io.NopCloser(bytes.NewReader(errorBody))
 		}
-		return nil, &APIError{Code: resp.StatusCode, Method: method, Path: strings.Split(route, "?")[0], Message: readAPIMessage(resp.Body)}
+		exhausted := resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0"
+		return nil, &APIError{Code: resp.StatusCode, Method: method, Path: strings.Split(route, "?")[0], Message: readAPIMessage(resp.Body), BudgetExhausted: exhausted}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		c.poll.init()

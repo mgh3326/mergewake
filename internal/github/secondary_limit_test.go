@@ -44,6 +44,36 @@ func TestSecondaryLimitWaitDoublesForUserCredential(t *testing.T) {
 	}
 }
 
+// A 403 that spends the primary budget, with neither Retry-After nor a
+// secondary-limit body, is a plain APIError marked BudgetExhausted; any other
+// 403 is not.
+func TestRateLimitForbiddenMarksExhaustedBudget(t *testing.T) {
+	for _, tt := range []struct {
+		name, remaining string
+		want            bool
+	}{
+		{"exhausted", "0", true},
+		{"permission", "4999", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := api(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-RateLimit-Remaining", tt.remaining)
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+			})
+			err := c.UpdateBranch(context.Background(), "example/project", 7, testSHA)
+			var apiErr *APIError
+			var limited *RateLimitedError
+			if errors.As(err, &limited) || !errors.As(err, &apiErr) || apiErr.Code != http.StatusForbidden {
+				t.Fatalf("want a plain 403 APIError, got %T %v", err, err)
+			}
+			if apiErr.BudgetExhausted != tt.want {
+				t.Fatalf("BudgetExhausted=%v, want %v", apiErr.BudgetExhausted, tt.want)
+			}
+		})
+	}
+}
+
 func TestRateLimitedMergeRemainsDefiniteRefusal(t *testing.T) {
 	c := api(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "1")
