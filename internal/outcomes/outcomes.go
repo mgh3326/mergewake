@@ -206,6 +206,7 @@ func (v Outcome) clone() Outcome {
 	v.ReviewedHeads = slices.Clone(v.ReviewedHeads)
 	v.ReviewersByHead = cloneNested(v.ReviewersByHead)
 	v.ReviewBlocked = maps.Clone(v.ReviewBlocked)
+	v.FreshUpdateRefused = maps.Clone(v.FreshUpdateRefused)
 	return v
 }
 
