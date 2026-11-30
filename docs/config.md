@@ -1943,6 +1943,11 @@ How requests are routed:
   the user token and every App installation have their own gate, so a write on
   one never queues behind reads on another. A request waits out its credential's
   throttle before taking a slot and checks again after taking it.
+  GitHub secondary rate limits on content creation are tracked per credential;
+  content posts are paced at most once per second per credential and wait through
+  the reported `Retry-After` (or an increasing wait starting at 60 seconds and
+  capped at 15 minutes). A rate-limited review post keeps its collected results
+  and does not count as a review failure.
 - The ETag and poll cache are kept per credential kind, so a response recorded
   under one credential is never replayed for, or revalidated by, the other.
 - The `github requests` log line adds `by_credential` (requests the App and the

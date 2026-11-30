@@ -49,9 +49,11 @@ type Client struct {
 	HTTP                      *http.Client
 	// Stderr receives throttle-wait log lines; nil means os.Stderr.
 	Stderr io.Writer
-	// Now stamps and ages review leases; nil means time.Now. Rate-limit waits
-	// are real sleeps and always use the wall clock.
+	// Now supplies the client's current time; nil means time.Now. Rate-limit
+	// waits remain real, context-aware sleeps in production.
 	Now func() time.Time
+	// waitUntil is replaceable in tests; production waits remain context-aware timers.
+	waitUntil func(context.Context, time.Time) error
 	// Polling honours X-Poll-Interval waits between requests sharing a key.
 	// Polling loops (daemon, watch, agent) set it; one-shot commands leave it
 	// false so a recorded interval never stalls a single run. Retry-After,
@@ -106,6 +108,19 @@ type APIError struct {
 	// Message is GitHub's own error text from the response body, bounded and
 	// redacted (see apiMessage). Empty when the body had none.
 	Message string
+}
+
+// RateLimitedError marks a request GitHub asked the client to delay.
+type RateLimitedError struct {
+	Until     time.Time
+	Secondary bool
+}
+
+func (e *RateLimitedError) Error() string {
+	if e.Secondary {
+		return "GitHub secondary rate limit"
+	}
+	return "GitHub rate limit wait"
 }
 
 func (e *APIError) Error() string {
@@ -169,7 +184,7 @@ func (c *Client) send(ctx context.Context, method, route, accept string, data []
 	// A mutation that clears this repository while the request is in flight
 	// makes its response older than the cache: it is never stored.
 	mark := c.poll.markRead(normalizeMemoRepo(memoRepo(strings.Split(route, "?")[0])))
-	release, cached, e := c.beginRequest(ctx, key, fresh, cred.id)
+	release, cached, e := c.beginRequest(ctx, key, fresh, cred.id, contentCreation(method, route))
 	if e != nil {
 		return nil, e
 	}
@@ -202,6 +217,17 @@ func (c *Client) send(ctx context.Context, method, route, accept string, data []
 	}
 	defer resp.Body.Close()
 	recordRequest(ctx, method, route, resp.StatusCode, cred.kind, requestTime)
+	var errorBody []byte
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		errorBody, _ = io.ReadAll(io.LimitReader(resp.Body, apiBodyLimit))
+	}
+	message := apiMessage(errorBody)
+	secondary := strings.Contains(strings.ToLower(string(errorBody)), "secondary rate limit") || strings.Contains(strings.ToLower(message), "secondary rate limit")
+	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) && (secondary || resp.Header.Get("Retry-After") != "") {
+		c.observeHeaders(cred.id, resp.Header, resp.StatusCode, key, false, mark)
+		until := c.observeRateLimit(cred.id, resp.Header, resp.StatusCode, secondary)
+		return nil, &RateLimitedError{Until: until, Secondary: secondary}
+	}
 	if cred.kind == credApp && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 		// A refusal for a missing permission says nothing about the budget; one
 		// from an exhausted budget or a secondary limit does, and is recorded.
@@ -223,7 +249,16 @@ func (c *Client) send(ctx context.Context, method, route, accept string, data []
 		if method == "GET" && resp.StatusCode == http.StatusNotFound && c.Polling {
 			c.cacheNotFound(key, mark)
 		}
+		if len(errorBody) > 0 {
+			resp.Body = io.NopCloser(bytes.NewReader(errorBody))
+		}
 		return nil, &APIError{Code: resp.StatusCode, Method: method, Path: strings.Split(route, "?")[0], Message: readAPIMessage(resp.Body)}
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		c.poll.init()
+		c.poll.mu.Lock()
+		delete(c.poll.secondaryRetries, cred.id)
+		c.poll.mu.Unlock()
 	}
 	mutation := method != "GET" && route != "/graphql"
 	if mutation {

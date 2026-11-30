@@ -26,9 +26,10 @@ type cachedResponse struct {
 // throttle records a pending wait with the reason and HTTP status that caused
 // it, so beginRequest can log why it is sleeping. No URL, token or body.
 type throttle struct {
-	until  time.Time
-	reason string
-	code   int
+	until     time.Time
+	reason    string
+	code      int
+	secondary bool
 }
 type pollingState struct {
 	once sync.Once
@@ -41,9 +42,11 @@ type pollingState struct {
 	// rate is the pending wait and remaining the last X-RateLimit-Remaining,
 	// each per credential id: the user token and every App installation have
 	// separate budgets, so one running dry never holds up another.
-	rate      map[string]throttle
-	remaining map[string]int
-	polls     map[string]throttle
+	rate             map[string]throttle
+	secondaryRetries map[string]int
+	contentNext      map[string]time.Time
+	remaining        map[string]int
+	polls            map[string]throttle
 	// mutations counts, per "owner/repo", the mutations that cleared that
 	// repository's cached bodies and poll windows; the "" entry counts those
 	// that cleared everything. A read marks the count before it is sent and
@@ -141,6 +144,13 @@ func waitUntil(ctx context.Context, until time.Time) error {
 	}
 }
 
+func (c *Client) wait(ctx context.Context, until time.Time) error {
+	if c.waitUntil != nil {
+		return c.waitUntil(ctx, until)
+	}
+	return waitUntil(ctx, until)
+}
+
 // ErrPollSkipped marks a GET dropped because its key still sits inside a
 // recorded X-Poll-Interval window with no cached representation to serve.
 // Polling callers treat it as "no data this round", never as a failure.
@@ -149,6 +159,8 @@ var ErrPollSkipped = errors.New("GitHub request skipped: poll interval pending")
 func (p *pollingState) init() {
 	p.once.Do(func() {
 		p.rate = map[string]throttle{}
+		p.secondaryRetries = map[string]int{}
+		p.contentNext = map[string]time.Time{}
 		p.remaining = map[string]int{}
 		p.gates = map[string]chan struct{}{}
 		p.cache = newResponseCache(maxCachedEntries, maxCachedBytes)
@@ -195,13 +207,26 @@ func (p *pollingState) gateFor(cred string) chan struct{} {
 	return gate
 }
 
-func (c *Client) beginRequest(ctx context.Context, key string, fresh bool, cred string) (func(), cachedResponse, error) {
+func contentCreation(method, route string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	path := strings.SplitN(route, "?", 2)[0]
+	return strings.HasSuffix(path, "/reviews") || strings.HasSuffix(path, "/comments") || strings.HasSuffix(path, "/replies")
+}
+
+func (c *Client) beginRequest(ctx context.Context, key string, fresh bool, cred string, content bool) (func(), cachedResponse, error) {
 	p := &c.poll
 	p.init()
 	gate := p.gateFor(cred)
 	for {
 		p.mu.Lock()
-		wait := p.rate[cred]
+		rateWait := p.rate[cred]
+		wait := rateWait
+		if content && p.contentNext[cred].After(wait.until) {
+			wait.until = p.contentNext[cred]
+			wait.reason = "content pacing"
+		}
 		if c.Polling && !fresh && p.polls[key].until.After(wait.until) {
 			wait = p.polls[key]
 		}
@@ -212,7 +237,15 @@ func (c *Client) beginRequest(ctx context.Context, key string, fresh bool, cred 
 		if d := time.Until(wait.until); d > throttleLogThreshold {
 			c.logThrottle(wait, d)
 		}
-		if err := waitUntil(ctx, wait.until); err != nil {
+		if rateWait.secondary && rateWait.until.After(c.now()) {
+			if deadline, ok := ctx.Deadline(); ok && deadline.Before(rateWait.until) {
+				return nil, cachedResponse{}, &RateLimitedError{Until: rateWait.until, Secondary: true}
+			}
+		}
+		if err := c.wait(ctx, wait.until); err != nil {
+			if rateWait.secondary {
+				return nil, cachedResponse{}, &RateLimitedError{Until: rateWait.until, Secondary: true}
+			}
 			return nil, cachedResponse{}, err
 		}
 		start := time.Now()
@@ -230,7 +263,27 @@ func (c *Client) beginRequest(ctx context.Context, key string, fresh bool, cred 
 			again = p.polls[key]
 		}
 		p.mu.Unlock()
-		if !again.until.After(time.Now()) {
+		if !again.until.After(c.now()) {
+			if content {
+				p.mu.Lock()
+				at := c.now()
+				if p.contentNext[cred].After(at) {
+					at = p.contentNext[cred]
+				}
+				p.contentNext[cred] = at.Add(time.Second)
+				p.mu.Unlock()
+				if err := c.wait(ctx, at); err != nil {
+					<-gate
+					return nil, cachedResponse{}, err
+				}
+				p.mu.Lock()
+				again = p.rate[cred]
+				p.mu.Unlock()
+				if again.until.After(c.now()) {
+					<-gate
+					continue
+				}
+			}
 			return func() { <-gate }, old, nil
 		}
 		<-gate
@@ -280,7 +333,7 @@ func (c *Client) observeHeaders(cred string, h http.Header, code int, key string
 	p.init()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
+	now := c.now()
 	w := throttle{until: now, code: code}
 	if n, e := strconv.ParseInt(h.Get("Retry-After"), 10, 64); e == nil && n >= 0 {
 		w.until = now.Add(time.Duration(min(n, 86400)) * time.Second)
@@ -315,6 +368,40 @@ func (c *Client) observeHeaders(cred string, h http.Header, code int, key string
 	if seconds, e := strconv.Atoi(h.Get("X-Poll-Interval")); polling && e == nil && seconds > 0 && !p.overlapped(mark) {
 		p.polls[key] = throttle{until: now.Add(time.Duration(min(seconds, 86400)) * time.Second), reason: "poll interval", code: code}
 	}
+}
+
+// observeRateLimit records secondary-limit backoff for the credential. A supplied
+// Retry-After is authoritative; otherwise the delay doubles from one minute to
+// fifteen minutes. The caller resets this sequence after any successful response.
+func (c *Client) observeRateLimit(cred string, h http.Header, code int, secondary bool) time.Time {
+	p := &c.poll
+	p.init()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := c.now()
+	until := now.Add(time.Minute)
+	retryAfter := h.Get("Retry-After")
+	if retryAfter != "" {
+		if n, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && n >= 0 {
+			until = now.Add(time.Duration(min(n, 86400)) * time.Second)
+		} else if t, err := http.ParseTime(retryAfter); err == nil {
+			until = t
+		}
+	} else if secondary {
+		p.secondaryRetries[cred]++
+		delay := time.Minute
+		for i := 1; i < p.secondaryRetries[cred] && delay < 15*time.Minute; i++ {
+			delay = min(delay*2, 15*time.Minute)
+		}
+		until = now.Add(delay)
+	}
+	old := p.rate[cred]
+	if (retryAfter == "" || !secondary && h.Get("X-RateLimit-Remaining") == "0") && old.until.After(until) {
+		until = old.until
+		secondary = old.secondary
+	}
+	p.rate[cred] = throttle{until: until, reason: "secondary rate limit", code: code, secondary: secondary}
+	return until
 }
 func (c *Client) cacheResponse(key, tag string, body []byte, mutation bool, mark readMark) {
 	p := &c.poll

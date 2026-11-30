@@ -69,6 +69,7 @@ func reviewErrorText(err error) string {
 // review failure.
 type reviewFailureClass struct {
 	quotas     []*reviewQuotaStopped
+	rateLimits []*github.RateLimitedError
 	roundHold  bool
 	collection bool
 	pending    bool
@@ -122,7 +123,10 @@ func (c *reviewFailureClass) add(err error) {
 	var quota *reviewQuotaStopped
 	var collect *collectionFailure
 	var lost *reviewResultLost
+	var rateLimit *github.RateLimitedError
 	switch {
+	case errors.As(err, &rateLimit):
+		c.rateLimits = append(c.rateLimits, rateLimit)
 	case errors.As(err, &quota):
 		c.quotas = append(c.quotas, quota)
 	case errors.Is(err, ErrReviewHeld):
@@ -279,9 +283,28 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 	}
 	var class reviewFailureClass
 	class.add(err)
+	if len(class.rateLimits) > 0 {
+		until := class.rateLimits[0].Until
+		for _, limited := range class.rateLimits[1:] {
+			if limited.Until.After(until) {
+				until = limited.Until
+			}
+		}
+		if until.After(state.Next) {
+			state.Next = until
+		}
+		for _, limited := range class.rateLimits {
+			_ = s.audit(r.Name, "review-post-rate-limited", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "until": limited.Until.UTC().Format(time.RFC3339), "secondary": limited.Secondary}, false)
+		}
+		if !class.real && !class.collection && len(class.quotas) == 0 && !class.roundHold && !class.pending {
+			return fsutil.WriteJSON(file, state)
+		}
+	}
 	if class.real || class.collection {
 		state.Backoffs++
-		state.Next = s.now().Add(retryDelay(state.Backoffs, initial, maximum))
+		if next := s.now().Add(retryDelay(state.Backoffs, initial, maximum)); next.After(state.Next) {
+			state.Next = next
+		}
 	}
 	if class.real {
 		state.Failures++
