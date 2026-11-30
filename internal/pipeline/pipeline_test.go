@@ -86,6 +86,14 @@ type fakeGH struct {
 	// (older, newer) pairs Ancestor denies. Unlisted pairs follow stale.
 	commitErr   map[string]error
 	notAncestor map[[2]string]bool
+	// ancestorErr answers Ancestor for the named (older, newer) pairs.
+	ancestorErr map[[2]string]error
+	// trees is the tree SHA Commit returns by commit SHA; pullCommits and
+	// pullCommitsErr answer PullCommits, which pullCommitCalls counts.
+	trees           map[string]string
+	pullCommits     []github.Commit
+	pullCommitsErr  error
+	pullCommitCalls int
 	// comments and closed record PostIssueComment and ClosePull calls.
 	comments []string
 	closed   []int
@@ -425,6 +433,7 @@ func (g *fakeGH) Commit(_ context.Context, _, sha string) (github.Commit, error)
 		}
 	}
 	v.Commit.Message = g.messages[sha]
+	v.Commit.Tree.SHA = g.trees[sha]
 	if g.fixtureTask && !strings.Contains(v.Commit.Message, "Mergewake-Task:") {
 		v.Commit.Message += "\nMergewake-Task: 42\n"
 	}
@@ -505,7 +514,14 @@ func (g *fakeGH) PostReview(_ context.Context, _ string, _ int, sha string, f []
 	g.passes[sha] = append(g.passes[sha], meta)
 	return nil
 }
+func (g *fakeGH) PullCommits(context.Context, string, int) ([]github.Commit, error) {
+	g.pullCommitCalls++
+	return g.pullCommits, g.pullCommitsErr
+}
 func (g *fakeGH) Ancestor(_ context.Context, _, older, newer string) (bool, error) {
+	if e := g.ancestorErr[[2]string{older, newer}]; e != nil {
+		return false, e
+	}
 	if g.notAncestor[[2]string{older, newer}] {
 		return false, nil
 	}

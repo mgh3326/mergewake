@@ -608,7 +608,7 @@ func (s *Service) outsideForPrompt(ctx context.Context, r config.Repo, pr github
 	// Fix claims verify for real here too: an unverifiable "Fixed in" must
 	// not hide a finding from every later prompt, or its re-review exit
 	// becomes unreachable and the hold never lifts on its own.
-	answerOutside(comments, records, s.fixVerifier(ctx, r.Name, pr.Head.SHA).verified)
+	answerOutside(comments, records, s.fixVerifier(ctx, r.Name, pr).verified)
 	markOutsideDisputes(records)
 	return records
 }

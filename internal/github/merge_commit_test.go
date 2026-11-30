@@ -77,3 +77,18 @@ func TestPRsForCommitResolvesMergeCommit(t *testing.T) {
 		t.Fatalf("sha %q with %d queries", pulls[0].MergeCommitSHA, graphqlCalls)
 	}
 }
+
+// The fix verifier finds a rebuilt head among the PR's own commits by tree:
+// PullCommits reads the PR commit list and keeps each commit's tree SHA.
+func TestPullCommitsListsThePRCommitsWithTheirTrees(t *testing.T) {
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/pulls/7/commits" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		fmt.Fprintf(w, `[{"sha":%q,"commit":{"tree":{"sha":"t1"}}}]`, testSHA)
+	})
+	commits, e := c.PullCommits(context.Background(), "o/r", 7)
+	if e != nil || len(commits) != 1 || commits[0].SHA != testSHA || commits[0].Commit.Tree.SHA != "t1" {
+		t.Fatalf("commits=%+v err=%v", commits, e)
+	}
+}

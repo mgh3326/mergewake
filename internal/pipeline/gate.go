@@ -402,7 +402,7 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 	if p.ReviewGate != nil {
 		gate = *p.ReviewGate
 	}
-	fixes := s.fixVerifier(ctx, r.Name, pr.Head.SHA)
+	fixes := s.fixVerifier(ctx, r.Name, pr)
 	deferRule := s.deferTaskRule(ctx, r, pr)
 	var holding map[string]bool
 	_, _, v.Review.Findings, holding = gradeThreadsDetailedWithDefer(fb, gate.WithOwnLogin(login), login, class, fastLane, fixes.verified, deferRule, s.Config.Review.FleetAuthors)
@@ -1134,19 +1134,29 @@ func blockDisposition(t github.ReviewThread, ownReview bool, verify fixCheck, fl
 // fixVerifier checks fix claims against GitHub for one PR head. A named
 // commit counts only when it exists, comes after the head the finding was
 // posted on (that head is its strict ancestor) and is in the PR head's
-// history. A commit GitHub does not know is no fix; any other lookup failure
-// is kept in err, for the caller to hold its decision rather than guess.
-// Answers are cached for the pass.
+// history. When a rebuild rewrote the PR's history, the posted head is no
+// longer an ancestor of anything on the branch; its rebuilt equivalent — a
+// commit among the PR's own commits with the posted head's tree — stands in
+// for it (rebuiltAfter). A commit GitHub does not know is no fix; any other
+// lookup failure is kept in err, for the caller to hold its decision rather
+// than guess. Answers are cached for the pass.
 type fixVerifierState struct {
 	ctx        context.Context
 	gh         GitHub
 	repo, head string
+	pr         int
 	cache      map[[2]string]bool
-	err        error
+	// commits is the PR's own commit list, read once for the pass when a
+	// claim first needs a rebuilt equivalent; listed records that read.
+	commits []github.Commit
+	listed  bool
+	// rebuilt caches each posted head's rebuilt equivalents (rebuiltOf).
+	rebuilt map[string][]string
+	err     error
 }
 
-func (s *Service) fixVerifier(ctx context.Context, repo, head string) *fixVerifierState {
-	return &fixVerifierState{ctx: ctx, gh: s.GH, repo: repo, head: head, cache: map[[2]string]bool{}}
+func (s *Service) fixVerifier(ctx context.Context, repo string, pr github.Pull) *fixVerifierState {
+	return &fixVerifierState{ctx: ctx, gh: s.GH, repo: repo, head: pr.Head.SHA, pr: pr.Number, cache: map[[2]string]bool{}, rebuilt: map[string][]string{}}
 }
 
 func (v *fixVerifierState) verified(sha, posted string) bool {
@@ -1163,13 +1173,19 @@ func (v *fixVerifierState) verified(sha, posted string) bool {
 	return ok
 }
 
+// unknownToGitHub reports the answer GitHub gives for a commit it does not
+// know.
+func unknownToGitHub(e error) bool {
+	var api *github.APIError
+	return errors.As(e, &api) && (api.Code == 404 || api.Code == 422)
+}
+
 func (v *fixVerifierState) check(sha, posted string) (bool, error) {
 	if posted == "" || v.head == "" {
 		return false, nil
 	}
 	c, e := v.gh.Commit(v.ctx, v.repo, sha)
-	var api *github.APIError
-	if errors.As(e, &api) && (api.Code == 404 || api.Code == 422) {
+	if unknownToGitHub(e) {
 		return false, nil
 	}
 	if e != nil {
@@ -1180,13 +1196,74 @@ func (v *fixVerifierState) check(sha, posted string) (bool, error) {
 		return false, nil
 	}
 	after, e := v.gh.Ancestor(v.ctx, v.repo, posted, full)
-	if e != nil || !after {
+	if e != nil && !unknownToGitHub(e) {
 		return false, e
+	}
+	if !after {
+		if after, e = v.rebuiltAfter(posted, full); e != nil || !after {
+			return false, e
+		}
 	}
 	if full == v.head {
 		return true, nil
 	}
 	return v.gh.Ancestor(v.ctx, v.repo, full, v.head)
+}
+
+// rebuiltAfter reports whether full comes after the rebuilt equivalent of
+// posted: a commit among the PR's own commits whose tree is the posted
+// head's tree. Only a posted head the PR's history no longer holds has one;
+// while the history still holds it, the strict-ancestor rule stands alone.
+func (v *fixVerifierState) rebuiltAfter(posted, full string) (bool, error) {
+	xs, e := v.rebuiltOf(posted)
+	if e != nil {
+		return false, e
+	}
+	for _, x := range xs {
+		if x == full {
+			continue
+		}
+		after, e := v.gh.Ancestor(v.ctx, v.repo, x, full)
+		if e != nil || after {
+			return after, e
+		}
+	}
+	return false, nil
+}
+
+// rebuiltOf lists the PR's own commits that carry posted's tree, when posted
+// is not one of them. A posted head GitHub does not know has none.
+func (v *fixVerifierState) rebuiltOf(posted string) ([]string, error) {
+	if xs, seen := v.rebuilt[posted]; seen {
+		return xs, nil
+	}
+	p, e := v.gh.Commit(v.ctx, v.repo, posted)
+	if e != nil && !unknownToGitHub(e) {
+		return nil, e
+	}
+	tree := p.Commit.Tree.SHA
+	if e != nil || tree == "" {
+		v.rebuilt[posted] = nil
+		return nil, nil
+	}
+	if !v.listed {
+		if v.commits, e = v.gh.PullCommits(v.ctx, v.repo, v.pr); e != nil {
+			return nil, e
+		}
+		v.listed = true
+	}
+	var xs []string
+	for _, x := range v.commits {
+		if x.SHA == posted {
+			xs = nil
+			break
+		}
+		if x.Commit.Tree.SHA == tree {
+			xs = append(xs, x.SHA)
+		}
+	}
+	v.rebuilt[posted] = xs
+	return xs, nil
 }
 
 // answered reports a human reply from someone other than the finding's author.

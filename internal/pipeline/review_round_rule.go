@@ -384,7 +384,7 @@ func (s *Service) saveRoundRuleState(repo string, pr int, st roundRuleState) err
 // roundEndsWithoutPass reports whether the PR has at least one critical or high
 // finding still open after the verdict.
 func (s *Service) roundEndsWithoutPass(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback) (bool, []github.ReviewThread, error) {
-	verify := s.fixVerifier(ctx, r.Name, pr.Head.SHA)
+	verify := s.fixVerifier(ctx, r.Name, pr)
 	var blocking []github.ReviewThread
 	own := policy.NormalizeAuthor(s.Config.Review.Login)
 	for _, t := range fb.Threads {
@@ -422,7 +422,7 @@ func aboveLow(severity string) bool {
 // and up, the hub consult's trigger, operator decision 250: one consult per PR
 // and round, none for an all-low round). A thread can be in both.
 func (s *Service) openFindings(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback) (blocking, above []github.ReviewThread) {
-	verify := s.fixVerifier(ctx, r.Name, pr.Head.SHA).verified
+	verify := s.fixVerifier(ctx, r.Name, pr).verified
 	own := policy.NormalizeAuthor(s.Config.Review.Login)
 	for _, t := range fb.Threads {
 		if t.IsResolved || len(t.Comments) == 0 {
