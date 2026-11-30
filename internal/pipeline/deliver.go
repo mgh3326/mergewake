@@ -118,7 +118,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	// pass's new deliveries, so an unreachable hub never holds new findings.
 	// A fix claim GitHub could not check reads as not yet disposed: the author
 	// still gets (or keeps being followed up on) that finding.
-	verify := s.fixVerifier(ctx, r.Name, pr.Head.SHA).verified
+	verify := s.fixVerifier(ctx, r.Name, pr).verified
 	changed, followErr := s.followUpDeliveries(ctx, r, pr, fb, ledger, o, verify)
 	inScope, outScope := s.undeliveredFindings(pr, fb, ledger, done, verify)
 	history, _ := s.GH.ReviewHistory(ctx, r.Name, n, s.Config.Review.Login)

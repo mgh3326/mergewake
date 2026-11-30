@@ -473,6 +473,122 @@ func TestGateFixClaimMustBeARealCommitInThePR(t *testing.T) {
 	}
 }
 
+// A one-commit rebuild rewrites the PR's history and keeps its tree, so the
+// head a finding was posted on is no longer an ancestor of any fix. "Fixed
+// in F" then counts against the rebuilt equivalent X of the posted head P: a
+// commit among the PR's own commits with P's tree, which F must come after
+// (hk 7512). Each case beside the first pairs its finding with a control
+// finding that the rebuild does clear, so the case proves the rebuild path
+// decided it.
+func TestGateFixClaimAfterARebuild(t *testing.T) {
+	const high = "<!-- mergewake-severity:high -->\nthe finding"
+	p1, x1 := strings.Repeat("d", 40), strings.Repeat("e", 40)
+	p2, x2 := strings.Repeat("9", 40), strings.Repeat("8", 40)
+	fix := strings.Repeat("f", 40)
+	on := func(posted string) github.ReviewThread {
+		th := gateThread("review-bot", high, false, [2]string{"dev", "Fixed in " + fix[:12] + "."})
+		th.Comments[0].CommitSHA, th.Comments[0].OriginalCommitSHA = posted, posted
+		th.Comments[1].Body = "Fixed in " + fix + "."
+		return th
+	}
+	commit := func(sha, tree string) github.Commit {
+		c := github.Commit{SHA: sha}
+		c.Commit.Tree.SHA = tree
+		return c
+	}
+	notFound := &github.APIError{Code: 404, Method: "GET", Path: "/commits"}
+	for _, tt := range []struct {
+		name    string
+		threads []string
+		tweak   func(*fakeGH)
+		want    string
+		fails   bool
+	}{
+		{"a fix after the rebuilt equivalent clears", []string{p1}, nil, "", false},
+		{"a fix that is not after the rebuilt equivalent still blocks", []string{p1, p2}, func(g *fakeGH) {
+			g.trees[p2], g.trees[x2] = "t-p2", "t-p2"
+			g.pullCommits = []github.Commit{commit(x1, "t-p1"), commit(fix, "t-fix"), commit(x2, "t-p2"), commit(shaA, "t-fix")}
+			g.notAncestor[[2]string{p2, fix}] = true
+			g.notAncestor[[2]string{x2, fix}] = true
+		}, "blocking_findings:1", false},
+		{"a rebuild that changed the tree still blocks", []string{p1, p2}, func(g *fakeGH) {
+			g.trees[p2], g.trees[x2] = "t-p2", "t-x2"
+			g.pullCommits = []github.Commit{commit(x1, "t-p1"), commit(x2, "t-x2"), commit(fix, "t-fix"), commit(shaA, "t-fix")}
+			g.notAncestor[[2]string{p2, fix}] = true
+		}, "blocking_findings:1", false},
+		{"a posted head GitHub does not know still blocks, with no error", []string{p1, p2}, func(g *fakeGH) {
+			g.commitErr = map[string]error{p2: notFound}
+			g.ancestorErr = map[[2]string]error{{p2, fix}: notFound}
+		}, "blocking_findings:1", false},
+		{"a posted head still in the PR's history keeps the strict rule", []string{p1, p2}, func(g *fakeGH) {
+			g.trees[p2], g.trees[x2] = "t-p2", "t-p2"
+			g.pullCommits = []github.Commit{commit(x1, "t-p1"), commit(x2, "t-p2"), commit(fix, "t-fix"), commit(p2, "t-p2"), commit(shaA, "t-fix")}
+			g.notAncestor[[2]string{p2, fix}] = true
+		}, "blocking_findings:1", false},
+		{"a PR commit list GitHub cannot read holds the verdict", []string{p1}, func(g *fakeGH) {
+			g.pullCommitsErr = errors.New("GitHub GET /pulls/7/commits: HTTP 502")
+		}, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, g, _, _, r := setup(t)
+			g.enabled = true
+			g.policyExtra = gradedPolicy
+			markReviewed(g)
+			// P1 was rebuilt into X1 with the same tree; F comes after X1
+			// and is in the head's history, but P1 is no ancestor of F.
+			g.trees = map[string]string{p1: "t-p1", x1: "t-p1", fix: "t-fix", shaA: "t-fix"}
+			g.pullCommits = []github.Commit{commit(x1, "t-p1"), commit(fix, "t-fix"), commit(shaA, "t-fix")}
+			g.notAncestor = map[[2]string]bool{{p1, fix}: true, {p1, shaA}: true}
+			for _, posted := range tt.threads {
+				g.feedback.Threads = append(g.feedback.Threads, on(posted))
+			}
+			g.findings = len(tt.threads)
+			if tt.tweak != nil {
+				tt.tweak(g)
+			}
+			p, e := s.Policy(context.Background(), r, shaB)
+			if e != nil {
+				t.Fatal(e)
+			}
+			v, e := s.mergeGate(context.Background(), r, g.pull, p, shaB)
+			if tt.fails {
+				if e == nil {
+					t.Fatalf("an unverifiable fix passed: %+v", v)
+				}
+				return
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			if got := reasons(v); got != tt.want {
+				t.Fatalf("reasons=%q want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// One verifier reads the PR's commit list once for its pass, however many
+// rewritten posted heads its claims name.
+func TestFixVerifierReadsThePRCommitsOncePerPass(t *testing.T) {
+	s, g, _, _, r := setup(t)
+	p1, p2, x := strings.Repeat("d", 40), strings.Repeat("9", 40), strings.Repeat("e", 40)
+	fix := strings.Repeat("f", 40)
+	g.trees = map[string]string{p1: "t", p2: "t", x: "t"}
+	xc := github.Commit{SHA: x}
+	xc.Commit.Tree.SHA = "t"
+	g.pullCommits = []github.Commit{xc, {SHA: fix}, {SHA: shaA}}
+	g.notAncestor = map[[2]string]bool{{p1, fix}: true, {p2, fix}: true}
+	v := s.fixVerifier(context.Background(), r.Name, g.pull)
+	for _, posted := range []string{p1, p2, p1} {
+		if !v.verified(fix, posted) {
+			t.Fatalf("a fix after the rebuilt head of %s did not count", posted[:7])
+		}
+	}
+	if v.err != nil || g.pullCommitCalls != 1 {
+		t.Fatalf("err=%v, PR commit list reads=%d, want 1", v.err, g.pullCommitCalls)
+	}
+}
+
 func TestRoundHoldHistoricalFixVerifierErrorPropagates(t *testing.T) {
 	s, g, _, _, _, r := roundRuleSetup(t, 7)
 	g.commitErr = map[string]error{"81149ea": errors.New("transient historical compare failure")}
