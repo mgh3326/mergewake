@@ -33,7 +33,9 @@ type throttle struct {
 }
 type pollingState struct {
 	once sync.Once
-	mu   sync.Mutex
+	// logMu serialises throttle log lines: concurrent requests share one writer.
+	logMu sync.Mutex
+	mu    sync.Mutex
 	// gates is one semaphore per credential id, created on first use: the user
 	// token and every App installation have their own, so a write on one never
 	// queues behind reads on another.
@@ -305,6 +307,8 @@ func (c *Client) logThrottle(w throttle, d time.Duration) {
 	if reason == "" {
 		reason = "rate-limit wait"
 	}
+	c.poll.logMu.Lock()
+	defer c.poll.logMu.Unlock()
 	fmt.Fprintf(out, "mergewake: GitHub request throttled: %s (HTTP %d); sleeping %s until %s\n",
 		reason, w.code, d.Round(time.Second), w.until.UTC().Format(time.RFC3339))
 }
