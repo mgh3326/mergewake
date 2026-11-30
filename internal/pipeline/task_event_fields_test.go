@@ -85,6 +85,7 @@ func TestTaskEventReviewsTwoPasses(t *testing.T) {
 // reviews.
 func TestTaskEventMergeSHA(t *testing.T) {
 	s, g, hk, r := hkSetup(t)
+	announcedPR(t, s, r)
 	g.enabled = true
 	g.pull.MergeCommitSHA = shaC
 	markReviewed(g)
@@ -108,6 +109,7 @@ func TestTaskEventMergeSHAUnknown(t *testing.T) {
 	for name, sha := range map[string]string{"empty": "", "garbage": "not-a-sha"} {
 		t.Run(name, func(t *testing.T) {
 			s, g, hk, r := hkSetup(t)
+			announcedPR(t, s, r)
 			g.enabled = true
 			g.pull.MergeCommitSHA = sha
 			markReviewed(g)

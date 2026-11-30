@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/fsutil"
 	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/outcomes"
@@ -171,6 +172,20 @@ func hkSetup(t *testing.T) (*Service, *fakeGH, *fakeHK, config.Repo) {
 	return s, g, hk, r
 }
 
+// announcedPR records the test PR's mergewake.pr as already sent, as its first
+// observation does in production, so a test of the merge or failure event
+// counts only that event.
+func announcedPR(t *testing.T, s *Service, r config.Repo) {
+	t.Helper()
+	sent, e := s.taskEventKeys(r.Name)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := sent.add(integrations.SourcePR + " " + prURL(r.Name, 7)); e != nil {
+		t.Fatal(e)
+	}
+}
+
 // taskEventAudit reads the hk-task-event rows of the repo's audit log.
 func taskEventAudit(t *testing.T, s *Service, repo string) []taskEventRecord {
 	t.Helper()
@@ -224,6 +239,7 @@ func receivedTaskIDs(got []integrations.TaskEvent) []int64 {
 // Land posts mergewake.merge once, after GitHub accepted the merge.
 func TestTaskEventMerge(t *testing.T) {
 	s, g, hk, r := hkSetup(t)
+	announcedPR(t, s, r)
 	g.enabled = true
 	markReviewed(g)
 	s.GH = mergeGH{g}
@@ -247,6 +263,7 @@ func TestTaskEventMerge(t *testing.T) {
 // A bundle PR's merge event goes to every Mergewake-Task line, in order.
 func TestTaskEventMergeAllTaskTrailers(t *testing.T) {
 	s, g, hk, r := hkSetup(t)
+	announcedPR(t, s, r)
 	g.pull.Body = "Mergewake-Task: 11\nMergewake-Task: 12\nMergewake-Task: 13\n"
 	g.enabled = true
 	markReviewed(g)
@@ -394,15 +411,17 @@ func TestTaskEventRevertAllTasks(t *testing.T) {
 	}
 }
 
-// A PR that never merges, here one the gate blocks, posts no merge event.
+// A PR that never merges, here one the gate blocks, posts no merge event; its
+// open, ready PR still announces itself as mergewake.pr.
 func TestTaskEventNoMergeNoEvent(t *testing.T) {
 	s, g, hk, r := hkSetup(t)
 	g.enabled = true // not reviewed: blocked
 	if e := s.Land(context.Background(), r, 7, Options{Observed: true}); e != nil {
 		t.Fatal(e)
 	}
-	if g.mergeCount != 0 || len(hk.received()) != 0 {
-		t.Fatalf("merges=%d events=%+v", g.mergeCount, hk.received())
+	got := hk.received()
+	if g.mergeCount != 0 || len(got) != 1 || got[0].Source != integrations.SourcePR {
+		t.Fatalf("merges=%d events=%+v, want only mergewake.pr", g.mergeCount, got)
 	}
 }
 
@@ -453,6 +472,57 @@ func TestTaskEventPRFailedNotRepeated(t *testing.T) {
 	rows := taskEventAudit(t, s, r.Name)
 	if len(rows) != 1 || rows[0].Source != integrations.SourcePR || !strings.Contains(rows[0].Error, "HTTP 502") {
 		t.Fatalf("audit %+v", rows)
+	}
+}
+
+// The first acting evaluation of an open, ready PR posts mergewake.pr even when
+// Land returns a hold before its gate: here a pending merge attempt that watch
+// owns. The event keeps the PR's created_at, and a later evaluation posts
+// nothing.
+func TestTaskEventPROpenedBeforeLandHold(t *testing.T) {
+	s, g, hk, r := hkSetup(t)
+	ctx := context.Background()
+	if e := fsutil.WriteJSON(s.mergeAttemptFile(r.Name, 7), mergeAttempt{PR: 7, Head: g.pull.Head.SHA, Base: shaB, At: time.Now().UTC(), Role: mergeRoleWatch}); e != nil {
+		t.Fatal(e)
+	}
+	var waiting *WaitingOnWatchError
+	for range 2 {
+		if e := s.Land(ctx, r, 7, Options{}); !errors.As(e, &waiting) {
+			t.Fatalf("Land = %v, want a wait on watch", e)
+		}
+	}
+	got := hk.received()
+	if len(got) != 1 {
+		t.Fatalf("events %+v, want one mergewake.pr", got)
+	}
+	wantEvent(t, got[0], integrations.SourcePR, testPRURL, testPRURL, "", "")
+	opened, e := time.Parse(time.RFC3339, g.pull.CreatedAt)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !got[0].At.Equal(opened) {
+		t.Fatalf("at %v, want the PR's created_at %v", got[0].At, opened)
+	}
+}
+
+// A draft PR posts nothing, through Land either; the same PR posts once it is
+// marked ready.
+func TestTaskEventPRDraftThenReady(t *testing.T) {
+	s, g, hk, r := hkSetup(t)
+	ctx := context.Background()
+	g.pull.Draft = true
+	if e := s.Land(ctx, r, 7, Options{}); e == nil {
+		t.Fatal("Land merged or accepted a draft PR")
+	}
+	if got := hk.received(); len(got) != 0 {
+		t.Fatalf("posted for a draft PR: %+v", got)
+	}
+	g.pull.Draft = false
+	if e := s.Land(ctx, r, 7, Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if got := hk.received(); len(got) != 1 {
+		t.Fatalf("events after ready %+v, want one mergewake.pr", got)
 	}
 }
 
@@ -572,6 +642,7 @@ func TestTaskEventFailureLeavesLand(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, g, hk, r := hkSetup(t)
+			announcedPR(t, s, r)
 			hk.status, hk.code, hk.delay = tc.status, tc.code, tc.delay
 			g.enabled = true
 			markReviewed(g)
