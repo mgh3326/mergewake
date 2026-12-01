@@ -50,9 +50,9 @@ if [ "$#" -eq 2 ] && [ "$1" = --ready ]; then
 	case $started in ''|*[!0-9]*) printf '%s\n' 'unhealthy: clock unavailable'; exit 1 ;; esac
 	active_seen=0
 	while :; do
-		status=$("$systemctl_command" --user show "$unit" -p ActiveState -p MainPID --value 2>/dev/null) || status=
-		active_state=$(printf '%s\n' "$status" | sed -n '1p')
-		main_pid=$(printf '%s\n' "$status" | sed -n '2p')
+		status=$("$systemctl_command" --user show "$unit" -p ActiveState -p MainPID 2>/dev/null) || status=
+		active_state=$(printf '%s\n' "$status" | sed -n 's/^ActiveState=//p')
+		main_pid=$(printf '%s\n' "$status" | sed -n 's/^MainPID=//p')
 		now=$(clock_seconds 2>/dev/null) || now=
 		case $now in ''|*[!0-9]*) printf '%s\n' 'unhealthy: clock unavailable'; exit 1 ;; esac
 		elapsed=$((now - started))

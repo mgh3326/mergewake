@@ -121,6 +121,7 @@ func TestReadyMode(t *testing.T) {
 		want int
 	}{
 		{name: "ready at once", mode: "ready", argv: "mergewake\x00daemon\x00", want: 0},
+		{name: "active state first", mode: "active-first", argv: "mergewake\x00daemon\x00", want: 0},
 		{name: "wrapper lasts past deadline", mode: "wrapper", argv: "mergewake\x00wrapper\x00", want: 1},
 		{name: "never active", mode: "never", want: 1},
 		{name: "active on third poll", mode: "third", argv: "mergewake\x00daemon\x00", want: 0},
@@ -155,7 +156,7 @@ func TestReadyMode(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte(sleepScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			systemctlScript := "#!/bin/sh\ncase $MERGEWAKE_HEALTH_TEST_MODE in\nready|wrapper) printf 'active\\n456\\n' ;;\nnever) printf 'activating\\n0\\n' ;;\nthird) n=$(cat \"$MERGEWAKE_HEALTH_TEST_TICK\"); if [ \"$n\" -ge 2 ]; then printf 'active\\n456\\n'; else printf 'activating\\n0\\n'; fi ;;\nesac\n"
+			systemctlScript := "#!/bin/sh\ncase $MERGEWAKE_HEALTH_TEST_MODE in\nready|wrapper) printf 'MainPID=456\\nActiveState=active\\n' ;;\nactive-first) printf 'ActiveState=active\\nMainPID=456\\n' ;;\nnever) printf 'MainPID=0\\nActiveState=activating\\n' ;;\nthird) n=$(cat \"$MERGEWAKE_HEALTH_TEST_TICK\"); if [ \"$n\" -ge 2 ]; then printf 'MainPID=456\\nActiveState=active\\n'; else printf 'MainPID=0\\nActiveState=activating\\n'; fi ;;\nesac\n"
 			if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte(systemctlScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
