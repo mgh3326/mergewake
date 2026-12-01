@@ -16,7 +16,7 @@ import (
 	"github.com/mgh3326/mergewake/internal/pipeline"
 )
 
-const roundRuleStatsUsage = "usage: mergewake round-rule-stats [--repo owner/name] [--since 2026-11-23] [--json]"
+const roundRuleStatsUsage = "usage: mergewake round-rule-stats [--repo owner/name] [--since YYYY-MM-DD|RFC3339] [--until YYYY-MM-DD|RFC3339] [--json]"
 
 // runRoundRuleStats prints the round-ladder calls per ISO week from the local
 // decisions files. It reads only; it never calls GitHub or a pane.
@@ -25,7 +25,8 @@ func runRoundRuleStats(ctx context.Context, args []string, out, stderr io.Writer
 	fs.SetOutput(stderr)
 	cfg := fs.String("config", "~/.config/mergewake/config.yaml", "host YAML config")
 	repo := fs.String("repo", "", "configured owner/name (default: every configured repo)")
-	since := fs.String("since", "", "count rows at or after this UTC date, YYYY-MM-DD")
+	since := fs.String("since", "", "count rows at or after this UTC date or RFC 3339 instant")
+	until := fs.String("until", "", "count rows strictly before this UTC date or RFC 3339 instant")
 	asJSON := fs.Bool("json", false, "print a JSON array of week rows")
 	if e := fs.Parse(args); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -36,13 +37,16 @@ func runRoundRuleStats(ctx context.Context, args []string, out, stderr io.Writer
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments; " + roundRuleStatsUsage)
 	}
-	var from time.Time
-	if *since != "" {
-		t, e := time.Parse("2006-01-02", *since)
-		if e != nil {
-			return errors.New("--since must be a YYYY-MM-DD date; " + roundRuleStatsUsage)
-		}
-		from = t
+	from, e := parseRoundRuleStatsTime("--since", *since)
+	if e != nil {
+		return e
+	}
+	to, e := parseRoundRuleStatsTime("--until", *until)
+	if e != nil {
+		return e
+	}
+	if !from.IsZero() && !to.IsZero() && !to.After(from) {
+		return errors.New("--until must be after --since; " + roundRuleStatsUsage)
 	}
 	c, e := config.Load(config.Expand(*cfg))
 	if e != nil {
@@ -56,11 +60,24 @@ func runRoundRuleStats(ctx context.Context, args []string, out, stderr io.Writer
 		}
 		repos = []config.Repo{r}
 	}
-	res, e := pipeline.RoundRuleStats(c.StateDir, repos, from)
+	res, e := pipeline.RoundRuleStats(c.StateDir, repos, from, to)
 	if e != nil {
 		return e
 	}
 	return printRoundRuleStats(res, *asJSON, out, stderr)
+}
+
+func parseRoundRuleStatsTime(flagName, value string) (time.Time, error) {
+	if value == "" {
+		return time.Time{}, nil
+	}
+	if t, e := time.Parse("2006-01-02", value); e == nil {
+		return t, nil
+	}
+	if t, e := time.Parse(time.RFC3339, value); e == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("%s must be a YYYY-MM-DD date or RFC 3339 instant; %s", flagName, roundRuleStatsUsage)
 }
 
 func printRoundRuleStats(res pipeline.RoundRuleStatsResult, asJSON bool, out, stderr io.Writer) error {
