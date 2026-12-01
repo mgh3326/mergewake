@@ -1614,8 +1614,8 @@ After a restart, shiftgate runs `mergewake-health --ready {unit}` once, then
 `mergewake-health {pid}` from `~/.local/bin` every five seconds during its
 health window. The ready check waits for the user unit to become active and
 its MainPID to run the daemon command. The PID check exits 0 while healthy, 1
-when its process or journal checks fail, and 2 for invalid usage. Its only
-transient journal ERROR allow-list entry is `repository reap failed`. This
+when its process or journal checks fail, and 2 for invalid usage. Its
+transient journal ERROR allow-list entries are `repository reap failed` and `legacy sweep`. This
 source script must be installed as `~/.local/bin/mergewake-health` by host
 provisioning before shiftgate uses it; the health check requires
 `sink.reconcile_every` to be enabled. If it is `off`, health fails and
