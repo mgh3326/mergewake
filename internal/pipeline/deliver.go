@@ -71,6 +71,7 @@ type pendingFinding struct {
 type findingsRoute struct {
 	lane, via   string
 	owner       string
+	author      bool // The route resolved a job or pane for the author.
 	failedHosts []string
 	// ambiguous names the several other live panes on the PR's branch when
 	// the bound lane was kept (see boundAuthorLane); the caller audits them.
@@ -501,7 +502,7 @@ func (s *Service) findingsRoute(ctx context.Context, r config.Repo, pr github.Pu
 	}
 	rt.failedHosts, rt.finished, rt.unknown = al.failedHosts, al.finished, al.unknown
 	if al.lane != "" {
-		rt.lane, rt.via, rt.ambiguous = al.lane, al.via, al.candidates
+		rt.lane, rt.via, rt.ambiguous, rt.author = al.lane, al.via, al.candidates, true
 		return rt, nil
 	}
 	pane, ok, e := s.routePane(ctx, r, pr)
@@ -510,7 +511,7 @@ func (s *Service) findingsRoute(ctx context.Context, r config.Repo, pr github.Pu
 	}
 	rt.failedHosts = append(rt.failedHosts, pane.failedHosts...)
 	if ok {
-		rt.lane, rt.via = pane.lane, pane.via
+		rt.lane, rt.via, rt.author = pane.lane, pane.via, true
 		return rt, nil
 	}
 	lane, via, e := s.explicitLane(ctx, r, pr, task, desk)

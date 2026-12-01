@@ -1221,9 +1221,10 @@ on it.
       outcome that ends the step releases the batch to the author.
 
       While the ladder step is owed, mergewake holds author findings for up to 20 minutes from the first call, including findings
-      on newly reviewed heads and any forced consult directive. This keeps the author idle and the staged checkout stable while
-      panewire tries to replace the author. When the hold expires, mergewake sends the batch to the author and continues the
-      ladder retries under their existing rules. Owner-scope findings continue to go out during the hold.
+      on newly reviewed heads, any forced consult directive, and author-facing BLOCKED verdicts carrying findings. This keeps
+      the author idle and the staged checkout stable while panewire tries to replace the author. When the hold expires,
+      mergewake sends the batch to the author and continues the ladder retries under their existing rules. Owner-scope findings
+      continue to go out during the hold.
     - **Deferred.** rc 124 whose output carries `PENDING code=deferred reason=<reason> expires_at=<RFC 3339 UTC>` is audited
       `ladder-deferred` with the reason and expiry, not marked, and asked again on every evaluation with no mergewake-side bound.
       The hub can end a deferred call with one of the terminal rc 2 codes below.

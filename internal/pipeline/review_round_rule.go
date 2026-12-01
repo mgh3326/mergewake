@@ -323,6 +323,10 @@ func (st roundRuleState) ladderOwedAt() time.Time {
 	return st.LadderOwedSince
 }
 
+func (st roundRuleState) ladderHoldActive(now time.Time) bool {
+	return st.ladderOwedNow() && !st.LadderHoldExpired && now.Sub(st.ladderOwedAt()) < ladderHoldBound
+}
+
 // holdLadderFindings leaves the batch outside the delivery ledger until the
 // ladder ends or the author has waited long enough.
 func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, st *roundRuleState, round, count int) (bool, error) {
@@ -332,7 +336,7 @@ func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, s
 	since := st.ladderOwedAt()
 	head := pr.Head.SHA
 	fields := map[string]any{"pr": pr.Number, "round": round, "owed_since": since}
-	if s.now().Sub(since) >= ladderHoldBound {
+	if !st.ladderHoldActive(s.now()) {
 		if count == 0 && len(st.LadderHeldFindings) == 0 {
 			return false, nil
 		}

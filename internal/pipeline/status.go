@@ -32,8 +32,7 @@ func (s *Service) recordStatus(r config.Repo, pr github.Pull, v gateVerdict, sta
 		ObservedAt:          s.now().UTC(),
 	}
 	st := s.loadRoundRuleState(r.Name, pr.Number)
-	if count := st.LadderHeldFindings[pr.Head.SHA]; count > 0 && st.ladderOwedNow() && !st.LadderHoldExpired &&
-		snap.ObservedAt.Sub(st.ladderOwedAt()) < ladderHoldBound {
+	if count := st.LadderHeldFindings[pr.Head.SHA]; count > 0 && st.ladderHoldActive(snap.ObservedAt) {
 		snap.Reasons = append(snap.Reasons, fmt.Sprintf("%s findings_held:%d", strings.TrimPrefix(ladderHoldClause(st), "; "), count))
 	}
 	if s.writeStatus(r, snap) {

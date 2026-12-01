@@ -3,10 +3,14 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/integrations"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 )
 
 // holdThread is an unresolved review thread with id, opened by author with body
@@ -213,5 +217,62 @@ func TestBlockedNoticeLongListStaysInRoom(t *testing.T) {
 	full := head + " | " + holdingNotice(v, shaA, room) + tail
 	if len(full) > 2048 {
 		t.Fatalf("event text is %d bytes, over 2048:\n%s", len(full), full)
+	}
+}
+
+func TestNotifyLadderHoldsAuthorBlockedVerdict(t *testing.T) {
+	for _, outcome := range []string{"expired", "refused", "landed"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, g, n, r := workerNotifySetup(t)
+			g.enabled = true
+			g.policyExtra = gradedPolicy
+			const link = "https://example.test/pull/7#r1"
+			g.feedback.Threads = []github.ReviewThread{mwHigh("t1", shaA, link)}
+			g.findings = 1
+
+			now := s.now()
+			s.Now = func() time.Time { return now }
+			st := roundRuleState{LadderOwed: true, LadderOwedSince: now, LadderHeldFindings: map[string]int{shaA: 1}}
+			if err := s.saveRoundRuleState(r.Name, 7, st); err != nil {
+				t.Fatal(err)
+			}
+			notify := func() {
+				t.Helper()
+				if err := s.NotifyPR(context.Background(), r, 7, Options{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			notify()
+			if n.count != 0 {
+				t.Fatalf("author BLOCKED sent during ladder hold: %s", lastEvent(t, n))
+			}
+			snap, err := prstatus.Read(s.Config.StateDir, r.Name, 7)
+			if err != nil || snap.State != "blocked" || !slices.Contains(snap.Reasons, "blocking_findings:1") {
+				t.Fatalf("held notice changed the verdict: state=%q reasons=%v err=%v", snap.State, snap.Reasons, err)
+			}
+
+			lane := "worker-lane"
+			switch outcome {
+			case "expired":
+				now = now.Add(20 * time.Minute)
+			case "refused":
+				st.setEscalated(true, now, "refused")
+			case "landed":
+				st.setEscalated(true, now, "landed")
+				st.LadderLanded = true
+				lane = "successor-lane"
+				sink := s.Sink.(*jobSink)
+				sink.jobs["42"] = "successor"
+				sink.recs["successor"] = integrations.JobRecord{Role: "worker", Label: lane}
+			}
+			if err := s.saveRoundRuleState(r.Name, 7, st); err != nil {
+				t.Fatal(err)
+			}
+			notify()
+			notify()
+			if n.count != 1 || n.events[0].Lane != lane || !strings.Contains(n.events[0].Text, link) {
+				t.Fatalf("after %s, want one BLOCKED with finding for %s, events=%+v", outcome, lane, n.events)
+			}
+		})
 	}
 }
