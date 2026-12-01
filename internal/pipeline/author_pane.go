@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -37,10 +38,30 @@ type authorScanKey struct{}
 // evaluates one PR in several steps (findings, then the verdict) wraps its
 // context once so the steps share the scan; without it each step scans alone.
 func WithAuthorScan(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(authorScanKey{}).(*authorScan); ok {
+	if authorScanOf(ctx) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, authorScanKey{}, &authorScan{})
+	memo := new(atomic.Pointer[authorScan])
+	memo.Store(&authorScan{})
+	return context.WithValue(ctx, authorScanKey{}, memo)
+}
+
+func authorScanOf(ctx context.Context) *authorScan {
+	if memo, ok := ctx.Value(authorScanKey{}).(*atomic.Pointer[authorScan]); ok {
+		return memo.Load()
+	}
+	return nil
+}
+
+// invalidateAuthorPanes drops pane data that may predate a successful handoff.
+// The old and successor panes can reside on different hosts.
+func (s *Service) invalidateAuthorPanes(ctx context.Context) {
+	hostScanMu.Lock()
+	clear(s.hostScans)
+	hostScanMu.Unlock()
+	if memo, ok := ctx.Value(authorScanKey{}).(*atomic.Pointer[authorScan]); ok {
+		memo.Store(&authorScan{})
+	}
 }
 
 // hostScanSinkKey carries the report of pane-scan failures to a pass that
@@ -63,7 +84,7 @@ func reportHostScanFailure(ctx context.Context, host string) {
 }
 
 func authorScanFailures(ctx context.Context) []string {
-	if scan, ok := ctx.Value(authorScanKey{}).(*authorScan); ok {
+	if scan := authorScanOf(ctx); scan != nil {
 		return append([]string(nil), scan.failedHosts...)
 	}
 	return nil
@@ -255,8 +276,8 @@ func (s *Service) runHostScan(ctx context.Context, hub *reap.Hub, h reap.Host, e
 // Within one evaluation (ctx from WithAuthorScan) each host is read once; across
 // evaluations the scan is shared for authorScanTTL (see hostScan).
 func (s *Service) authorHosts(ctx context.Context) ([]*reapHost, error) {
-	scan, ok := ctx.Value(authorScanKey{}).(*authorScan)
-	if !ok {
+	scan := authorScanOf(ctx)
+	if scan == nil {
 		scan = &authorScan{}
 	}
 	scan.once.Do(func() {
@@ -426,8 +447,7 @@ func (s *Service) boundAuthorLane(ctx context.Context, r config.Repo, pr github.
 		if !hostScanOnly(e) {
 			return authorRoute{}, e
 		}
-		scan, _ := ctx.Value(authorScanKey{}).(*authorScan)
-		if scan != nil {
+		if scan := authorScanOf(ctx); scan != nil {
 			bound.failedHosts = append([]string(nil), scan.failedHosts...)
 		}
 		bound.via += " (partial pane scan)"

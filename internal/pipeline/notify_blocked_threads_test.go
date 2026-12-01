@@ -3,10 +3,15 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/hktest"
+	"github.com/mgh3326/mergewake/internal/integrations"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 )
 
 // holdThread is an unresolved review thread with id, opened by author with body
@@ -213,5 +218,121 @@ func TestBlockedNoticeLongListStaysInRoom(t *testing.T) {
 	full := head + " | " + holdingNotice(v, shaA, room) + tail
 	if len(full) > 2048 {
 		t.Fatalf("event text is %d bytes, over 2048:\n%s", len(full), full)
+	}
+}
+
+func TestNotifyLadderHoldsAuthorBlockedVerdict(t *testing.T) {
+	for _, outcome := range []string{"expired", "refused", "landed"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, g, n, r := workerNotifySetup(t)
+			g.enabled = true
+			g.policyExtra = gradedPolicy
+			const link = "https://example.test/pull/7#r1"
+			g.feedback.Threads = []github.ReviewThread{mwHigh("t1", shaA, link)}
+			g.findings = 1
+
+			now := s.now()
+			s.Now = func() time.Time { return now }
+			st := roundRuleState{LadderOwed: true, LadderOwedSince: now, LadderHeldFindings: map[string]int{shaA: 1}}
+			if err := s.saveRoundRuleState(r.Name, 7, st); err != nil {
+				t.Fatal(err)
+			}
+			notify := func() {
+				t.Helper()
+				if err := s.NotifyPR(context.Background(), r, 7, Options{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			notify()
+			if n.count != 0 {
+				t.Fatalf("author BLOCKED sent during ladder hold: %s", lastEvent(t, n))
+			}
+			snap, err := prstatus.Read(s.Config.StateDir, r.Name, 7)
+			if err != nil || snap.State != "blocked" || !slices.Contains(snap.Reasons, "blocking_findings:1") {
+				t.Fatalf("held notice changed the verdict: state=%q reasons=%v err=%v", snap.State, snap.Reasons, err)
+			}
+
+			lane := "worker-lane"
+			switch outcome {
+			case "expired":
+				now = now.Add(20 * time.Minute)
+			case "refused":
+				st.setEscalated(true, now, "refused")
+			case "landed":
+				st.setEscalated(true, now, "landed")
+				st.LadderLanded = true
+				lane = "successor-lane"
+				sink := s.Sink.(*jobSink)
+				sink.jobs["42"] = "successor"
+				sink.recs["successor"] = integrations.JobRecord{Role: "worker", Label: lane}
+			}
+			if err := s.saveRoundRuleState(r.Name, 7, st); err != nil {
+				t.Fatal(err)
+			}
+			notify()
+			notify()
+			if n.count != 1 || n.events[0].Lane != lane || !strings.Contains(n.events[0].Text, link) {
+				t.Fatalf("after %s, want one BLOCKED with finding for %s, events=%+v", outcome, lane, n.events)
+			}
+		})
+	}
+}
+
+type ladderBindingSink struct {
+	*jobSink
+	hk integrations.Handoffkeep
+}
+
+func (s ladderBindingSink) TaskJob(ctx context.Context, task string) (string, string, error) {
+	return s.hk.TaskJob(ctx, task)
+}
+
+type ladderLandingRunner struct {
+	*roundRuleRunner
+	rebind func()
+}
+
+func (r ladderLandingRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	out, err := r.roundRuleRunner.Run(ctx, command, args, input, dir)
+	if err == nil && command == "panewire" && len(args) > 0 && args[0] == "escalate-author" {
+		r.rebind()
+	}
+	return out, err
+}
+
+func TestNotifyLadderLandingRefreshesBindingInSharedEvaluation(t *testing.T) {
+	s, g, n, sink, run, r := roundRuleSetup(t, 5)
+	hk := hktest.New(t)
+	bind := func(job string) {
+		hk.SetTask(2481, fmt.Sprintf(`{"id":2481,"refs":{"job_id":%q}}`, job))
+	}
+	bind("w-7")
+	s.Sink = ladderBindingSink{jobSink: sink}
+	sink.recs["successor"] = integrations.JobRecord{Role: "worker", Label: "successor-lane"}
+	s.Runner = ladderLandingRunner{roundRuleRunner: run, rebind: func() { bind("successor") }}
+	g.enabled = true
+	g.policyExtra = gradedPolicy
+	g.feedback.Threads = []github.ReviewThread{mwHigh("t1", shaA, "https://example.test/pull/7#r1")}
+	g.findings = 1
+	run.escalateRC = 124
+	run.escalateOutput = ladderDeferredPending
+	deliver(t, s, r)
+
+	ctx := WithAuthorScan(integrations.WithTaskMemo(context.Background()))
+	run.escalateRC, run.escalateOutput = 0, ""
+	if err := s.DeliverFindings(ctx, r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NotifyPR(ctx, r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.events) != 1 || n.events[0].Lane != "successor-lane" || !strings.Contains(n.events[0].Text, "[mergewake] BLOCKED") {
+		t.Fatalf("want only BLOCKED to the successor in the landing evaluation, got %+v", n.events)
+	}
+	if err := s.NotifyPR(WithAuthorScan(integrations.WithTaskMemo(context.Background())), r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.events) != 1 {
+		t.Fatalf("fresh evaluation repeated the BLOCKED verdict: %+v", n.events)
 	}
 }

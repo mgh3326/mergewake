@@ -181,6 +181,9 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	// the conflict, so a verdict that gains or loses it is a new verdict.
 	identity := ""
 	conflicted := false
+	findingsBlocked := len(v.Holds) > 0 || slices.ContainsFunc(v.Reasons, func(reason string) bool {
+		return strings.HasPrefix(reason, "blocking_findings:")
+	})
 	if v.State == "blocked" {
 		reasons, waiting := splitInternalWaits(v.Reasons, v.Review.Block)
 		all := reasons
@@ -252,6 +255,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		}
 		summary, identity = blockedSummary(reasons), blockedSummary(all)
 		if text := outsideBlockedText(v.Outside); text != "" {
+			findingsBlocked = true
 			// The open outside-diff findings are named so the author can
 			// answer each; a changed set is a changed verdict.
 			summary += " | " + text
@@ -280,8 +284,9 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	if identity == "" {
 		identity = summary
 	}
+	holdAuthorFindings := author && findingsBlocked && s.loadRoundRuleState(r.Name, n).ladderHoldActive(s.now())
 	end = notifyStart(ctx, "verdict")
-	lane, via, sent, e := s.verdictEvent(ctx, r, pr, v.State, summary, identity, v.Review.BaseBehind, author, designDispute, notice)
+	lane, via, sent, e := s.verdictEvent(ctx, r, pr, v.State, summary, identity, v.Review.BaseBehind, author, designDispute, holdAuthorFindings, notice)
 	end()
 	if e != nil {
 		if !errors.Is(e, errNotifyDelivery) {
@@ -345,7 +350,7 @@ var errNotifyDelivery = errors.New("notify delivery failed")
 // anything to do with it. It is recorded instead (see recordOnlyEvent), which
 // keeps the sent key and the READY clock.
 func (s *Service) laneEvent(ctx context.Context, r config.Repo, pr github.Pull, state, summary string) (string, string, bool, error) {
-	return s.verdictEvent(ctx, r, pr, state, summary, summary, false, state == "blocked" && authorAction(summary), false, nil)
+	return s.verdictEvent(ctx, r, pr, state, summary, summary, false, state == "blocked" && authorAction(summary), false, false, nil)
 }
 
 // verdictEvent is laneEvent for a verdict whose gate result is known: a
@@ -356,7 +361,7 @@ func (s *Service) laneEvent(ctx context.Context, r config.Repo, pr github.Pull, 
 // the reason set with the conflict the text leaves out.
 // notice, when set, renders the BLOCKED notice into the text with the room the
 // rest of the text leaves under findingsLaneText.
-func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pull, state, summary, identity string, baseBehind, author, designDispute bool, notice func(room int) string) (string, string, bool, error) {
+func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pull, state, summary, identity string, baseBehind, author, designDispute, holdAuthorFindings bool, notice func(room int) string) (string, string, bool, error) {
 	if state == "merged" {
 		return s.queueMerged(ctx, r, pr, summary)
 	}
@@ -383,6 +388,11 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 		end()
 		if err != nil {
 			return "", "", false, err
+		}
+		if holdAuthorFindings && route.author {
+			// Leave the sent key untouched so the first pass after release
+			// can deliver this verdict to the current author.
+			return "", "", false, nil
 		}
 		lane, via = route.lane, route.via
 	default:
