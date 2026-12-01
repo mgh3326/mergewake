@@ -24,7 +24,7 @@ import (
 // "blocked" or "pending"; pending verdicts emit nothing and never merge.
 // Reasons use a closed vocabulary: check_failed:<name>, check_cancelled:<name>, check_absent:<name> (a required check
 // with no run or status on the head, once the head has had time to start it), base_change_dropped:<n>, base_drop_unverified:<cause> (the base-drop check could not run), threads_open:<n>,
-// blocking_findings:<n>, triage_unanswered:<n>, finding_outside_diff:<n> (critical or high findings a pass listed in its review body because their
+// blocking_findings:<n>, fix_unverifiable:<n> (blocking findings posted on a head the PR no longer holds, so a fixed line cannot clear them), triage_unanswered:<n>, finding_outside_diff:<n> (critical or high findings a pass listed in its review body because their
 // path or line is not in the diff), author_fixing, review_missing and conflict. The two graded reasons replace threads_open when the policy has a
 // review_gate.land: graded or the PR takes the fast lane.
 type gateVerdict struct {
@@ -424,13 +424,17 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		// passes nor blocks on a guess.
 		return v, fixes.err
 	}
+	gone := unverifiableFindings(fb, holding, fixes)
 	if (p.ReviewGate != nil && p.ReviewGate.Land == "graded") || fastLane {
 		// Graded: findings are weighed by severity instead of counted.
 		blocking, triage := gradeThreadsWithDefer(fb, gate.WithOwnLogin(login), login, class, fastLane, fixes.verified, deferRule, s.Config.Review.FleetAuthors)
 		v.Status.Threads = prstatus.Threads{Blocking: blocking, Other: triage + v.Review.Findings.Advisory}
-		v.Holds = holdingThreads(fb, holding)
+		v.Holds = holdingThreads(fb, holding, gone)
 		if blocking > 0 {
 			v.Reasons = append(v.Reasons, "blocking_findings:"+strconv.Itoa(blocking))
+		}
+		if len(gone) > 0 {
+			v.Reasons = append(v.Reasons, "fix_unverifiable:"+strconv.Itoa(len(gone)))
 		}
 		if triage > 0 {
 			v.Reasons = append(v.Reasons, "triage_unanswered:"+strconv.Itoa(triage))
@@ -444,6 +448,9 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		if held > 0 {
 			v.Reasons = append(v.Reasons, "threads_open:"+strconv.Itoa(held))
 		}
+		if len(gone) > 0 {
+			v.Reasons = append(v.Reasons, "fix_unverifiable:"+strconv.Itoa(len(gone)))
+		}
 		v.Status.Threads = prstatus.Threads{Blocking: held, Other: v.Review.Findings.Advisory}
 		// Every unresolved thread holds the counted gate.
 		holding = map[string]bool{}
@@ -454,6 +461,9 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		}
 	}
 	v.Status.Findings, v.Status.Threads.Unresolved = openFindings(fb, pr.User.Login, holding)
+	for i := range v.Status.Findings {
+		v.Status.Findings[i].FixUnverifiable = gone[v.Status.Findings[i].ID]
+	}
 	// The -done marker alone is forgeable by anyone with push access, so the
 	// gate also requires the head-bound passes the trusted review identity
 	// posted: one for routine changes, two distinct passes for blocking ones.
@@ -787,16 +797,22 @@ type holdingThread struct {
 	Posted    string // the head the finding was posted on
 	ReplyBy   string // normalized login of the latest reply, "" when none
 	ReplyBody string // body of the latest reply
+	// Discussion is the id in the thread's #discussion_r<id> link, "" when
+	// none. Gone says the head it was posted on has left the PR, so a fixed
+	// line cannot be verified (unverifiableFindings).
+	Discussion string
+	Gone       bool
 }
 
-// holdingThreads names the threads in holding, in thread order.
-func holdingThreads(fb github.ReviewFeedback, holding map[string]bool) []holdingThread {
+// holdingThreads names the threads in holding, in thread order. gone holds the
+// thread ids whose posted head has left the PR.
+func holdingThreads(fb github.ReviewFeedback, holding, gone map[string]bool) []holdingThread {
 	var out []holdingThread
 	for _, t := range fb.Threads {
 		if !holding[t.ID] {
 			continue
 		}
-		h := holdingThread{Ref: t.ID, Location: t.Path + ":" + strconv.Itoa(t.Line)}
+		h := holdingThread{Ref: t.ID, Location: t.Path + ":" + strconv.Itoa(t.Line), Discussion: threadDiscussionID(t), Gone: gone[t.ID]}
 		if len(t.Comments) > 0 {
 			first := t.Comments[0]
 			if first.URL != "" {
@@ -811,6 +827,30 @@ func holdingThreads(fb github.ReviewFeedback, holding map[string]bool) []holding
 			h.ReplyBody = t.Comments[n-1].Body
 		}
 		out = append(out, h)
+	}
+	return out
+}
+
+// unverifiableFindings names the holding threads, by id, whose finding was
+// posted on a head the PR no longer holds (fixVerifierState.postedGone). A
+// rebase rewrites the head, so a `Fixed in <sha>` reply cannot be checked
+// against it and never clears the finding; the author needs to answer with a
+// dismissal and its evidence. A lookup that fails marks nothing: the verdict
+// does not wait on it, and the next pass asks again.
+func unverifiableFindings(fb github.ReviewFeedback, holding map[string]bool, fixes *fixVerifierState) map[string]bool {
+	var out map[string]bool
+	for _, t := range fb.Threads {
+		if !holding[t.ID] || len(t.Comments) == 0 {
+			continue
+		}
+		gone, e := fixes.postedGone(postedOn(t.Comments[0]))
+		if e != nil || !gone {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[t.ID] = true
 	}
 	return out
 }
@@ -1174,7 +1214,9 @@ type fixVerifierState struct {
 	listed  bool
 	// rebuilt caches each posted head's rebuilt equivalents (rebuiltOf).
 	rebuilt map[string][]string
-	err     error
+	// gone caches postedGone's answer per posted head.
+	gone map[string]bool
+	err  error
 }
 
 func (s *Service) fixVerifier(ctx context.Context, repo string, pr github.Pull) *fixVerifierState {
@@ -1251,6 +1293,36 @@ func (v *fixVerifierState) rebuiltAfter(posted, full string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// postedGone reports whether posted, the head a finding was posted on, has left
+// the PR: the PR head's history does not hold it and it has no rebuilt
+// equivalent among the PR's commits, so no fix naming a commit of this PR can
+// be checked against it (check). An empty posted or the head itself is never
+// gone. Only a lookup GitHub cannot answer is an error.
+func (v *fixVerifierState) postedGone(posted string) (bool, error) {
+	if posted == "" || v.head == "" || posted == v.head {
+		return false, nil
+	}
+	if gone, seen := v.gone[posted]; seen {
+		return gone, nil
+	}
+	if v.gone == nil {
+		v.gone = map[string]bool{}
+	}
+	kept, e := v.gh.Ancestor(v.ctx, v.repo, posted, v.head)
+	if e != nil && !unknownToGitHub(e) {
+		return false, e
+	}
+	if !kept {
+		xs, e := v.rebuiltOf(posted)
+		if e != nil {
+			return false, e
+		}
+		kept = len(xs) > 0
+	}
+	v.gone[posted] = !kept
+	return !kept, nil
 }
 
 // rebuiltOf lists the PR's own commits that carry posted's tree, when the

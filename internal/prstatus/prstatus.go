@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -82,16 +83,29 @@ type Threads struct {
 // Finding is one unresolved review thread, from the evidence the gate pass
 // already read. Location is path:line, Summary the first line of the finding
 // (at most MaxSummary characters) and AuthorReplied whether the PR's author
-// answered in the thread.
+// answered in the thread. FixUnverifiable says the finding is blocking and was
+// posted on a head the PR no longer holds, so a fixed line cannot clear it.
 type Finding struct {
-	ID            string `json:"id"`
-	Location      string `json:"location"`
-	Severity      string `json:"severity,omitempty"`
-	Blocking      bool   `json:"blocking"`
-	Summary       string `json:"summary"`
-	URL           string `json:"url,omitempty"`
-	AuthorReplied bool   `json:"author_replied"`
+	ID              string `json:"id"`
+	Location        string `json:"location"`
+	Severity        string `json:"severity,omitempty"`
+	Blocking        bool   `json:"blocking"`
+	Summary         string `json:"summary"`
+	URL             string `json:"url,omitempty"`
+	AuthorReplied   bool   `json:"author_replied"`
+	FixUnverifiable bool   `json:"fix_unverifiable,omitempty"`
 }
+
+// DiscussionID is the id in the finding's #discussion_r<id> link, the id a
+// reader names it by; "" when the link carries none.
+func (f Finding) DiscussionID() string {
+	if m := discussionRef.FindStringSubmatch(f.URL); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+var discussionRef = regexp.MustCompile(`#discussion_r(\d+)`)
 
 // MaxSummary bounds a finding's summary, in characters.
 const MaxSummary = 200
