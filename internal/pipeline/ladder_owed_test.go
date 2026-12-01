@@ -13,6 +13,7 @@ import (
 	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/policy"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 )
 
 // The ladder step is owed until its outcome ends it. These tests use only the
@@ -537,5 +538,138 @@ func TestLadderLandedRefusalNoteReachesSuccessor(t *testing.T) {
 	}
 	if len(led.Notes) != 0 {
 		t.Fatalf("ledger still holds %d note(s) after the successor was sent the line: %+v", len(led.Notes), led.Notes)
+	}
+}
+
+func TestLadderHoldsFindingsWhileOwed(t *testing.T) {
+	for _, outcome := range []string{"landed", "refused", "expired", "owner"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, g, n, _, run, r := roundRuleSetup(t, 5)
+			now := s.now()
+			s.Now = func() time.Time { return now }
+			g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+			run.escalateRC = 124
+			run.escalateOutput = "PENDING reason=close binding unavailable"
+			if outcome == "expired" {
+				run.escalateOutput = ladderDeferredPending
+			}
+			if outcome == "owner" {
+				g.feedback.Threads = append(g.feedback.Threads, finding("T2", "review-bot",
+					"<!-- mergewake-severity:medium -->\n<!-- mergewake-advisory -->\n**Advisory** outside the contract", 20))
+			}
+			deliver(t, s, r)
+			for _, row := range mustDeliveries(t, s, r.Name) {
+				if row.Scope == "author" {
+					t.Fatalf("author batch delivered while ladder owed: threads=%v", row.Threads)
+				}
+			}
+			if outcome == "owner" {
+				rows := mustDeliveries(t, s, r.Name)
+				if len(rows) != 1 || rows[0].Scope != "owner" || !slices.Equal(rows[0].Threads, []string{"T2"}) {
+					t.Fatalf("owner delivery = %+v, want one owner batch for T2", rows)
+				}
+			}
+
+			deliver(t, s, r)
+			if got := auditCount(t, s, r.Name, "ladder-hold"); got != 1 {
+				t.Fatalf("hold audits = %d, want one for this head", got)
+			}
+			switch outcome {
+			case "landed":
+				run.escalateRC, run.escalateOutput = 0, ""
+			case "refused":
+				run.escalateRC, run.escalateOutput = 2, "panewire: quota_refused: no quota"
+			case "expired":
+				now = now.Add(21 * time.Minute)
+			case "owner":
+				g.pull.Head.SHA = shaB
+				g.refs[doneRef(7, shaB)] = true
+				g.feedback.Threads = append(g.feedback.Threads, ownFinding("T3", "high", 30))
+				deliver(t, s, r)
+				deliver(t, s, r)
+				if got := auditCount(t, s, r.Name, "ladder-hold"); got != 2 {
+					t.Fatalf("hold audits across two heads = %d, want 2", got)
+				}
+				s.recordStatus(r, g.pull, gateVerdict{}, now)
+				status, err := prstatus.Read(s.Config.StateDir, r.Name, 7)
+				if err != nil || !strings.Contains(strings.Join(status.Reasons, " "), "findings_held:2") {
+					t.Fatalf("PR status reasons = %v, error = %v, want findings_held:2", status.Reasons, err)
+				}
+				if rows := mustDeliveries(t, s, r.Name); len(rows) != 1 || rows[0].Scope != "owner" {
+					t.Fatalf("held head added a delivery: %+v", rows)
+				}
+				return
+			}
+
+			deliver(t, s, r)
+			rows := mustDeliveries(t, s, r.Name)
+			if len(rows) != 1 || !slices.Equal(rows[0].Threads, []string{"T1"}) {
+				t.Fatalf("released batch = %+v, want one delivery for T1", rows)
+			}
+			deliver(t, s, r)
+			sends := 0
+			for _, event := range n.events {
+				if event.Type == "findings" {
+					sends++
+				}
+			}
+			if outcome == "landed" {
+				if rows[0].AckBy != "escalate-author" || sends != 0 {
+					t.Fatalf("handoff ack=%q author sends=%d, want escalate-author and zero sends", rows[0].AckBy, sends)
+				}
+			} else if sends != 1 || rows[0].Scope != "author" {
+				t.Fatalf("release scope=%q findings sends=%d, want one author send", rows[0].Scope, sends)
+			}
+			if outcome == "expired" {
+				if got := auditCount(t, s, r.Name, "ladder-hold-expired"); got != 1 {
+					t.Fatalf("expiry audits = %d, want one", got)
+				}
+				if calls, _, _ := escalateSnapshot(run); calls != 4 || !s.loadRoundRuleState(r.Name, 7).ladderOwedNow() {
+					t.Fatalf("expired hold stopped the owed ladder: calls=%d, want 4", calls)
+				}
+			}
+		})
+	}
+}
+
+func TestLadderTransientRefusalRetriesOnNextDoneHead(t *testing.T) {
+	for _, code := range []string{"worktree_unreadable", "staged_expired"} {
+		t.Run(code, func(t *testing.T) {
+			s, g, n, _, run, r := roundRuleSetup(t, 5)
+			g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+			run.escalateRC = 2
+			run.escalateOutput = "panewire: " + code + ": staged checkout changed notified=owner-lane"
+
+			deliver(t, s, r)
+			if !s.loadRoundRuleState(r.Name, 7).ladderOwedNow() {
+				t.Fatal("transient refusal settled the ladder step")
+			}
+			if len(n.events) != 0 || len(mustDeliveries(t, s, r.Name)) != 0 {
+				t.Fatalf("transient refusal sent a notice or findings: %v", eventIDs(n.events))
+			}
+			row := auditRow(t, s, r.Name, "ladder-transient-retry")
+			for _, field := range []string{`"code":"` + code + `"`, `"calls":1`, `"notified":"owner-lane"`} {
+				if !strings.Contains(row, field) {
+					t.Fatalf("retry audit missing %s: %s", field, row)
+				}
+			}
+
+			run.escalateRC, run.escalateOutput = 0, ""
+			deliver(t, s, r)
+			g.pull.Head.SHA = shaB
+			deliver(t, s, r)
+			if calls, _, _ := escalateSnapshot(run); calls != 1 {
+				t.Fatalf("transient refusal retried before a new done head: calls=%d", calls)
+			}
+			g.refs[doneRef(7, shaB)] = true
+			deliver(t, s, r)
+			if calls, _, _ := escalateSnapshot(run); calls != 2 {
+				t.Fatalf("transient refusal did not retry on the new done head: calls=%d", calls)
+			}
+			rows := mustDeliveries(t, s, r.Name)
+			if len(n.events) != 0 || len(rows) != 1 || rows[0].AckBy != "escalate-author" || !slices.Equal(rows[0].Threads, []string{"T1"}) {
+				t.Fatalf("next-head handoff = %+v, events = %v", rows, eventIDs(n.events))
+			}
+		})
 	}
 }

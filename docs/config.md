@@ -1217,11 +1217,17 @@ on it.
     The step is owed until an outcome ends it, and later evaluations ask again while it is owed:
     - **Order.** On the round that starts the step, the call goes before that round's author batch. rc 0 (`ladder-escalated`)
       means the successor got every open finding through the file: the author batch is not sent to the old author, its threads are
-      recorded as delivered (a ledger row acked by `escalate-author`), and the head's directive goes with them. Any other answer
-      sends the batch to the old author as before.
+      recorded as delivered (a ledger row acked by `escalate-author`), and the head's directive goes with them. A refusal or other
+      outcome that ends the step releases the batch to the author.
+
+      While the ladder step is owed, mergewake holds author findings for up to 20 minutes from the first call, including findings
+      on newly reviewed heads, any forced consult directive, and author-facing BLOCKED verdicts carrying findings. This keeps
+      the author idle and the staged checkout stable while panewire tries to replace the author. When the hold expires,
+      mergewake sends the batch to the author and continues the ladder retries under their existing rules. Owner-scope findings
+      continue to go out during the hold.
     - **Deferred.** rc 124 whose output carries `PENDING code=deferred reason=<reason> expires_at=<RFC 3339 UTC>` is audited
       `ladder-deferred` with the reason and expiry, not marked, and asked again on every evaluation with no mergewake-side bound.
-      The hub ends a deferred call with one of the rc 2 codes below.
+      The hub can end a deferred call with one of the terminal rc 2 codes below.
     - **Pending.** A rc 124 without `code=deferred` is audited `ladder-pending`, not marked, and retried until a 2-hour bound,
       after which it is treated as rc 1.
     - **Unlanded ends.** rc 2 with code `deferred_expired`, `task_closed`, `job_mismatch` or `job_not_live` ends the step without
@@ -1229,6 +1235,8 @@ on it.
       none (a hub `notified=none` field still gives mergewake its notice). Other rc 2 refusals are handled as before.
     - **Busy author (older hub).** rc 2 `pane_busy` keeps the step owed (`ladder-pane-busy-retry`) with no cap; it is asked again
       once per new done head. mergewake sends no notice of its own; the hub relays its own.
+    - **Transient refusal.** rc 2 `staged_expired` or `worktree_unreadable` keeps the step owed and retries once per new done
+      head. Mergewake records `ladder-transient-retry` and the hub relays the owner notice.
     - **No job.** With no bound job no call is made. One `ladder-no-job` row is written per head, and the step stays owed.
     - rc 1 (or pending past the bound) marks it escalated (`ladder-ended-no-successor`)
     and sends the owner lane one `decision` event that the author ended without a successor; any

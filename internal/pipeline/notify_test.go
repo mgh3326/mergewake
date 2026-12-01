@@ -103,7 +103,7 @@ func TestNotifyEventIDUsesFullHead(t *testing.T) {
 func TestOutsideDisputeBlockedEventRoutesToDesignLane(t *testing.T) {
 	s, g, n, r := notifySetup(t)
 	r.Lane = "design-lane"
-	lane, via, sent, err := s.verdictEvent(context.Background(), r, g.pull, "blocked", "finding_outside_diff:1", "finding_outside_diff:1", false, false, true, nil)
+	lane, via, sent, err := s.verdictEvent(context.Background(), r, g.pull, "blocked", "finding_outside_diff:1", "finding_outside_diff:1", false, false, true, false, nil)
 	if err != nil || !sent {
 		t.Fatalf("sent=%t err=%v", sent, err)
 	}
