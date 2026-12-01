@@ -27,13 +27,15 @@ import (
 // 2048 bytes.
 const findingsLaneText = 2000
 
+const ladderOwnerScope = "ladder-owner"
+
 // findingsDelivery is one delivered lane event and how it stands.
 type findingsDelivery struct {
 	ID   string `json:"id"`
 	PR   int    `json:"pr"`
 	Head string `json:"head"`
 	// Scope is "author" for in-scope findings (ACK tracked) or "owner" for
-	// out-of-scope ones handed back once.
+	// out-of-scope ones handed back once. "ladder-owner" is a copy during a hold.
 	Scope       string    `json:"scope"`
 	Threads     []string  `json:"threads"`
 	Lane        string    `json:"lane"`
@@ -220,8 +222,9 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			return errors.Join(followErr, err)
 		}
 	}
+	ownerDestination := s.knownOwnerDestination(r, route.lane)
 	holdCount := len(inScope)
-	if len(inScope) > 0 && s.knownOwnerDestination(r, route.lane) {
+	if ownerDestination {
 		holdCount = 0
 	}
 	ladderHolding, holdErr := s.holdLadderFindings(r, pr, o, &st, ladderRound, holdCount)
@@ -229,12 +232,17 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	if ladderHolding {
 		inScope = nil
 	}
+	authorScope := "author"
+	if ownerDestination && len(inScope) > 0 && st.ladderHoldActive(s.now()) {
+		authorScope = ladderOwnerScope
+		inScope = ladderOwnerFindings(pr, route.lane, inScope, ledger)
+	}
 	if len(inScope)+len(outScope) > 0 {
 		followErr = errors.Join(followErr, s.auditAmbiguousRoute(r, pr.Number, route, o))
 		for _, batch := range []struct {
 			scope    string
 			findings []pendingFinding
-		}{{"author", inScope}, {"owner", outScope}} {
+		}{{authorScope, inScope}, {"owner", outScope}} {
 			if len(batch.findings) == 0 {
 				continue
 			}
@@ -351,13 +359,34 @@ func ladderFindingSets(fs []pendingFinding, keptRefs []string) (kept, leftOut []
 	return kept, leftOut
 }
 
+// ladderOwnerFindings copies unresolved threads for the owner while the
+// author delivery remains owed. Author disposition notes stay with the author.
+func ladderOwnerFindings(pr github.Pull, lane string, pending []pendingFinding, ledger []findingsDelivery) []pendingFinding {
+	named := make(map[string]bool)
+	for _, d := range ledger {
+		if d.Scope == ladderOwnerScope && d.PR == pr.Number && d.Head == pr.Head.SHA && d.Lane == lane {
+			for _, thread := range d.Threads {
+				named[thread] = true
+			}
+		}
+	}
+	var findings []pendingFinding
+	for _, f := range pending {
+		if f.thread != "" && !named[f.thread] {
+			f.note, f.noteKey = "", ""
+			findings = append(findings, f)
+		}
+	}
+	return findings
+}
+
 // undeliveredFindings lists the unresolved, unanswered findings no delivery
 // has named yet. mergewake's own findings on the current head wait for the
 // head's -done marker, so one review round goes out as one event.
 func (s *Service) undeliveredFindings(pr github.Pull, fb github.ReviewFeedback, ledger []findingsDelivery, headDone bool, verify fixCheck) (inScope, outScope []pendingFinding) {
 	named := map[string]bool{}
 	for _, d := range ledger {
-		if d.PR == pr.Number {
+		if d.PR == pr.Number && d.Scope != ladderOwnerScope {
 			for _, t := range d.Threads {
 				named[t] = true
 			}
@@ -585,6 +614,9 @@ func deferRuleLine(pr int) string {
 func findingsText(r config.Repo, pr github.Pull, scope, lane string, fs []pendingFinding, directive, rule string) string {
 	tag := "FINDINGS"
 	required := `critical/high/Major: fix commit or dismissal evidence (command+output or disproving code line); accepted replies: "Fixed in <sha>", "Dismiss: <evidence>", "Disposition: fixed <sha>", "Disposition: dismiss <evidence>", or "Disposition: defer <hk task>" (defer only for nonblocking findings); fixes require a commit in the PR after the finding; reply to every other with a disposition. A "Fixed in <sha>" reply names a test that fails on the previous reviewed head and passes on the new one, and claims only what that test shows; when no test can be written (such as for a document line or build file), say so in one clause.`
+	if scope == ladderOwnerScope {
+		required = "owner copy while the ladder step is owed"
+	}
 	if scope == "owner" {
 		tag = "OUT-OF-SCOPE"
 		required = "the reviewer marked these outside the PR's Acceptance contract: the owner decides (dismiss, defer to an hk task, or widen the contract); they do not block"
@@ -670,10 +702,13 @@ func (s *Service) sendFindings(ctx context.Context, r config.Repo, pr github.Pul
 	for _, k := range noteKeys(fs) {
 		key += "\nnote:" + k
 	}
-	sum := sha256.Sum256([]byte(key))
 	lane, via := rt.lane, rt.via
+	if scope == ladderOwnerScope {
+		key += "\n" + pr.Head.SHA + "\n" + lane
+	}
+	sum := sha256.Sum256([]byte(key))
 	d := findingsDelivery{
-		ID:      fmt.Sprintf("mergewake-%s-%s-%d-%s", map[string]string{"author": "findings", "owner": "out-of-scope"}[scope], r.Name, pr.Number, hex.EncodeToString(sum[:6])),
+		ID:      fmt.Sprintf("mergewake-%s-%s-%d-%s", map[string]string{"author": "findings", "owner": "out-of-scope", ladderOwnerScope: "ladder-owner-findings"}[scope], r.Name, pr.Number, hex.EncodeToString(sum[:6])),
 		PR:      pr.Number,
 		Head:    pr.Head.SHA,
 		Scope:   scope,

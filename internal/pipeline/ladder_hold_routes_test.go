@@ -167,3 +167,59 @@ func TestLadderTransientUnrelayedNoticeRetriesOnSameHead(t *testing.T) {
 		})
 	}
 }
+
+func TestLadderHoldOwnerCopyLeavesSameHeadAuthorDeliveryOwed(t *testing.T) {
+	s, g, n, sink, run, r := roundRuleSetup(t, 5)
+	now := fixedClock(s)
+	g.enabled, g.policyExtra, g.findings = true, gradedPolicy, 1
+	g.feedback.Threads = []github.ReviewThread{mwHigh("high", shaA, "https://example.test/pull/7#r1")}
+	run.escalateRC, run.escalateOutput = 124, ladderDeferredPending
+	notify := func() {
+		t.Helper()
+		if err := s.NotifyPR(context.Background(), r, 7, Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver(t, s, r)
+	job := sink.jobs["2481"]
+	delete(sink.jobs, "2481")
+	g.pull.Body += "Mergewake-Notify-Lane: " + s.deskLane() + "\n"
+	for range 2 {
+		deliver(t, s, r)
+		notify()
+	}
+	if len(n.events) != 2 {
+		t.Fatalf("desk received %d events, want one findings batch and one verdict", len(n.events))
+	}
+	for _, event := range n.events {
+		n.acked[event.ID] = true
+		if event.Lane != s.deskLane() {
+			t.Fatal("owner copy missed desk")
+		}
+	}
+
+	sink.jobs["2481"] = job
+	*now = now.Add(ladderHoldBound)
+	for range 2 {
+		deliver(t, s, r)
+		notify()
+	}
+	var findings, verdict int
+	for _, event := range n.events[2:] {
+		if event.Lane != job {
+			continue
+		}
+		if event.Type == "findings" {
+			findings++
+		}
+		if event.Type == "blocked" {
+			verdict++
+		}
+		if event.ID == n.events[0].ID || event.ID == n.events[1].ID {
+			t.Error("author event reused an owner event ID")
+		}
+	}
+	if findings != 1 || verdict != 1 {
+		t.Fatalf("released author received %d batches and %d verdicts, want one of each", findings, verdict)
+	}
+}

@@ -398,9 +398,14 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 	if e != nil {
 		return "", "", false, e
 	}
-	if holdAuthorFindings && !s.knownOwnerDestination(r, lane) {
-		// Leave both keys untouched so release can notify the current author.
-		return "", "", false, nil
+	if holdAuthorFindings {
+		if !s.knownOwnerDestination(r, lane) {
+			// Leave both keys untouched so release can notify the current author.
+			return "", "", false, nil
+		}
+		// An owner copy has its own sent key and event ID. The normal verdict
+		// remains owed to the author even if the head and reasons stay the same.
+		identity += " | ladder owner " + lane
 	}
 	textFor := func(l, v string) string {
 		shown := l
