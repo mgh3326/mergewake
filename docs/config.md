@@ -1580,6 +1580,12 @@ daemon keeps running.
 3. Restart the daemon.
 4. Check that its log has no `startup check failed` line.
 
+After a restart, shiftgate runs `mergewake-health {pid}` from
+`~/.local/bin` every five seconds during its health window. The hook exits 0
+while the daemon is healthy or still starting, 1 when its process or journal
+checks fail, and 2 for invalid usage. Its only transient journal ERROR
+allow-list entry is `repository reap failed`.
+
 ### `discord`
 
 Posts the events of every watched repo to Discord from the daemon, so no repo
