@@ -33,3 +33,25 @@ func TestReleaseWakeReadsLatestReleaseAndTagCommitStatus(t *testing.T) {
 		t.Fatalf("routes=%s", got)
 	}
 }
+
+func TestReleaseWakeReadsRequiredStatusOnSecondPage(t *testing.T) {
+	var pages []string
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.Query().Get("page"))
+		statuses := make([]CommitStatus, 100)
+		for i := range statuses {
+			statuses[i] = CommitStatus{Context: fmt.Sprintf("context-%d", i), State: "success"}
+		}
+		if r.URL.Query().Get("page") == "2" {
+			statuses = []CommitStatus{{Context: "deploy-ok", State: "success"}}
+		}
+		fmt.Fprintf(w, `{"statuses":%s}`, mustJSON(statuses))
+	})
+	statuses, err := c.CommitStatuses(context.Background(), "example/project", "v1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 101 || statuses[100].Context != "deploy-ok" || strings.Join(pages, ",") != "1,2" {
+		t.Fatalf("statuses=%d last=%+v pages=%v", len(statuses), statuses[len(statuses)-1], pages)
+	}
+}

@@ -2,7 +2,9 @@ package github
 
 import (
 	"context"
+	"errors"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -32,9 +34,19 @@ func (c *Client) LatestRelease(ctx context.Context, repo string) (Release, error
 
 // CommitStatuses reads the combined status endpoint for a tag or commit ref.
 func (c *Client) CommitStatuses(ctx context.Context, repo, ref string) ([]CommitStatus, error) {
-	var result struct {
-		Statuses []CommitStatus `json:"statuses"`
+	var statuses []CommitStatus
+	for page := 1; page <= 100; page++ {
+		var result struct {
+			Statuses []CommitStatus `json:"statuses"`
+		}
+		route := base(repo) + "/commits/" + url.PathEscape(ref) + "/status?per_page=100&page=" + strconv.Itoa(page)
+		if err := c.json(ctx, "GET", route, nil, &result); err != nil {
+			return nil, err
+		}
+		statuses = append(statuses, result.Statuses...)
+		if len(result.Statuses) < 100 {
+			return statuses, nil
+		}
 	}
-	err := c.json(ctx, "GET", base(repo)+"/commits/"+url.PathEscape(ref)+"/status", nil, &result)
-	return result.Statuses, err
+	return nil, errors.New("GitHub pagination limit reached; refusing partial commit statuses")
 }
