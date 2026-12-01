@@ -54,6 +54,13 @@ type fakeGH struct {
 	leaseIDs                                       map[string]string
 	files                                          []policy.File
 	ci                                             github.CI
+	latestRelease                                  github.Release
+	releaseCommitSHA                               string
+	releaseCommits                                 map[string]string
+	releaseStatuses                                []github.CommitStatus
+	releaseStatusesByRef                           map[string][]github.CommitStatus
+	releaseErr                                     error
+	releaseCalls, releaseStatusCalls               int
 	postedFindings                                 []github.Finding
 	mergeCount, revertCount, postCount, claimCount int
 	revertTrailers                                 string
@@ -426,6 +433,11 @@ func (g *fakeGH) Commit(_ context.Context, _, sha string) (github.Commit, error)
 		return github.Commit{}, e
 	}
 	v := github.Commit{SHA: sha}
+	if resolved := g.releaseCommits[sha]; resolved != "" {
+		v.SHA = resolved
+	} else if strings.HasPrefix(sha, "v") && g.releaseCommitSHA != "" {
+		v.SHA = g.releaseCommitSHA
+	}
 	// GitHub expands an abbreviated SHA to the full one it names.
 	for _, full := range []string{shaA, shaB, shaC} {
 		if len(sha) >= 7 && strings.HasPrefix(full, sha) {
@@ -448,6 +460,17 @@ func (g *fakeGH) Commit(_ context.Context, _, sha string) (github.Commit, error)
 		v.Parents = []github.Ref{{SHA: p}}
 	}
 	return v, nil
+}
+func (g *fakeGH) LatestRelease(context.Context, string) (github.Release, error) {
+	g.releaseCalls++
+	return g.latestRelease, g.releaseErr
+}
+func (g *fakeGH) CommitStatuses(_ context.Context, _, ref string) ([]github.CommitStatus, error) {
+	g.releaseStatusCalls++
+	if statuses, ok := g.releaseStatusesByRef[ref]; ok {
+		return append([]github.CommitStatus(nil), statuses...), g.releaseErr
+	}
+	return append([]github.CommitStatus(nil), g.releaseStatuses...), g.releaseErr
 }
 
 // PRsForCommit answers in the list shape GitHub uses: the commits/{sha}/pulls

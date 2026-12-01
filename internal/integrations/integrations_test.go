@@ -169,6 +169,25 @@ func TestPanewireDeclaresTheEventType(t *testing.T) {
 	}
 }
 
+func TestPanewireEmitsRequestedPriority(t *testing.T) {
+	r := &typeRunner{}
+	p := Panewire{Runner: r, Command: "panewire", Lane: "desk"}
+	if err := p.Notify(context.Background(), Event{ID: "e1", Text: "x", Type: "order", Priority: "normal"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(r.calls[0], " "); got != "emit --kind lane.event --lane desk --event-id e1 --text x --type order --priority normal" {
+		t.Fatalf("argv=%q", got)
+	}
+	old := &typeRunner{oldCLI: true}
+	p.Runner = old
+	if err := p.Notify(context.Background(), Event{ID: "e2", Text: "x", Type: "order", Priority: "normal"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.calls) != 2 || strings.Contains(strings.Join(old.calls[1], " "), "--type") || !strings.Contains(strings.Join(old.calls[1], " "), "--priority normal") {
+		t.Fatalf("old CLI fallback lost priority: %v", old.calls)
+	}
+}
+
 func TestPanewireAckedReadsTheLaneInbox(t *testing.T) {
 	r := &typeRunner{inbox: `[{"id":4,"acked_at_ms":1700,"event":{"event_id":"done"}},{"id":3,"event":{"event_id":"open"}}]`}
 	p := Panewire{Runner: r, Command: "panewire"}

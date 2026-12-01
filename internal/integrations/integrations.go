@@ -149,10 +149,11 @@ const reportTail = 512
 // (`emit --type`); ready, blocked, decision and findings stay unread on the
 // receiving lane until it runs `panewire inbox ack`.
 type Event struct {
-	ID   string `json:"id"`
-	Text string `json:"text"`
-	Lane string `json:"lane,omitempty"`
-	Type string `json:"type,omitempty"`
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	Lane     string `json:"lane,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Priority string `json:"priority,omitempty"`
 }
 type Notifier interface {
 	Notify(context.Context, Event) error
@@ -191,13 +192,24 @@ func (p Panewire) Notify(ctx context.Context, e Event) error {
 	if e.Type != "" {
 		args = append(args, "--type", e.Type)
 	}
+	if e.Priority != "" {
+		args = append(args, "--priority", e.Priority)
+	}
 	_, err := p.Runner.Run(ctx, p.Command, args, "", "")
 	var ce *CommandError
 	if err != nil && e.Type != "" && errors.As(err, &ce) && strings.Contains(ce.Stderr, "invalid --type") {
 		// A panewire older than this type refuses it as a usage error before
 		// recording anything; the untyped event still reaches the lane, by
 		// its text tags, as before.
-		_, err = p.Runner.Run(ctx, p.Command, args[:len(args)-2], "", "")
+		withoutType := make([]string, 0, len(args)-2)
+		for i := 0; i < len(args); i++ {
+			if args[i] == "--type" {
+				i++
+				continue
+			}
+			withoutType = append(withoutType, args[i])
+		}
+		_, err = p.Runner.Run(ctx, p.Command, withoutType, "", "")
 	}
 	if err != nil && errors.As(err, &ce) && strings.Contains(ce.Stderr, "duplicate event_id") {
 		// The event reached the store under this ID before; delivery is done.

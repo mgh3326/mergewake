@@ -244,6 +244,9 @@ type Repo struct {
 	// and holds; empty falls back to the desk (notifier.fallback_lane, else
 	// notifier.lane).
 	Lane string `yaml:"lane"`
+	// ReleaseWake opts the repo into an interim lane event when its latest
+	// release has passed the configured deployment status contexts.
+	ReleaseWake *RepoReleaseWake `yaml:"release_wake"`
 	// HKTaskEvents sends PR, review, merge and revert events to hk's
 	// POST /v1/task-events. Absent means on; false keeps a repo whose hk
 	// predates the endpoint (handoffkeep#136) from posting anything.
@@ -258,6 +261,12 @@ type Repo struct {
 	// panewire's `.local/`) without touching other repos. Empty keeps
 	// the global list.
 	Reap RepoReap `yaml:"reap"`
+}
+
+// RepoReleaseWake configures the interim deployable-release announcement.
+type RepoReleaseWake struct {
+	RequireStatus []string `yaml:"require_status"`
+	Lane          string   `yaml:"lane"`
 }
 
 // RepoReap configures a repository's reap allowlist. Empty, the default
@@ -1472,6 +1481,19 @@ func validateRepos(c *Config) error {
 		seen[r.Name] = true
 		if r.Lane != "" && !laneName.MatchString(r.Lane) {
 			return fmt.Errorf("repos[%s].lane is not a valid lane name", r.Name)
+		}
+		if r.ReleaseWake != nil {
+			if len(r.ReleaseWake.RequireStatus) == 0 {
+				return fmt.Errorf("repos[%s].release_wake.require_status must be non-empty", r.Name)
+			}
+			for _, name := range r.ReleaseWake.RequireStatus {
+				if strings.TrimSpace(name) == "" {
+					return fmt.Errorf("repos[%s].release_wake.require_status must be non-empty", r.Name)
+				}
+			}
+			if r.ReleaseWake.Lane != "" && !PanewireLane(r.ReleaseWake.Lane) {
+				return fmt.Errorf("repos[%s].release_wake.lane must match panewire's lane rule", r.Name)
+			}
 		}
 		if r.Branch == "" {
 			r.Branch = "main"

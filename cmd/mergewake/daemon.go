@@ -58,9 +58,22 @@ func runDaemonLoops(ctx context.Context, s *pipeline.Service, gh *github.Client,
 		skips = &prSkips{Dirty: dirty, Log: log}
 	}
 	var repos []config.Repo
+	releaseWakeEnabled := false
 	for _, r := range s.Config.Repos {
+		releaseWakeEnabled = releaseWakeEnabled || r.ReleaseWake != nil
 		if repo == "" || r.Name == repo {
 			repos = append(repos, r)
+		}
+	}
+	releaseWakeRole := ""
+	if releaseWakeEnabled {
+		switch {
+		case s.Config.Daemon.PR.Loop.Enabled:
+			releaseWakeRole = "pr"
+		case s.Config.Daemon.Watch.Enabled:
+			releaseWakeRole = "watch"
+		case s.Config.Reap.Enabled:
+			releaseWakeRole = "reap"
 		}
 	}
 	// The pr role evaluates one PR per event through a queue; its loop is the
@@ -134,6 +147,11 @@ func runDaemonLoops(ctx context.Context, s *pipeline.Service, gh *github.Client,
 				func() {
 					defer tracing.Finish(repoSpan)
 					ctx := repoCtx
+					if role == releaseWakeRole {
+						if err := s.ReleaseWakePass(ctx, r, o); err != nil {
+							log.Error("release wake failed", "repo", r.Name, "error", err)
+						}
+					}
 					switch role {
 					case "pr":
 						err = engine.sweepBounded(ctx, r)

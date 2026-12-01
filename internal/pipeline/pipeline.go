@@ -42,6 +42,8 @@ type GitHub interface {
 	IssueComments(context.Context, string, int) ([]github.IssueComment, error)
 	PostIssueComment(context.Context, string, int, string) error
 	Commit(context.Context, string, string) (github.Commit, error)
+	LatestRelease(context.Context, string) (github.Release, error)
+	CommitStatuses(context.Context, string, string) ([]github.CommitStatus, error)
 	PullCommits(context.Context, string, int) ([]github.Commit, error)
 	PRsForCommit(context.Context, string, string) ([]github.Pull, error)
 	MergedPulls(context.Context, string, string, time.Time) ([]github.Pull, error)

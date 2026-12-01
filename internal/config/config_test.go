@@ -107,6 +107,34 @@ func TestNotifierPanewireLaneValidation(t *testing.T) {
 	}
 }
 
+func TestReleaseWakeConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, wake, wantErr string
+	}{
+		{name: "empty required statuses", wake: "require_status: []\n", wantErr: "require_status must be non-empty"},
+		{name: "blank required status", wake: "require_status: ['  ']\n", wantErr: "require_status must be non-empty"},
+		{name: "invalid lane", wake: "require_status: [deploy-ok]\nlane: bad/lane\n", wantErr: "release_wake.lane"},
+		{name: "valid config", wake: "require_status: [deploy-ok]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := filepath.Join(t.TempDir(), "config.yaml")
+			contents := "version: 1\nhost: host-a\nrepos:\n  - name: example/project\n    release_wake:\n"
+			contents += "      " + strings.ReplaceAll(tc.wake, "\n", "\n      ")
+			if err := os.WriteFile(name, []byte(contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(name)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load error = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestConfigToolLaneValidation(t *testing.T) {
 	for _, tt := range []struct {
 		name, toolLane, wantError, want string
