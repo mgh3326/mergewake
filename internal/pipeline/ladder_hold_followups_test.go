@@ -33,6 +33,37 @@ func TestLadderHoldStopsAuthorFollowupResends(t *testing.T) {
 	}
 }
 
+func TestLadderFirstOwedPassStopsDueFollowupResend(t *testing.T) {
+	s, g, n, _, run, r := roundRuleSetup(t, 5)
+	now := s.now()
+	s.Now = func() time.Time { return now }
+	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+	if err := s.saveDeliveries(r.Name, 7, []findingsDelivery{{
+		ID: "prior", PR: 7, Head: shaA, Scope: "author",
+		Lane: "w-7", Owner: "integrator", Text: "[mergewake] FINDINGS for lane w-7:",
+		SentAt: now.Add(-16 * time.Minute), Heads: []string{shaA},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	run.escalateRC = 124
+	run.escalateOutput = ladderDeferredPending
+	deliver(t, s, r)
+	if calls, _, _ := escalateSnapshot(run); calls != 1 {
+		t.Fatalf("ladder calls = %d, want first owed call", calls)
+	}
+	if n.reads == 0 {
+		t.Fatal("prior delivery ACK was not processed")
+	}
+	for _, event := range n.events {
+		if event.ID == "prior-resend" {
+			t.Fatalf("first ladder pass resent a prior author delivery (%s)", event.ID)
+		}
+	}
+	if !s.loadRoundRuleState(r.Name, 7).ladderOwedNow() {
+		t.Fatal("first ladder pass did not persist the owed state before follow-ups")
+	}
+}
+
 func TestLadderReleasePrecedesPendingConsultForBatch(t *testing.T) {
 	s, g, n, _, _, hub, r, now := hubConsultSetup(t, 5)
 	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}

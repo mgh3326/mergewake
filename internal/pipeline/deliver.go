@@ -129,14 +129,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	if e != nil {
 		return e
 	}
-	// A follow-up that cannot read an ACK or send is reported after this
-	// pass's new deliveries, so an unreachable hub never holds new findings.
-	// A fix claim GitHub could not check reads as not yet disposed: the author
-	// still gets (or keeps being followed up on) that finding.
 	verify := fixes.verified
-	changed, followErr := s.followUpDeliveries(ctx, r, pr, fb, ledger, o, verify)
-	followErr = errors.Join(followErr, dispErr)
-	inScope, outScope := s.undeliveredFindings(pr, fb, ledger, done, verify)
 	history, _ := s.GH.ReviewHistory(ctx, r.Name, n, s.Config.Review.Login)
 	var rounds int
 	counted, roundsErr := s.countedHistory(ctx, r, pr, history)
@@ -146,6 +139,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	}
 	openBlockingThreads, openAboveLowThreads := s.openFindings(ctx, r, pr, fb)
 	openBlocking := len(openBlockingThreads) > 0
+	var followErr error
 	// A head's review outcome is recorded once its review ends, for the
 	// head-after-clean row of the next head (head_trail.go). It never holds
 	// the deliveries below.
@@ -155,6 +149,23 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	st := s.loadRoundRuleState(r.Name, n)
 	consultRound := s.Config.Review.RoundRuleConsult()
 	ladderRound := s.Config.Review.RoundRuleLadder()
+	// Persist the ladder transition before processing prior deliveries: a
+	// resend due on this same pass must observe the hold started by this round.
+	startLadder := roundsVerified && done && rounds >= ladderRound && openBlocking && !st.escalated()
+	ladderCall := startLadder
+	if st.ladderOwedNow() {
+		ladderCall = st.ladderCallDue(pr.Head.SHA, done)
+	}
+	ladderLanded := false
+	if ladderCall || st.ladderNoticesOwed() {
+		ladderLanded = s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, done, &st)
+	}
+	// A follow-up that cannot read an ACK or send is reported after this
+	// pass's new deliveries, so an unreachable hub never holds new findings.
+	// ACKs are still read before the active-hold check in followUpDeliveries.
+	changed, followErr2 := s.followUpDeliveries(ctx, r, pr, fb, ledger, o, verify)
+	followErr = errors.Join(followErr, followErr2, dispErr)
+	inScope, outScope := s.undeliveredFindings(pr, fb, ledger, done, verify)
 	// The hub consult (review.round_rule.hub_consult) replaces the author
 	// directive: while it is queued or running inside the wait this round's
 	// findings stay undelivered; its outcome becomes the delivery's
@@ -202,19 +213,6 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	notes, noteErr := s.dispositionNoteFindings(r.Name, pr, fb, verify, policy.NormalizeAuthor(s.Config.Review.Login), o)
 	followErr = errors.Join(followErr, noteErr)
 	inScope = attachDispositionNotes(inScope, notes)
-	// The ladder step runs before this pass's author batch. A call that lands
-	// (rc 0) hands the successor the findings kept in its bounded findings file,
-	// so the batch is withheld from the old author below. The step runs on the
-	// ladder round, or while a started step is owed (ladderCallDue).
-	startLadder := roundsVerified && done && rounds >= ladderRound && openBlocking && !st.escalated()
-	ladderCall := startLadder
-	if st.ladderOwedNow() {
-		ladderCall = st.ladderCallDue(pr.Head.SHA, done)
-	}
-	ladderLanded := false
-	if ladderCall || st.ladderNoticesOwed() {
-		ladderLanded = s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, done, &st)
-	}
 	var route findingsRoute
 	if len(inScope)+len(outScope) > 0 {
 		var err error
