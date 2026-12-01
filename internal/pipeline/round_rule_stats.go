@@ -129,6 +129,13 @@ func isRoundRuleCall(cmd string) bool {
 	if cmd == "escalate-author-error" {
 		return true
 	}
+	switch cmd {
+	case "ladder-hold", "ladder-hold-expired":
+		return false
+	}
+	if strings.HasPrefix(cmd, "ladder-owner-") {
+		return false
+	}
 	return strings.HasPrefix(cmd, "ladder-") && !strings.HasSuffix(cmd, "-notify-failed")
 }
 
@@ -144,7 +151,7 @@ func countRoundRuleStat(r *RoundRuleStatsRow, ev roundRuleStatsLine) {
 		r.Landed++
 	case "ladder-pending":
 		r.Pending++
-	case "ladder-intact", "ladder-pane-busy-retry":
+	case "ladder-intact", "ladder-pane-busy-retry", "ladder-transient-retry":
 		r.Refused++
 		code := ev.Value.Code
 		if code == "" {

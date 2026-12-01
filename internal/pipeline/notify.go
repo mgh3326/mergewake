@@ -377,6 +377,17 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 		if e != nil {
 			return "", "", false, e
 		}
+		if lane != "" && via == "notify-lane trailer" {
+			routeEnd := notifyStart(ctx, "findings_route")
+			route, routeErr := s.findingsRoute(ctx, r, pr)
+			routeEnd()
+			if routeErr != nil {
+				return "", "", false, routeErr
+			}
+			if route.lane == lane {
+				lane, via = s.ownerLane(r), "outside-finding dispute; author destination sent to owner"
+			}
+		}
 		if lane == "" {
 			lane, via = s.ownerLane(r), "outside-finding dispute"
 		} else {
@@ -402,7 +413,7 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 		st := s.loadRoundRuleState(r.Name, pr.Number)
 		ownerDestination := s.knownOwnerDestination(r, lane)
 		holding := st.ladderHoldActive(s.now())
-		if !ownerDestination && holding {
+		if !ownerDestination && holding && !designDispute {
 			// Leave both keys untouched so release can notify the current author.
 			return "", "", false, nil
 		}
