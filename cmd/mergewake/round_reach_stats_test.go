@@ -121,3 +121,11 @@ func TestRoundReachStatsTextShares(t *testing.T) {
 		}
 	}
 }
+
+func TestRoundReachInvalidDateUsesOwnUsage(t *testing.T) {
+	var out, stderr strings.Builder
+	err := runRoundReachStatsWithClientFactory(context.Background(), []string{"--since", "not-a-date"}, &out, &stderr, nil)
+	if err == nil || !strings.Contains(err.Error(), roundReachStatsUsage) || strings.Contains(err.Error(), roundRuleStatsUsage) {
+		t.Fatalf("error=%v, want round-reach-stats usage", err)
+	}
+}

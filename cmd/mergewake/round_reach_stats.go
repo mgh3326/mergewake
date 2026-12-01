@@ -44,11 +44,11 @@ func runRoundReachStatsWithClientFactory(ctx context.Context, args []string, out
 	}
 	from, err := parseRoundRuleStatsTime("--since", *since)
 	if err != nil {
-		return err
+		return fmt.Errorf("%v; %s", err, roundReachStatsUsage)
 	}
 	to, err := parseRoundRuleStatsTime("--until", *until)
 	if err != nil {
-		return err
+		return fmt.Errorf("%v; %s", err, roundReachStatsUsage)
 	}
 	if !from.IsZero() && !to.IsZero() && !to.After(from) {
 		return errors.New("--until must be after --since; " + roundReachStatsUsage)
