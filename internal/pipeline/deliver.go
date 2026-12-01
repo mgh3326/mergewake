@@ -71,7 +71,6 @@ type pendingFinding struct {
 type findingsRoute struct {
 	lane, via   string
 	owner       string
-	author      bool // The route resolved a job or pane for the author.
 	failedHosts []string
 	// ambiguous names the several other live panes on the PR's branch when
 	// the bound lane was kept (see boundAuthorLane); the caller audits them.
@@ -211,21 +210,26 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	}
 	ladderLanded := false
 	if ladderCall || st.ladderNoticesOwed() {
-		s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, &st)
-		// A notice-only call finds the step already ended; only a call made
-		// here can have landed.
-		ladderLanded = ladderCall && st.LadderLanded
+		ladderLanded = s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, done, &st)
 	}
-	ladderHolding, holdErr := s.holdLadderFindings(r, pr, o, &st, ladderRound, len(inScope))
+	var route findingsRoute
+	if len(inScope)+len(outScope) > 0 {
+		var err error
+		route, err = s.findingsRoute(ctx, r, pr)
+		if err != nil {
+			return errors.Join(followErr, err)
+		}
+	}
+	holdCount := len(inScope)
+	if len(inScope) > 0 && s.knownOwnerDestination(r, route.lane) {
+		holdCount = 0
+	}
+	ladderHolding, holdErr := s.holdLadderFindings(r, pr, o, &st, ladderRound, holdCount)
 	followErr = errors.Join(followErr, holdErr)
 	if ladderHolding {
 		inScope = nil
 	}
 	if len(inScope)+len(outScope) > 0 {
-		route, e := s.findingsRoute(ctx, r, pr)
-		if e != nil {
-			return e
-		}
 		followErr = errors.Join(followErr, s.auditAmbiguousRoute(r, pr.Number, route, o))
 		for _, batch := range []struct {
 			scope    string
@@ -502,7 +506,7 @@ func (s *Service) findingsRoute(ctx context.Context, r config.Repo, pr github.Pu
 	}
 	rt.failedHosts, rt.finished, rt.unknown = al.failedHosts, al.finished, al.unknown
 	if al.lane != "" {
-		rt.lane, rt.via, rt.ambiguous, rt.author = al.lane, al.via, al.candidates, true
+		rt.lane, rt.via, rt.ambiguous = al.lane, al.via, al.candidates
 		return rt, nil
 	}
 	pane, ok, e := s.routePane(ctx, r, pr)
@@ -511,7 +515,7 @@ func (s *Service) findingsRoute(ctx context.Context, r config.Repo, pr github.Pu
 	}
 	rt.failedHosts = append(rt.failedHosts, pane.failedHosts...)
 	if ok {
-		rt.lane, rt.via, rt.author = pane.lane, pane.via, true
+		rt.lane, rt.via = pane.lane, pane.via
 		return rt, nil
 	}
 	lane, via, e := s.explicitLane(ctx, r, pr, task, desk)

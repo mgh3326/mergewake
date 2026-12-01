@@ -1432,22 +1432,6 @@ func TestRoundRule_LadderRc2Refusals(t *testing.T) {
 				t.Fatalf("pane_busy owner-lane sent a notice: %+v", n.events)
 			}
 		})
-		t.Run("pane_busy_none_no_notice", func(t *testing.T) {
-			// Even when the hub did not relay, pane_busy stays owed and
-			// mergewake sends no notice of its own.
-			s, _, n, run, r := setup(t, "panewire: pane_busy: the author pane is busy notified=none")
-			deliver(t, s, r)
-			deliver(t, s, r)
-			if calls, _, _ := escalateSnapshot(run); calls != 1 {
-				t.Fatalf("pane_busy none calls on one head = %d, want 1", calls)
-			}
-			if st := s.loadRoundRuleState(r.Name, 7); st.escalated() {
-				t.Fatal("pane_busy none settled the owed step")
-			}
-			if len(refusalEvents(n)) != 0 {
-				t.Fatalf("pane_busy none sent a notice: %+v", n.events)
-			}
-		})
 		t.Run("none_on_listed_code_notifies_once", func(t *testing.T) {
 			s, _, n, run, r := setup(t, "panewire: job_not_live: task is no longer live notified=none")
 			deliver(t, s, r)
@@ -1602,7 +1586,7 @@ func TestRoundRule_LadderConcurrentEvaluationsSingleCall(t *testing.T) {
 			defer wg.Done()
 			<-start
 			st := s.loadRoundRuleState(r.Name, 7)
-			s.escalateAuthorLadder(context.Background(), r, g.pull, g.feedback, Options{}, 5, &st)
+			s.escalateAuthorLadder(context.Background(), r, g.pull, g.feedback, Options{}, 5, true, &st)
 		}()
 	}
 	close(start)

@@ -182,7 +182,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	identity := ""
 	conflicted := false
 	findingsBlocked := len(v.Holds) > 0 || slices.ContainsFunc(v.Reasons, func(reason string) bool {
-		return strings.HasPrefix(reason, "blocking_findings:")
+		return strings.HasPrefix(reason, "blocking_findings:") || strings.HasPrefix(reason, "triage_unanswered:")
 	})
 	if v.State == "blocked" {
 		reasons, waiting := splitInternalWaits(v.Reasons, v.Review.Block)
@@ -284,7 +284,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	if identity == "" {
 		identity = summary
 	}
-	holdAuthorFindings := author && findingsBlocked && s.loadRoundRuleState(r.Name, n).ladderHoldActive(s.now())
+	holdAuthorFindings := v.State == "blocked" && findingsBlocked && s.loadRoundRuleState(r.Name, n).ladderHoldActive(s.now())
 	end = notifyStart(ctx, "verdict")
 	lane, via, sent, e := s.verdictEvent(ctx, r, pr, v.State, summary, identity, v.Review.BaseBehind, author, designDispute, holdAuthorFindings, notice)
 	end()
@@ -389,11 +389,6 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 		if err != nil {
 			return "", "", false, err
 		}
-		if holdAuthorFindings && route.author {
-			// Leave the sent key untouched so the first pass after release
-			// can deliver this verdict to the current author.
-			return "", "", false, nil
-		}
 		lane, via = route.lane, route.via
 	default:
 		end := notifyStart(ctx, "lane")
@@ -402,6 +397,10 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 	}
 	if e != nil {
 		return "", "", false, e
+	}
+	if holdAuthorFindings && !s.knownOwnerDestination(r, lane) {
+		// Leave both keys untouched so release can notify the current author.
+		return "", "", false, nil
 	}
 	textFor := func(l, v string) string {
 		shown := l
@@ -1003,6 +1002,11 @@ func (s *Service) ownerLane(r config.Repo) string {
 		desk = s.Config.Notifier.Lane
 	}
 	return desk
+}
+
+// knownOwnerDestination classifies a route without trusting a PR-supplied lane.
+func (s *Service) knownOwnerDestination(r config.Repo, lane string) bool {
+	return lane == s.ownerLane(r) || s.isDeskLane(lane)
 }
 
 // toolLane is the lane that owns mergewake's own automation
