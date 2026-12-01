@@ -54,7 +54,7 @@ func TestReleaseWakeAnnouncesNewLatestOnceAndSurvivesRestart(t *testing.T) {
 		t.Fatalf("events: %+v", n.events)
 	}
 	event := n.events[0]
-	if event.ID != "mergewake-deployable-example-project-v1.0.1" || event.Lane != r.Lane || event.Type != "order" || event.Priority != "normal" {
+	if event.ID != "mergewake-deployable-6578616d706c65-70726f6a656374-76312e302e31" || event.Lane != r.Lane || event.Type != "order" || event.Priority != "normal" {
 		t.Fatalf("event metadata: %+v", event)
 	}
 	want := "[mergewake] DEPLOYABLE example/project v1.0.1 (aaaaaaa) | deploy-ok=success | release https://github.com/example/project/releases/tag/v1.0.1"
@@ -236,7 +236,7 @@ func TestReleaseWakeRetriesEmitWithoutAdvancingState(t *testing.T) {
 	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if n.count != 1 || n.events[0].ID != "mergewake-deployable-example-project-v1.0.1" {
+	if n.count != 1 || n.events[0].ID != "mergewake-deployable-6578616d706c65-70726f6a656374-76312e302e31" {
 		t.Fatalf("retry event: %+v", n.events)
 	}
 	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil || state.LastAnnouncedTag != "v1.0.1" {
@@ -332,6 +332,37 @@ func TestReleaseWakeUsesStatusForResolvedTagCommit(t *testing.T) {
 	}
 	if n.count != 1 || !strings.Contains(n.events[0].Text, "(bbbbbbb)") {
 		t.Fatalf("event did not name the commit whose status was checked: %+v", n.events)
+	}
+}
+
+func TestReleaseWakeEventIDsDistinguishAmbiguousRepoNames(t *testing.T) {
+	ids := map[string]bool{}
+	for _, repo := range []string{"a-b/c", "a/b-c"} {
+		s, _, n, r, _ := releaseWakeSetup(t, release("v1.0.1", false, false), "success")
+		r.Name = repo
+		r.ReleaseWake.Lane = "shared-design"
+		setAnnounced(t, s, r, "v1.0.0")
+		if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+			t.Fatal(err)
+		}
+		if n.count != 1 {
+			t.Fatalf("repo %s emitted %d events", repo, n.count)
+		}
+		ids[n.events[0].ID] = true
+	}
+	if len(ids) != 2 {
+		t.Fatalf("ambiguous repository names shared event ID: %v", ids)
+	}
+}
+
+func TestReleaseWakeIDChangeDoesNotReannounceStoredTag(t *testing.T) {
+	s, _, n, r, _ := releaseWakeSetup(t, release("v1.0.1", false, false), "success")
+	setAnnounced(t, s, r, "v1.0.1")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("stored tag was reannounced after ID change: %+v", n.events)
 	}
 }
 

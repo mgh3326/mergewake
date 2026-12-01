@@ -1520,6 +1520,11 @@ func validateRepos(c *Config) error {
 
 // validateAdapters checks the notifier and sink.
 func validateAdapters(c *Config) error {
+	for _, r := range c.Repos {
+		if r.ReleaseWake != nil && c.Notifier.Type != "panewire" {
+			return fmt.Errorf("repos[%s].release_wake requires notifier.type panewire", r.Name)
+		}
+	}
 	switch c.Notifier.Type {
 	case "", "noop", "stdout", "panewire":
 	default:

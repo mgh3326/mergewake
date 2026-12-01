@@ -118,7 +118,7 @@ func TestReleaseWakeConfigValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := filepath.Join(t.TempDir(), "config.yaml")
-			contents := "version: 1\nhost: host-a\nrepos:\n  - name: example/project\n    release_wake:\n"
+			contents := "version: 1\nhost: host-a\nnotifier:\n  type: panewire\n  lane: design\nrepos:\n  - name: example/project\n    release_wake:\n"
 			contents += "      " + strings.ReplaceAll(tc.wake, "\n", "\n      ")
 			if err := os.WriteFile(name, []byte(contents), 0o600); err != nil {
 				t.Fatal(err)
@@ -132,6 +132,17 @@ func TestReleaseWakeConfigValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestReleaseWakeRequiresLaneNotifier(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	contents := "version: 1\nhost: host-a\nrepos:\n  - name: example/project\n    release_wake:\n      require_status: [deploy-ok]\n"
+	if err := os.WriteFile(p, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "release_wake requires notifier.type panewire") {
+		t.Fatalf("Load error = %v, want lane notifier requirement", err)
 	}
 }
 

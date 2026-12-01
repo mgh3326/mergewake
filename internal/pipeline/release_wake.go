@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -173,7 +174,7 @@ func (s *Service) ReleaseWakePass(ctx context.Context, r config.Repo, o Options)
 	if lane == "" {
 		lane = s.ownerLane(r)
 	}
-	id := fmt.Sprintf("mergewake-deployable-%s-%s-%s", owner, repo, candidate.Release.TagName)
+	id := fmt.Sprintf("mergewake-deployable-%s-%s-%s", eventIDPart(owner), eventIDPart(repo), eventIDPart(candidate.Release.TagName))
 	if err := s.Notifier.Notify(ctx, integrations.Event{ID: id, Text: text, Lane: lane, Type: "order", Priority: "normal"}); err != nil {
 		return err
 	}
@@ -182,6 +183,10 @@ func (s *Service) ReleaseWakePass(ctx context.Context, r config.Repo, o Options)
 	}
 	state.LastAnnouncedTag = candidate.Release.TagName
 	return fsutil.WriteJSON(file, state)
+}
+
+func eventIDPart(value string) string {
+	return hex.EncodeToString([]byte(value))
 }
 
 func latestReleaseStatuses(statuses []github.CommitStatus) map[string]string {
