@@ -70,6 +70,12 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 	if strings.HasPrefix(mode, "blame_reattribute") {
 		baseText = "start\nend\n"
 	}
+	if mode == "first_parent_rename_drop" {
+		baseText = strings.Repeat("}\n", 10)
+	}
+	if mode == "two_commits_same_text" {
+		baseText = "one\ntwo\n"
+	}
 	write(baseText)
 	baseDropGit(t, src, "add", ".")
 	baseDropGit(t, src, "commit", "-m", "fork point")
@@ -120,12 +126,29 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 	} else if mode == "two_copies" {
 		// The base adds the same line twice in one commit; the merge drops both.
 		write("legacy line\nbase addition\nbase addition\n")
+	} else if mode == "first_parent_rename_drop" {
+		// The base renames the file and adds two copies of a text the fork
+		// already holds ten times, so the first parent keeps the file under its
+		// old name while the merge follows the new one.
+		baseDropGit(t, src, "mv", "tracked.txt", "renamed.txt")
+		if err := os.WriteFile(filepath.Join(src, "renamed.txt"), []byte(strings.Repeat("}\n", 12)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if mode == "two_commits_same_text" {
+		write("one\ntwo\n}\n")
 	} else {
 		write("legacy line\nbase addition\n")
 	}
 	baseDropGit(t, src, "add", "-A")
 	baseDropGit(t, src, "commit", "-m", "base adds line")
 	base = baseDropGit(t, src, "rev-parse", "HEAD")
+	if mode == "two_commits_same_text" {
+		// A second base commit adds another copy of the same text.
+		write("one\ntwo\n}\n}\n")
+		baseDropGit(t, src, "add", "tracked.txt")
+		baseDropGit(t, src, "commit", "-m", "base adds the same text again")
+		base = baseDropGit(t, src, "rev-parse", "HEAD")
+	}
 	baseDropGit(t, src, "switch", "-c", "feature", fork)
 	switch mode {
 	case "drop":
@@ -283,6 +306,26 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 			write("start\ncase x\n}\n\n}\n}\n\n}\nend\n")
 			baseDropGit(t, src, "commit", "-am", "delete one base line after the merge")
 		}
+	case "first_parent_rename_drop":
+		// The merge follows the base's rename (tracked.txt -> renamed.txt) and
+		// keeps only the ten copies the first parent already had, dropping the
+		// two the base commit added. The first parent still holds the file
+		// under its old name; reading it by that path is what exposes the lost
+		// copies (hk 7904).
+		baseDropGit(t, src, "merge", "--no-ff", "--no-commit", "main")
+		if err := os.WriteFile(filepath.Join(src, "renamed.txt"), []byte(strings.Repeat("}\n", 10)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		baseDropGit(t, src, "add", "-A")
+		baseDropGit(t, src, "commit", "-m", "resolve by keeping the first parent's copies")
+	case "two_commits_same_text":
+		// Two base commits each add one copy of the same text; the resolution
+		// keeps one copy, so one added copy is lost even though each commit's
+		// own count of one is met (hk 7904).
+		baseDropGit(t, src, "merge", "--no-ff", "--no-commit", "main")
+		write("one\ntwo\n}\n")
+		baseDropGit(t, src, "add", "tracked.txt")
+		baseDropGit(t, src, "commit", "-m", "resolve by keeping one copy")
 	case "no_merge":
 		write("branch edit\n")
 		baseDropGit(t, src, "commit", "-am", "edit pre-fork line")
@@ -350,6 +393,13 @@ func TestGateBaseChangeDropped(t *testing.T) {
 		// The same merge, and a regular commit after it deletes one base line.
 		// The regular commit is not attributed to the merge (hk 7904).
 		{mode: "blame_reattribute_delete", want: ""},
+		// The merge follows the base's rename; the first parent holds the file
+		// under its old name and has ten copies of the added text. The
+		// resolution keeps those ten and drops the base's two: a drop (hk 7904).
+		{mode: "first_parent_rename_drop", want: "base_change_dropped:1"},
+		// Two base commits each add one copy of the same text and the merge
+		// keeps one: the lost copy is reported (hk 7904).
+		{mode: "two_commits_same_text", want: "base_change_dropped:1"},
 		{mode: "no_merge", want: ""},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
