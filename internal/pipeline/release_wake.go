@@ -112,26 +112,37 @@ func (s *Service) ReleaseWakePass(ctx context.Context, r config.Repo, o Options)
 	if candidate == nil || candidate.Release.Draft || candidate.Release.Prerelease || candidate.Release.PublishedAt.IsZero() || !releaseTagNewer(candidate.Release.TagName, state.LastAnnouncedTag) {
 		return nil
 	}
-	if candidate.Commit == "" {
+	statusDue := candidate.StatusChecked.IsZero() || now.Sub(candidate.StatusChecked) >= statusPollEvery
+	if releaseRefreshed || statusDue {
 		commit, err := s.GH.Commit(ctx, r.Name, candidate.Release.TagName)
 		if err != nil {
 			return err
 		}
-		candidate.Commit = commit.SHA
+		if candidate.Commit != commit.SHA {
+			candidate.Commit = commit.SHA
+			candidate.Statuses = nil
+			candidate.StatusChecked = time.Time{}
+			candidate.Qualified = false
+		}
 		if err := fsutil.WriteJSON(file, state); err != nil {
 			return err
 		}
 	}
-	if candidate.StatusChecked.IsZero() || (!releaseStatusesGreen(candidate.Statuses, r.ReleaseWake.RequireStatus) && now.Sub(candidate.StatusChecked) >= statusPollEvery) {
+	statusesGreen := releaseStatusesGreen(candidate.Statuses, r.ReleaseWake.RequireStatus)
+	refreshGreen := releaseRefreshed && statusesGreen
+	if candidate.StatusChecked.IsZero() || (!statusesGreen && now.Sub(candidate.StatusChecked) >= statusPollEvery) || refreshGreen {
 		candidate.StatusChecked = now
 		if err := fsutil.WriteJSON(file, state); err != nil {
 			return err
 		}
-		statuses, err := s.GH.CommitStatuses(ctx, r.Name, candidate.Release.TagName)
+		statuses, err := s.GH.CommitStatuses(ctx, r.Name, candidate.Commit)
 		if err != nil {
 			return err
 		}
 		candidate.Statuses = latestReleaseStatuses(statuses)
+		if !releaseStatusesGreen(candidate.Statuses, r.ReleaseWake.RequireStatus) {
+			candidate.Qualified = false
+		}
 		if err := fsutil.WriteJSON(file, state); err != nil {
 			return err
 		}
@@ -147,6 +158,9 @@ func (s *Service) ReleaseWakePass(ctx context.Context, r config.Repo, o Options)
 		if err := fsutil.WriteJSON(file, state); err != nil {
 			return err
 		}
+	}
+	if !releaseRefreshed {
+		return nil
 	}
 	if state.LastAnnouncedTag == "" {
 		state.LastAnnouncedTag = candidate.Release.TagName

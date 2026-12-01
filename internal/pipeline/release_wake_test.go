@@ -13,6 +13,7 @@ import (
 	"github.com/mgh3326/mergewake/internal/config"
 	"github.com/mgh3326/mergewake/internal/fsutil"
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 func releaseWakeSetup(t *testing.T, release github.Release, status string) (*Service, *fakeGH, *fakeNotifier, config.Repo, *time.Time) {
@@ -240,6 +241,97 @@ func TestReleaseWakeRetriesEmitWithoutAdvancingState(t *testing.T) {
 	}
 	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil || state.LastAnnouncedTag != "v1.0.1" {
 		t.Fatalf("state after successful emit = %+v, %v", state, err)
+	}
+}
+
+type releaseWakeNotifier struct {
+	attempts []integrations.Event
+	failures int
+}
+
+func (n *releaseWakeNotifier) Notify(_ context.Context, event integrations.Event) error {
+	n.attempts = append(n.attempts, event)
+	if n.failures > 0 {
+		n.failures--
+		return errors.New("emit failed")
+	}
+	return nil
+}
+
+func TestReleaseWakeRechecksSuccessfulStatusBeforeRetry(t *testing.T) {
+	s, g, _, r, now := releaseWakeSetup(t, release("v1.0.0", false, false), "success")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	setAnnounced(t, s, r, "v1.0.0")
+	g.latestRelease = release("v1.0.1", false, false)
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "success"}}
+	n := &releaseWakeNotifier{failures: 1}
+	s.Notifier = n
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err == nil {
+		t.Fatal("initial emit failure returned nil")
+	}
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "failure"}}
+	*now = now.Add(time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.attempts) != 1 {
+		t.Fatalf("stale green status retried before refresh: %+v", n.attempts)
+	}
+	*now = now.Add(time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.attempts) != 1 {
+		t.Fatalf("failed status was announced: %+v", n.attempts)
+	}
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "success"}}
+	*now = now.Add(5 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.attempts) != 2 || n.attempts[0].ID != n.attempts[1].ID {
+		t.Fatalf("retry IDs differ or event missing: %+v", n.attempts)
+	}
+}
+
+func TestReleaseWakeUsesStatusForResolvedTagCommit(t *testing.T) {
+	s, g, n, r, now := releaseWakeSetup(t, release("v1.0.1", false, false), "pending")
+	setAnnounced(t, s, r, "v1.0.0")
+	g.releaseCommits = map[string]string{"v1.0.1": shaA}
+	g.releaseStatusesByRef = map[string][]github.CommitStatus{
+		shaA:     {{Context: "deploy-ok", State: "pending"}},
+		"v1.0.1": {{Context: "deploy-ok", State: "pending"}},
+	}
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	g.releaseCommits["v1.0.1"] = shaB
+	g.releaseStatusesByRef[shaA] = []github.CommitStatus{{Context: "deploy-ok", State: "pending"}}
+	g.releaseStatusesByRef[shaB] = []github.CommitStatus{{Context: "deploy-ok", State: "success"}}
+	g.releaseStatusesByRef["v1.0.1"] = []github.CommitStatus{{Context: "deploy-ok", State: "success"}}
+	*now = now.Add(time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count == 0 {
+		*now = now.Add(time.Minute)
+		if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n.count != 1 || !strings.Contains(n.events[0].Text, "(bbbbbbb)") {
+		t.Fatalf("event did not name the commit whose status was checked: %+v", n.events)
 	}
 }
 
