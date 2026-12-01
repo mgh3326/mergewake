@@ -125,8 +125,11 @@ func (s *Service) localDiff(ctx context.Context, r config.Repo, pr github.Pull) 
 // says which lines each commit owns; presence is then measured by text only,
 // once per file: the merge's tree must hold, for each such text, as many copies
 // more than the merge's first parent holds as all introduced base commits added
-// together. The first parent's copy is read under its own path, following a
-// merge rename. Blame at the merge does not decide presence, so text a merge
+// together, net of the copies they removed (a moved line adds one and removes
+// one, so only the net change can be required). The first parent's copy is read
+// under its own path, following a merge rename; when the first parent's file
+// cannot be paired at all, presence falls back to blame at the merge for that
+// path. Otherwise blame at the merge does not decide presence, so text a merge
 // kept but blame reattributed is not lost (hk 7904); only after that check is a
 // missing copy attributed to a commit. A lost base text is a drop unless the PR
 // head carries it verbatim, count-aware per path, looked up under the path the
@@ -303,11 +306,11 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 		}
 		// Presence is one check per file over every introduced base commit: the
 		// merge must hold as many copies of a text more than its first parent
-		// holds as all of them added together. A per-commit check would miss a
-		// lost copy when two commits added the same text and the merge kept the
-		// other one (hk 7904). Only after that check is a missing copy
-		// attributed to the commits that added it.
-		var firstParentRenames map[string]string
+		// holds as all of them added together, net of the copies they removed.
+		// A per-commit check would miss a lost copy when two commits added the
+		// same text and the merge kept the other one (hk 7904). Only after that
+		// check is a missing copy attributed to the commits that added it.
+		var firstParentRenames, forkRenames map[string]string
 		for _, path := range addedPaths {
 			adds := addedByPath[path]
 			need := map[string]int{}
@@ -320,16 +323,54 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			if renamed, ok := renames[path]; ok {
 				mergePath = renamed
 			}
-			mergeTexts, err := lineTextCounts(git, merge, mergePath, blames)
+			mergeLines, err := fileBlame(git, merge, mergePath, blames)
 			if err != nil {
 				return nil, fmt.Errorf("read merge line texts for %s: %w", mergePath, err)
 			}
+			mergeTexts := countTexts(mergeLines)
+			// candidate records one commit's lost texts for this file. The head
+			// and current-base paths are read once per merge, on first use.
+			candidate := func(commit string, lost []string) error {
+				slices.Sort(lost)
+				if headRenames == nil {
+					renamesToHead, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", merge, pr.Head.SHA)
+					if err != nil {
+						return fmt.Errorf("read renames from merge %s to head: %w", merge, err)
+					}
+					headRenames = renamedPaths(renamesToHead)
+				}
+				headPath := mergePath
+				if renamed, ok := headRenames[mergePath]; ok {
+					headPath = renamed
+				}
+				if baseRenames == nil {
+					renamesToBase, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", merge, pr.Base.SHA)
+					if err != nil {
+						return fmt.Errorf("read renames from merge %s to base: %w", merge, err)
+					}
+					baseRenames = renamedPaths(renamesToBase)
+				}
+				basePath := mergePath
+				if renamed, ok := baseRenames[mergePath]; ok {
+					basePath = renamed
+				}
+				key := dropCandidateKey{commit: commit, base: parents[2], path: path, headPath: headPath, basePath: basePath}
+				if !candidateSeen[key] {
+					candidateSeen[key] = true
+					dropCandidates = append(dropCandidates, dropCandidate{
+						dropCandidateKey: key,
+						lost:             slices.Clone(lost),
+					})
+				}
+				return nil
+			}
 			// The first parent may hold the file under another name: the merge
-			// can rename it following either side. Its counts are zero only when
-			// the file is absent there under its own path.
+			// can rename it following either side. A rename is a rename however
+			// much of the file was rewritten, so the threshold is low.
 			firstParentPath := mergePath
+			renamedFromFirst := false
 			if firstParentRenames == nil {
-				renamesFromFirst, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", parents[1], merge)
+				renamesFromFirst, err := git("diff-tree", "--find-renames=10%", "--no-commit-id", "--name-status", "-z", "-r", parents[1], merge)
 				if err != nil {
 					return nil, fmt.Errorf("read renames from merge %s to its first parent: %w", merge, err)
 				}
@@ -340,20 +381,80 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			}
 			if renamed, ok := firstParentRenames[mergePath]; ok {
 				firstParentPath = renamed
+				renamedFromFirst = true
+			}
+			present := renamedFromFirst
+			if !present {
+				present, err = pathPresent(git, parents[1], mergePath)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if !present {
+				// The first parent has no file here, even though a rename may
+				// have moved it out of reach of rename detection. The counts
+				// cannot tell the sides apart, so presence falls back to blame
+				// at the merge for this path.
+				blamed := map[string]map[string]int{}
+				for _, line := range mergeLines {
+					if blamed[line.origin] == nil {
+						blamed[line.origin] = map[string]int{}
+					}
+					blamed[line.origin][line.text]++
+				}
+				for _, add := range adds {
+					var lost []string
+					for text, n := range add.counts {
+						if blamed[add.commit][text] < n {
+							lost = append(lost, text)
+						}
+					}
+					if len(lost) == 0 {
+						continue
+					}
+					if err := candidate(add.commit, lost); err != nil {
+						return nil, err
+					}
+				}
+				continue
 			}
 			firstParentTexts, err := lineTextCounts(git, parents[1], firstParentPath, blames)
 			if err != nil {
 				return nil, fmt.Errorf("read first-parent line texts for %s: %w", firstParentPath, err)
 			}
-			// Blame at the merge is not consulted: a text the merge kept is not
-			// lost even when blame reattributed it to the PR side (hk 7904).
-			// Subtracting the first parent's copies keeps an added duplicate of
-			// a pre-existing text visible when the merge kept only the older
-			// copy.
+			// The base's added copies are net of the copies it removed: a
+			// commit that moves a line adds one and removes one, and the file's
+			// count does not grow, so only the net change can be required
+			// (hk 7904). Blame at the merge is not consulted here: a text the
+			// merge kept is not lost even when blame reattributed it.
+			secondParentTexts, err := lineTextCounts(git, parents[2], path, blames)
+			if err != nil {
+				return nil, fmt.Errorf("read second-parent line texts for %s: %w", path, err)
+			}
+			forkPath := path
+			if forkRenames == nil {
+				renamesFromFork, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", forkPoint, parents[2])
+				if err != nil {
+					return nil, fmt.Errorf("read base-branch renames for merge %s: %w", merge, err)
+				}
+				forkRenames = map[string]string{}
+				for old, renamed := range renamedPaths(renamesFromFork) {
+					forkRenames[renamed] = old
+				}
+			}
+			if renamed, ok := forkRenames[path]; ok {
+				forkPath = renamed
+			}
+			forkTexts, err := lineTextCounts(git, forkPoint, forkPath, blames)
+			if err != nil {
+				return nil, fmt.Errorf("read fork-point line texts for %s: %w", forkPath, err)
+			}
 			deficit := map[string]int{}
 			for text, n := range need {
-				if have := mergeTexts[text] - firstParentTexts[text]; have < n {
-					deficit[text] = n - have
+				baseNet := max(0, secondParentTexts[text]-forkTexts[text])
+				limit := min(n, baseNet)
+				if have := max(0, mergeTexts[text]-firstParentTexts[text]); have < limit {
+					deficit[text] = limit - have
 				}
 			}
 			if len(deficit) == 0 {
@@ -377,35 +478,8 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 				if len(lost) == 0 {
 					continue
 				}
-				if headRenames == nil {
-					renamesToHead, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", merge, pr.Head.SHA)
-					if err != nil {
-						return nil, fmt.Errorf("read renames from merge %s to head: %w", merge, err)
-					}
-					headRenames = renamedPaths(renamesToHead)
-				}
-				headPath := mergePath
-				if renamed, ok := headRenames[mergePath]; ok {
-					headPath = renamed
-				}
-				if baseRenames == nil {
-					renamesToBase, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", merge, pr.Base.SHA)
-					if err != nil {
-						return nil, fmt.Errorf("read renames from merge %s to base: %w", merge, err)
-					}
-					baseRenames = renamedPaths(renamesToBase)
-				}
-				basePath := mergePath
-				if renamed, ok := baseRenames[mergePath]; ok {
-					basePath = renamed
-				}
-				key := dropCandidateKey{commit: add.commit, base: parents[2], path: path, headPath: headPath, basePath: basePath}
-				if !candidateSeen[key] {
-					candidateSeen[key] = true
-					dropCandidates = append(dropCandidates, dropCandidate{
-						dropCandidateKey: key,
-						lost:             lost,
-					})
+				if err := candidate(add.commit, lost); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -612,6 +686,25 @@ func currentBaseCounts(git func(...string) (string, error), base string, c dropC
 		counts[text] = max(counts[text], n)
 	}
 	return counts, nil
+}
+
+// countTexts counts the texts of lines, keyed by text.
+func countTexts(lines []blameLine) map[string]int {
+	counts := map[string]int{}
+	for _, line := range lines {
+		counts[line.text]++
+	}
+	return counts
+}
+
+// pathPresent reports whether path exists as a blob at revision, the same way
+// fileBlame decides a missing path: a directory at the path is not a file.
+func pathPresent(git func(...string) (string, error), revision, path string) (bool, error) {
+	tree, err := git("ls-tree", "-r", "--name-only", "-z", revision, "--", ":(literal)"+path)
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(strings.Split(tree, "\x00"), path), nil
 }
 
 // lineTextCounts counts the line texts of path at revision, keyed by text.

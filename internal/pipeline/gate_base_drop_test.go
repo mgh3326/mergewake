@@ -76,6 +76,20 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 	if mode == "two_commits_same_text" {
 		baseText = "one\ntwo\n"
 	}
+	if mode == "base_moves_text" {
+		baseText = "top\n}\nmiddle\n}\nbottom\n"
+	}
+	if mode == "rename_rewrite_drop" {
+		var b strings.Builder
+		for i := range 210 {
+			if i%21 == 5 {
+				b.WriteString("}\n")
+			} else {
+				fmt.Fprintf(&b, "line %d\n", i)
+			}
+		}
+		baseText = b.String()
+	}
 	write(baseText)
 	baseDropGit(t, src, "add", ".")
 	baseDropGit(t, src, "commit", "-m", "fork point")
@@ -136,17 +150,41 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 		}
 	} else if mode == "two_commits_same_text" {
 		write("one\ntwo\n}\n")
+	} else if mode == "base_moves_text" {
+		// One copy of the text is moved: the count does not grow.
+		write("top\nmiddle\n}\nbottom\n}\n")
+	} else if mode == "rename_rewrite_drop" {
+		// The base renames the file unchanged; a second base commit below adds
+		// one copy. The feature branch rewrites the file so far that the merge
+		// cannot be paired with the first parent's copy.
+		baseDropGit(t, src, "mv", "tracked.txt", "renamed.txt")
 	} else {
 		write("legacy line\nbase addition\n")
 	}
 	baseDropGit(t, src, "add", "-A")
 	baseDropGit(t, src, "commit", "-m", "base adds line")
 	base = baseDropGit(t, src, "rev-parse", "HEAD")
-	if mode == "two_commits_same_text" {
+	switch mode {
+	case "two_commits_same_text":
 		// A second base commit adds another copy of the same text.
 		write("one\ntwo\n}\n}\n")
 		baseDropGit(t, src, "add", "tracked.txt")
 		baseDropGit(t, src, "commit", "-m", "base adds the same text again")
+		base = baseDropGit(t, src, "rev-parse", "HEAD")
+	case "rename_rewrite_drop":
+		// A second base commit adds one copy of the text.
+		f, err := os.OpenFile(filepath.Join(src, "renamed.txt"), os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("}\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		baseDropGit(t, src, "add", "renamed.txt")
+		baseDropGit(t, src, "commit", "-m", "base adds one copy")
 		base = baseDropGit(t, src, "rev-parse", "HEAD")
 	}
 	baseDropGit(t, src, "switch", "-c", "feature", fork)
@@ -326,6 +364,42 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 		write("one\ntwo\n}\n")
 		baseDropGit(t, src, "add", "tracked.txt")
 		baseDropGit(t, src, "commit", "-m", "resolve by keeping one copy")
+	case "base_moves_text":
+		// The base moved one copy of the text and a clean merge kept every
+		// base text. A regular commit after the merge removes one copy: the
+		// base never grew the file's count, so this is not a drop (hk 7904).
+		baseDropGit(t, src, "merge", "--no-ff", "main", "-m", "clean base merge")
+		write("top\nmiddle\n}\nbottom\n")
+		baseDropGit(t, src, "commit", "-am", "remove one brace after the merge")
+	case "rename_rewrite_drop":
+		// The feature rewrites the file so heavily that the merge cannot be
+		// paired with the first parent's copy. The resolution follows the base
+		// and keeps the ten copies that predate the base's added one, dropping
+		// that one. Only the blame fallback exposes the loss (hk 7904).
+		var b strings.Builder
+		for i := range 210 {
+			if i%21 == 5 {
+				b.WriteString("}\n")
+			} else {
+				fmt.Fprintf(&b, "feature %d\n", i)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(src, "tracked.txt"), []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		baseDropGit(t, src, "commit", "-am", "feature rewrites the file")
+		// The rename conflicts with the rewrite; either way the resolution
+		// below is written by hand.
+		_ = exec.Command("git", "-C", src, "merge", "--no-ff", "--no-commit", "main").Run()
+		if err := os.WriteFile(filepath.Join(src, "renamed.txt"), []byte(baseText), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// The resolution follows the base's rename and drops the old name.
+		if err := os.Remove(filepath.Join(src, "tracked.txt")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		baseDropGit(t, src, "add", "-A")
+		baseDropGit(t, src, "commit", "-m", "resolve by keeping the first parent's copies")
 	case "no_merge":
 		write("branch edit\n")
 		baseDropGit(t, src, "commit", "-am", "edit pre-fork line")
@@ -400,6 +474,13 @@ func TestGateBaseChangeDropped(t *testing.T) {
 		// Two base commits each add one copy of the same text and the merge
 		// keeps one: the lost copy is reported (hk 7904).
 		{mode: "two_commits_same_text", want: "base_change_dropped:1"},
+		// The base moved one copy of a text it did not grow, and a later
+		// regular commit removes one copy: not a drop (hk 7904).
+		{mode: "base_moves_text", want: ""},
+		// The base renamed and rewrote the file, so a rename cannot be paired
+		// with the first parent; the merge dropped the one added copy while
+		// the first parent's ten copies remain (hk 7904).
+		{mode: "rename_rewrite_drop", want: "base_change_dropped:1"},
 		{mode: "no_merge", want: ""},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
