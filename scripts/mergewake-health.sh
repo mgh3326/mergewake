@@ -11,8 +11,10 @@
 # MERGEWAKE_HEALTH_SYNC_DEADLINE overrides the sync deadline (default: 170 s);
 # keep it below shiftgate's health-window duration.
 
-# This remote-reap failure is transient during a healthy daemon run.
-TRANSIENT_ERROR_ALLOWLIST='repository reap failed'
+# repository reap failed: remote-host reap failures are transient during a healthy daemon run.
+# legacy sweep: fleet-host sweep failures come from remote hosts, not from the release.
+TRANSIENT_ERROR_ALLOWLIST='repository reap failed
+legacy sweep'
 
 expected_binary=${MERGEWAKE_HEALTH_EXPECTED_BINARY:-${HOME:-}/.local/bin/mergewake}
 journal_command=${MERGEWAKE_HEALTH_JOURNAL_COMMAND:-}
@@ -156,7 +158,16 @@ if grep -Fq '"level":"ERROR"' "$journal_file"; then
 			*'"level":"ERROR"'*)
 				message=$(printf '%s\n' "$row" | sed -n 's/.*"msg":"\([^"]*\)".*/\1/p')
 				[ -n "$message" ] || message=unknown
-				if [ "$message" != "$TRANSIENT_ERROR_ALLOWLIST" ]; then
+				allowed=0
+				while IFS= read -r entry || [ -n "$entry" ]; do
+					if [ -n "$entry" ] && [ "$message" = "$entry" ]; then
+						allowed=1
+						break
+					fi
+				done <<EOF
+$TRANSIENT_ERROR_ALLOWLIST
+EOF
+				if [ "$allowed" -eq 0 ]; then
 					printf 'unhealthy: error row "%s"\n' "$message" | cut -c 1-120
 					exit 1
 				fi

@@ -27,6 +27,7 @@ func TestHealthHook(t *testing.T) {
 		{name: "executable path mismatch", pid: "123", age: "20", exe: "/opt/other-mergewake", argv: "mergewake daemon", want: 1},
 		{name: "deleted executable", pid: "123", age: "20", exe: "/home/test/.local/bin/mergewake (deleted)", argv: "mergewake daemon", want: 1},
 		{name: "allowed error", pid: "123", age: "20", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"level":"ERROR","msg":"repository reap failed"}` + "\n", want: 0},
+		{name: "allowed legacy sweep error with sync at 175 seconds", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"level":"ERROR","msg":"legacy sweep"}` + "\n" + `{"msg":"hk change sync run","errors":0}` + "\n", want: 0},
 		{name: "other error", pid: "123", age: "20", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"level":"ERROR","msg":"database unavailable"}` + "\n", want: 1},
 		{name: "journal command failure", pid: "123", age: "20", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"msg":"hk change sync run","errors":0}` + "\n", journalExit: 1, want: 1},
 		{name: "daemon in later argument is not command", pid: "123", age: "20", exe: "/home/test/.local/bin/mergewake", argv: "mergewake watch --config daemon", want: 1},
