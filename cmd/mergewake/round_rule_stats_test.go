@@ -83,3 +83,50 @@ func TestRoundRuleStatsTextTable(t *testing.T) {
 		}
 	}
 }
+
+func TestRoundRuleStatsInstantBounds(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.yaml")
+	body := "version: 1\nhost: test-host\nstate_dir: " + dir + "\nrepos:\n  - name: test/repo\n    branch: main\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(dir, "test", "repo")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rows := "{\"time\":\"2026-11-30T05:56:00Z\",\"command\":\"ladder-pending\",\"value\":{\"pr\":1}}\n" +
+		"{\"time\":\"2026-11-30T05:58:00Z\",\"command\":\"ladder-pending\",\"value\":{\"pr\":2}}\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "decisions.jsonl"), []byte(rows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"upper bound", []string{"--until", "2026-11-30T05:57:00Z"}},
+		{"lower bound", []string{"--since", "2026-11-30T05:57:00Z"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := []string{"round-rule-stats", "--config", cfg, "--repo", "test/repo"}
+			args = append(args, tt.args...)
+			args = append(args, "--json")
+			var out, stderr bytes.Buffer
+			if err := run(context.Background(), args, &out, &stderr); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := strings.TrimSpace(out.String()), `[{"repo":"test/repo","week":"2026-11-30","calls":1,"landed":0,"pending":1,"refused":0,"refused_by_code":{},"ended":0,"errors":0,"prs":1,"other":0}]`; got != want {
+				t.Fatalf("stdout = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestRoundRuleStatsUntilMustBeAfterSince(t *testing.T) {
+	var out, stderr bytes.Buffer
+	err := run(context.Background(), []string{"round-rule-stats", "--since", "2026-11-30T05:57:00Z", "--until", "2026-11-30T05:57:00Z"}, &out, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "--until must be after --since") {
+		t.Fatalf("error = %v, want --until after --since usage error", err)
+	}
+}

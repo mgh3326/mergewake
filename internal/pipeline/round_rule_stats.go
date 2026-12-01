@@ -53,15 +53,15 @@ type roundRuleStatsBucket struct {
 }
 
 // RoundRuleStats counts the round-ladder audit rows in each repo's
-// decisions.jsonl under stateDir, per ISO week. Rows before since are left
-// out; a zero since counts every row. It only reads: a malformed line is
+// decisions.jsonl under stateDir, per ISO week. Rows before since or at/after
+// until are left out; a zero bound leaves that side open. It only reads: a malformed line is
 // counted in Skipped and not audited elsewhere.
-func RoundRuleStats(stateDir string, repos []config.Repo, since time.Time) (RoundRuleStatsResult, error) {
+func RoundRuleStats(stateDir string, repos []config.Repo, since, until time.Time) (RoundRuleStatsResult, error) {
 	res := RoundRuleStatsResult{Rows: []RoundRuleStatsRow{}}
 	buckets := map[[2]string]*roundRuleStatsBucket{}
 	for _, repo := range repos {
 		path := filepath.Join(stateDir, repo.Name, "decisions.jsonl")
-		if e := scanRoundRuleStats(path, repo.Name, since, buckets, &res.Skipped); e != nil {
+		if e := scanRoundRuleStats(path, repo.Name, since, until, buckets, &res.Skipped); e != nil {
 			return res, e
 		}
 	}
@@ -78,7 +78,7 @@ func RoundRuleStats(stateDir string, repos []config.Repo, since time.Time) (Roun
 	return res, nil
 }
 
-func scanRoundRuleStats(path, repo string, since time.Time, buckets map[[2]string]*roundRuleStatsBucket, skipped *int) error {
+func scanRoundRuleStats(path, repo string, since, until time.Time, buckets map[[2]string]*roundRuleStatsBucket, skipped *int) error {
 	f, e := os.Open(path)
 	if errors.Is(e, fs.ErrNotExist) {
 		return nil
@@ -103,6 +103,9 @@ func scanRoundRuleStats(path, repo string, since time.Time, buckets map[[2]strin
 			continue
 		}
 		if !since.IsZero() && ev.Time.Before(since) {
+			continue
+		}
+		if !until.IsZero() && !ev.Time.Before(until) {
 			continue
 		}
 		if !isRoundRuleCall(ev.Command) {
