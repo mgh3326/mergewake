@@ -1041,7 +1041,8 @@ func (s *Service) ladderOwnerLane(ctx context.Context, r config.Repo, pr github.
 	if config.PanewireLane(trailer) && s.knownOwnerDestination(r, trailer) {
 		return trailer
 	}
-	if config.PanewireLane(r.Lane) {
+	task, err := s.prTask(ctx, r, pr)
+	if err != nil || task == "" {
 		return owner
 	}
 	sink, ok := s.Sink.(interface {
@@ -1050,16 +1051,23 @@ func (s *Service) ladderOwnerLane(ctx context.Context, r config.Repo, pr github.
 	if !ok {
 		return owner
 	}
-	task, err := s.prTask(ctx, r, pr)
-	if err != nil || task == "" {
+	taskLane, err := sink.Lane(ctx, task)
+	if err != nil || !config.PanewireLane(taskLane) {
 		return owner
 	}
-	lane, err := sink.Lane(ctx, task)
-	if err == nil && lane != trailer && config.PanewireLane(lane) {
-		author, _, err := s.boundJobLane(ctx, task)
-		if err == nil && lane != author {
-			return lane
+	_, job, hasJob, err := s.boundJob(ctx, task)
+	if err != nil || !hasJob {
+		return owner
+	}
+	author := jobLane(job)
+	if trailer != "" {
+		if taskLane == trailer && job.OwnerLane == trailer && trailer != author {
+			return trailer
 		}
+		return owner
+	}
+	if taskLane != author {
+		return taskLane
 	}
 	return owner
 }

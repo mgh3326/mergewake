@@ -225,12 +225,9 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	}
 	ownerDestination := s.knownOwnerDestination(r, route.lane)
 	holdCount := len(inScope)
-	if ownerDestination {
-		holdCount = 0
-	}
 	ladderHolding, holdErr := s.holdLadderFindings(r, pr, o, &st, ladderRound, holdCount)
 	followErr = errors.Join(followErr, holdErr)
-	if ladderHolding {
+	if ladderHolding && !ownerDestination {
 		inScope = nil
 	}
 	authorScope := "author"
@@ -249,7 +246,8 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			}
 			// A consult still queued or running holds this round's findings;
 			// they go out with its outcome on a later pass.
-			if consultPending && batch.scope == "author" {
+			consultReleased := st.LadderHoldExpired || st.LadderRefusalCode != "" || st.LadderEndedNoSuccessor
+			if consultPending && batch.scope == "author" && !consultReleased {
 				continue
 			}
 			// The successor got this batch through escalate-author's findings
@@ -884,6 +882,9 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			d.AckedAt, d.AckBy, changed = now, "inbox", true
 			errs = append(errs, s.audit(r.Name, "findings-acked", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "head": d.Head}, o.DryRun))
 		case d.ResentAt.IsZero() && now.Sub(d.SentAt) >= window:
+			if s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+				continue
+			}
 			if err := resolve(); err != nil {
 				// A route read error retries the re-send; it never reroutes it.
 				errs = append(errs, err)
@@ -913,6 +914,9 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			d.ResentAt, changed = now, true
 			errs = append(errs, s.audit(r.Name, "findings-resent", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane}, o.DryRun))
 		case !d.ResentAt.IsZero() && d.ReroutedAt.IsZero():
+			if s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+				continue
+			}
 			// The author this delivery went to has finished and left no pane:
 			// send it once to the lane the route names now.
 			if err := resolve(); err != nil {
