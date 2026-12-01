@@ -198,14 +198,23 @@ func TestLadderHoldOwnerCopyLeavesSameHeadAuthorDeliveryOwed(t *testing.T) {
 		}
 	}
 
-	sink.jobs["2481"] = job
 	*now = now.Add(ladderHoldBound)
+	deliver(t, s, r)
+	notify()
+	for _, event := range n.events {
+		if event.Lane != s.deskLane() {
+			t.Fatal("event missed desk before the binding returned")
+		}
+		n.acked[event.ID] = true
+	}
+	beforeRestore := len(n.events)
+	sink.jobs["2481"] = job
 	for range 2 {
 		deliver(t, s, r)
 		notify()
 	}
 	var findings, verdict int
-	for _, event := range n.events[2:] {
+	for _, event := range n.events[beforeRestore:] {
 		if event.Lane != job {
 			continue
 		}
@@ -215,8 +224,10 @@ func TestLadderHoldOwnerCopyLeavesSameHeadAuthorDeliveryOwed(t *testing.T) {
 		if event.Type == "blocked" {
 			verdict++
 		}
-		if event.ID == n.events[0].ID || event.ID == n.events[1].ID {
-			t.Error("author event reused an owner event ID")
+		for _, owner := range n.events[:beforeRestore] {
+			if event.ID == owner.ID {
+				t.Error("author event reused an owner event ID")
+			}
 		}
 	}
 	if findings != 1 || verdict != 1 {

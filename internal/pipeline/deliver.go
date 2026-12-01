@@ -71,9 +71,10 @@ type pendingFinding struct {
 // findingsRoute is where a PR's findings go: the author lane and the owning
 // lane escalations and out-of-scope findings go to.
 type findingsRoute struct {
-	lane, via   string
-	owner       string
-	failedHosts []string
+	lane, via      string
+	owner          string
+	resolvedAuthor bool
+	failedHosts    []string
 	// ambiguous names the several other live panes on the PR's branch when
 	// the bound lane was kept (see boundAuthorLane); the caller audits them.
 	ambiguous []string
@@ -233,7 +234,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 		inScope = nil
 	}
 	authorScope := "author"
-	if ownerDestination && len(inScope) > 0 && st.ladderHoldActive(s.now()) {
+	if ownerDestination && len(inScope) > 0 && !ladderLanded && st.ladderHoldStarted() && (!route.resolvedAuthor || st.ladderHoldActive(s.now())) {
 		authorScope = ladderOwnerScope
 		inScope = ladderOwnerFindings(pr, route.lane, inScope, ledger)
 	}
@@ -360,7 +361,7 @@ func ladderFindingSets(fs []pendingFinding, keptRefs []string) (kept, leftOut []
 }
 
 // ladderOwnerFindings copies unresolved threads for the owner while the
-// author delivery remains owed. Author disposition notes stay with the author.
+// author delivery remains owed, including when the binding is still absent at release. Author disposition notes stay with the author.
 func ladderOwnerFindings(pr github.Pull, lane string, pending []pendingFinding, ledger []findingsDelivery) []pendingFinding {
 	named := make(map[string]bool)
 	for _, d := range ledger {
@@ -535,7 +536,7 @@ func (s *Service) findingsRoute(ctx context.Context, r config.Repo, pr github.Pu
 	}
 	rt.failedHosts, rt.finished, rt.unknown = al.failedHosts, al.finished, al.unknown
 	if al.lane != "" {
-		rt.lane, rt.via, rt.ambiguous = al.lane, al.via, al.candidates
+		rt.lane, rt.via, rt.ambiguous, rt.resolvedAuthor = al.lane, al.via, al.candidates, true
 		return rt, nil
 	}
 	pane, ok, e := s.routePane(ctx, r, pr)
@@ -544,7 +545,7 @@ func (s *Service) findingsRoute(ctx context.Context, r config.Repo, pr github.Pu
 	}
 	rt.failedHosts = append(rt.failedHosts, pane.failedHosts...)
 	if ok {
-		rt.lane, rt.via = pane.lane, pane.via
+		rt.lane, rt.via, rt.resolvedAuthor = pane.lane, pane.via, true
 		return rt, nil
 	}
 	lane, via, e := s.explicitLane(ctx, r, pr, task, desk)
@@ -615,7 +616,7 @@ func findingsText(r config.Repo, pr github.Pull, scope, lane string, fs []pendin
 	tag := "FINDINGS"
 	required := `critical/high/Major: fix commit or dismissal evidence (command+output or disproving code line); accepted replies: "Fixed in <sha>", "Dismiss: <evidence>", "Disposition: fixed <sha>", "Disposition: dismiss <evidence>", or "Disposition: defer <hk task>" (defer only for nonblocking findings); fixes require a commit in the PR after the finding; reply to every other with a disposition. A "Fixed in <sha>" reply names a test that fails on the previous reviewed head and passes on the new one, and claims only what that test shows; when no test can be written (such as for a document line or build file), say so in one clause.`
 	if scope == ladderOwnerScope {
-		required = "owner copy while the ladder step is owed"
+		required = "owner copy pending author delivery"
 	}
 	if scope == "owner" {
 		tag = "OUT-OF-SCOPE"

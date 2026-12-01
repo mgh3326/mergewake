@@ -333,6 +333,11 @@ func (st roundRuleState) ladderOwedAt() time.Time {
 	return st.LadderOwedSince
 }
 
+// ladderHoldStarted keeps fallback deliveries distinct after the hold ends.
+func (st roundRuleState) ladderHoldStarted() bool {
+	return !st.ladderOwedAt().IsZero() || st.LadderHoldExpired || len(st.LadderHeldFindings) > 0
+}
+
 func (st roundRuleState) ladderHoldActive(now time.Time) bool {
 	return st.ladderOwedNow() && !st.LadderHoldExpired && now.Sub(st.ladderOwedAt()) < ladderHoldBound
 }
