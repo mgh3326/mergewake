@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"strconv"
 	"sync"
 
 	"github.com/mgh3326/handoffkeep/client"
@@ -25,6 +26,21 @@ type taskMemoKey struct{}
 // WithTaskMemo scopes a task- and job-read memo to ctx, one evaluation.
 func WithTaskMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, taskMemoKey{}, &taskMemo{tasks: map[int64]client.Task{}, jobs: map[string]JobRecord{}})
+}
+
+// ForgetTaskBinding invalidates reads an external handoff changed during this evaluation.
+func ForgetTaskBinding(ctx context.Context, task, oldJob string) {
+	memo := taskMemoOf(ctx)
+	if memo == nil {
+		return
+	}
+	id, err := strconv.ParseInt(task, 10, 64)
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	if err == nil {
+		delete(memo.tasks, id)
+	}
+	delete(memo.jobs, oldJob)
 }
 
 // JobReadOnce reads job id through jobs for a route or liveness decision. Within

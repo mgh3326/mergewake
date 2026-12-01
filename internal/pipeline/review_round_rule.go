@@ -694,6 +694,8 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	now = s.now().UTC()
 
 	if err == nil {
+		integrations.ForgetTaskBinding(ctx, task, job)
+		s.invalidateAuthorPanes(ctx)
 		st.setEscalated(true, now, outputStr)
 		st.LadderLanded = true
 		st.ladderKeptThreads = append([]string(nil), fit.keptRefs...)

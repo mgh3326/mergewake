@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/hktest"
 	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/prstatus"
 )
@@ -274,5 +275,64 @@ func TestNotifyLadderHoldsAuthorBlockedVerdict(t *testing.T) {
 				t.Fatalf("after %s, want one BLOCKED with finding for %s, events=%+v", outcome, lane, n.events)
 			}
 		})
+	}
+}
+
+type ladderBindingSink struct {
+	*jobSink
+	hk integrations.Handoffkeep
+}
+
+func (s ladderBindingSink) TaskJob(ctx context.Context, task string) (string, string, error) {
+	return s.hk.TaskJob(ctx, task)
+}
+
+type ladderLandingRunner struct {
+	*roundRuleRunner
+	rebind func()
+}
+
+func (r ladderLandingRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	out, err := r.roundRuleRunner.Run(ctx, command, args, input, dir)
+	if err == nil && command == "panewire" && len(args) > 0 && args[0] == "escalate-author" {
+		r.rebind()
+	}
+	return out, err
+}
+
+func TestNotifyLadderLandingRefreshesBindingInSharedEvaluation(t *testing.T) {
+	s, g, n, sink, run, r := roundRuleSetup(t, 5)
+	hk := hktest.New(t)
+	bind := func(job string) {
+		hk.SetTask(2481, fmt.Sprintf(`{"id":2481,"refs":{"job_id":%q}}`, job))
+	}
+	bind("w-7")
+	s.Sink = ladderBindingSink{jobSink: sink}
+	sink.recs["successor"] = integrations.JobRecord{Role: "worker", Label: "successor-lane"}
+	s.Runner = ladderLandingRunner{roundRuleRunner: run, rebind: func() { bind("successor") }}
+	g.enabled = true
+	g.policyExtra = gradedPolicy
+	g.feedback.Threads = []github.ReviewThread{mwHigh("t1", shaA, "https://example.test/pull/7#r1")}
+	g.findings = 1
+	run.escalateRC = 124
+	run.escalateOutput = ladderDeferredPending
+	deliver(t, s, r)
+
+	ctx := WithAuthorScan(integrations.WithTaskMemo(context.Background()))
+	run.escalateRC, run.escalateOutput = 0, ""
+	if err := s.DeliverFindings(ctx, r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NotifyPR(ctx, r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.events) != 1 || n.events[0].Lane != "successor-lane" || !strings.Contains(n.events[0].Text, "[mergewake] BLOCKED") {
+		t.Fatalf("want only BLOCKED to the successor in the landing evaluation, got %+v", n.events)
+	}
+	if err := s.NotifyPR(WithAuthorScan(integrations.WithTaskMemo(context.Background())), r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.events) != 1 {
+		t.Fatalf("fresh evaluation repeated the BLOCKED verdict: %+v", n.events)
 	}
 }
