@@ -70,15 +70,15 @@ func main() {
 // ownFlagCommands parse their own flags and do not take the shared
 // --config/--apply/--repo set.
 var ownFlagCommands = map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-	"report":           runReport,
-	"outcomes":         runOutcomes,
-	"archive-jobs":     runArchiveJobs,
-	"pr-status":        runPRStatus,
-	"round-rule-stats": runRoundRuleStats,
+	"report":            runReport,
+	"outcomes":          runOutcomes,
+	"archive-jobs":      runArchiveJobs,
+	"pr-status":         runPRStatus,
+	"round-rule-stats":  runRoundRuleStats,
 	"round-reach-stats": runRoundReachStats,
-	"ci-policy":        runCIPolicy,
-	"server":           runServerStore,
-	"liveness":         runLivenessCLI,
+	"ci-policy":         runCIPolicy,
+	"server":            runServerStore,
+	"liveness":          runLivenessCLI,
 }
 
 // shadowMode decides, in one place, whether a shared-flag command only
