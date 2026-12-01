@@ -67,6 +67,9 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 	if mode == "duplicate_other_occurrence" {
 		baseText = "func A() {\nreturn nil\n}\nfunc B() {\nreturn errors.New(\"x\")\n}\n"
 	}
+	if strings.HasPrefix(mode, "blame_reattribute") {
+		baseText = "start\nend\n"
+	}
 	write(baseText)
 	baseDropGit(t, src, "add", ".")
 	baseDropGit(t, src, "commit", "-m", "fork point")
@@ -109,6 +112,11 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 		if err := os.WriteFile(filepath.Join(src, "large.txt"), []byte(strings.Repeat("z", (4<<20)+1024)+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
+	} else if strings.HasPrefix(mode, "blame_reattribute") {
+		// The base adds a block whose closing braces and blank lines the
+		// feature side also adds, so blame at the merge attributes some of
+		// them to the feature side even though every base text survives.
+		write("start\nx\n}\n\n}\nend\n")
 	} else if mode == "two_copies" {
 		// The base adds the same line twice in one commit; the merge drops both.
 		write("legacy line\nbase addition\nbase addition\n")
@@ -252,6 +260,29 @@ func baseDropRepo(t *testing.T, mode string) (root, base, head string) {
 			baseDropGit(t, src, "add", "-A")
 			baseDropGit(t, src, "commit", "-m", "split base line across both paths")
 		}
+	case "blame_reattribute_edit", "blame_reattribute_delete":
+		// The feature side adds a block with the same closing braces and blank
+		// lines, so the merge conflicts; keeping both blocks leaves every base
+		// text in place, but blame at the merge credits some of them to the
+		// feature commit. A regular commit after the merge then edits (or
+		// deletes) one base line: the merge lost nothing, so neither is a drop
+		// (hk 7904).
+		write("start\ncase x\n}\n\n}\nend\n")
+		baseDropGit(t, src, "commit", "-am", "feature adds a matching block")
+		cmd := exec.Command("git", "-C", src, "merge", "main", "-m", "merge keeps both blocks")
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected merge conflict, got success: %s", out)
+		}
+		write("start\ncase x\n}\n\n}\nx\n}\n\n}\nend\n")
+		baseDropGit(t, src, "add", "tracked.txt")
+		baseDropGit(t, src, "commit", "-m", "resolve merge by keeping both blocks")
+		if mode == "blame_reattribute_edit" {
+			write("start\ncase x\n}\n\n}\nx edited\n}\n\n}\nend\n")
+			baseDropGit(t, src, "commit", "-am", "edit one base line after the merge")
+		} else {
+			write("start\ncase x\n}\n\n}\n}\n\n}\nend\n")
+			baseDropGit(t, src, "commit", "-am", "delete one base line after the merge")
+		}
 	case "no_merge":
 		write("branch edit\n")
 		baseDropGit(t, src, "commit", "-am", "edit pre-fork line")
@@ -311,6 +342,14 @@ func TestGateBaseChangeDropped(t *testing.T) {
 		{mode: "rename_merge_into_dir_carried", want: ""},
 		// The same move, and the head does not carry the line: a drop.
 		{mode: "rename_merge_into_dir_drop", want: "base_change_dropped:1"},
+		// The shiftgate #25 shape: the merge keeps every text the base commit
+		// added, but blame reattributes some of them to the PR side. A regular
+		// commit after the merge edits one base line: the merge lost nothing,
+		// so it is not a drop (hk 7904).
+		{mode: "blame_reattribute_edit", want: ""},
+		// The same merge, and a regular commit after it deletes one base line.
+		// The regular commit is not attributed to the merge (hk 7904).
+		{mode: "blame_reattribute_delete", want: ""},
 		{mode: "no_merge", want: ""},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {

@@ -121,14 +121,19 @@ func (s *Service) localDiff(ctx context.Context, r config.Repo, pr github.Pull) 
 }
 
 // baseChangesDropped checks each first-parent merge's own result. A base commit
-// counts when a merge lost a line it added: the merge's second parent has the
-// line and the merge tree does not. A lost base line is a drop unless the PR
-// head carries it verbatim, count-aware per path, looked up under the path the
-// file has at head (following the merge's rename and any rename up to head).
-// An edit kept from a merge resolution is a drop; intentional edits belong in a
-// regular commit after the merge (hk 7021, hk 7032). A lost line the current
-// base no longer carries is not a drop: the base rewrote or deleted it on its
-// own, so the PR did not lose it (hk 7636). The verdict is cached for an
+// counts when a merge lost a line text it added. Blame at the second parent
+// says which lines the commit owns; presence is then measured by text only: the
+// merge's tree must hold, for each such text, as many copies more than the
+// merge's first parent holds as the commit added. Blame at the merge does not
+// decide presence, so text a merge kept but blame reattributed is not lost
+// (hk 7904). A lost base text is a drop unless the PR head carries it verbatim,
+// count-aware per path, looked up under the path the file has at head
+// (following the merge's rename and any rename up to head). A base text the
+// merge itself dropped in a resolution is a drop; an intentional edit to a line
+// the merge kept belongs in a regular commit after the merge, which the
+// per-merge check does not attribute (hk 7021, hk 7032). A lost text the
+// current base no longer carries is not a drop: the base rewrote or deleted it
+// on its own, so the PR did not lose it (hk 7636). The verdict is cached for an
 // unchanged base/head pair.
 func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr github.Pull) ([]string, error) {
 	root := config.Expand(r.Root)
@@ -191,10 +196,11 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 		return nil, &baseDropUnverified{cause: "history_limit", err: fmt.Errorf("PR has more than %d first-parent merges", baseDropMergeLimit)}
 	}
 	affected := map[string]bool{}
-	// dropCandidates are base lines a merge lost: its second parent had them and
-	// its tree does not. Each is settled against the PR head below.
+	// dropCandidates are base texts a merge lost: its second parent had them
+	// and its tree does not, count-aware by text. Each is settled against the
+	// PR head below.
 	var dropCandidates []dropCandidate
-	candidateSeen := map[dropCandidate]bool{}
+	candidateSeen := map[dropCandidateKey]bool{}
 	commitsSeen := map[string]bool{}
 	lineCount := 0
 	blames := map[string][]blameLine{}
@@ -263,7 +269,17 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 				if err != nil {
 					return nil, fmt.Errorf("read second-parent line origins for %s: %w", path, err)
 				}
-				atSecondParent := countOrigin(secondParentLines, commit)
+				// baseTexts counts, by text, the lines the base commit owns at
+				// the second parent. Presence at the merge is measured against
+				// these texts, not against blame there (hk 7904).
+				baseTexts := map[string]int{}
+				atSecondParent := 0
+				for _, line := range secondParentLines {
+					if line.origin == commit {
+						baseTexts[line.text]++
+						atSecondParent++
+					}
+				}
 				lineCount += atSecondParent
 				if lineCount > baseDropLineLimit {
 					return nil, &baseDropUnverified{cause: "history_limit", err: fmt.Errorf("base history exceeds %d added lines", baseDropLineLimit)}
@@ -277,9 +293,36 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 				}
 				mergeLines, err := fileBlame(git, merge, mergePath, blames)
 				if err != nil {
-					return nil, fmt.Errorf("read merge line origins for %s: %w", mergePath, err)
+					return nil, fmt.Errorf("read merge line texts for %s: %w", mergePath, err)
 				}
-				if countOrigin(mergeLines, commit) < atSecondParent {
+				mergeTexts := map[string]int{}
+				for _, line := range mergeLines {
+					mergeTexts[line.text]++
+				}
+				// The merge carries a text when it holds as many copies more
+				// than its first parent does as the base commit added:
+				// count-aware by text, the copies the merge took from the base
+				// side. Blame at the merge is not consulted, so a line the
+				// merge kept but blame reattributed is not lost (hk 7904).
+				// Comparing counts with the first parent keeps an added
+				// duplicate of a pre-existing text visible when the merge
+				// kept only the older copy.
+				firstParentLines, err := fileBlame(git, parents[1], mergePath, blames)
+				if err != nil {
+					return nil, fmt.Errorf("read first-parent line texts for %s: %w", mergePath, err)
+				}
+				firstParentTexts := map[string]int{}
+				for _, line := range firstParentLines {
+					firstParentTexts[line.text]++
+				}
+				var lost []string
+				for text, n := range baseTexts {
+					if mergeTexts[text]-firstParentTexts[text] < n {
+						lost = append(lost, text)
+					}
+				}
+				if len(lost) > 0 {
+					slices.Sort(lost)
 					if headRenames == nil {
 						renamesToHead, err := git("diff-tree", "--find-renames", "--no-commit-id", "--name-status", "-z", "-r", merge, pr.Head.SHA)
 						if err != nil {
@@ -302,20 +345,24 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 					if renamed, ok := baseRenames[mergePath]; ok {
 						basePath = renamed
 					}
-					key := dropCandidate{commit: commit, base: parents[2], path: path, headPath: headPath, basePath: basePath}
+					key := dropCandidateKey{commit: commit, base: parents[2], path: path, headPath: headPath, basePath: basePath}
 					if !candidateSeen[key] {
 						candidateSeen[key] = true
-						dropCandidates = append(dropCandidates, key)
+						dropCandidates = append(dropCandidates, dropCandidate{
+							dropCandidateKey: key,
+							lost:             lost,
+						})
 					}
 				}
 			}
 		}
 	}
-	// A base line a merge lost is dropped unless the PR head carries it
+	// A base text a merge lost is dropped unless the PR head carries it
 	// verbatim. The check is count-aware per path: a text the head holds as
-	// many times as the base side does is carried. An intentional edit of a
-	// base line is therefore a drop; it has to be made in a regular commit
-	// after the merge, which the per-merge check does not attribute (hk 7021).
+	// many times as the base side does is carried. Only the texts the merge
+	// itself no longer carried are settled, so an edit in a regular commit
+	// after a merge that kept every base text is never attributed (hk 7021,
+	// hk 7904).
 	for _, c := range dropCandidates {
 		baseLines, err := fileBlame(git, c.base, c.path, blames)
 		if err != nil {
@@ -345,15 +392,15 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 		for _, line := range headOriginalLines {
 			headOriginalAll[line.text]++
 		}
-		// The current base is read only for a line that would be a drop, so a
-		// base that never moved past the line costs no extra blame. The PR is
+		// The current base is read only for a text that would be a drop, so a
+		// base that never moved past it costs no extra blame. The PR is
 		// blamed for a copy only when the current base still holds more copies
 		// than the head does: a head that already carries every copy the base
 		// holds lost nothing the base still has (hk 7636).
 		var currentAll map[string]int
-		for _, line := range baseLines {
-			carried := max(headAll[line.text], headOriginalAll[line.text])
-			if line.origin != c.commit || baseAll[line.text] <= carried {
+		for _, text := range c.lost {
+			carried := max(headAll[text], headOriginalAll[text])
+			if baseAll[text] <= carried {
 				continue
 			}
 			if currentAll == nil {
@@ -362,7 +409,7 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 					return nil, err
 				}
 			}
-			if currentAll[line.text] <= carried {
+			if currentAll[text] <= carried {
 				continue
 			}
 			affected[c.commit] = true
@@ -459,18 +506,23 @@ func renamedPaths(status string) map[string]string {
 	return result
 }
 
-// dropCandidate is a base commit's lines that a merge lost: the base side
-// (a merge's second parent) carries them at path and the merge does not. The
-// head's copy of them lives at headPath, which equals path unless a rename
-// moved the file; a copy at path itself, if the head still has that path,
-// also carries them. basePath is the file's path at the current base, and the
-// base's copy of them lives there, as headPath does at head.
-type dropCandidate struct {
+// dropCandidateKey identifies a base commit's file that a merge lost text
+// from. base is the merge's second parent and path the file's path there; the
+// head's copy lives at headPath, which equals path unless a rename moved the
+// file. basePath is the file's path at the current base.
+type dropCandidateKey struct {
 	commit   string
 	base     string
 	path     string
 	headPath string
 	basePath string
+}
+
+// dropCandidate is a lost file with the base texts the merge no longer
+// carries, count-aware. Only these texts are settled against the head.
+type dropCandidate struct {
+	dropCandidateKey
+	lost []string
 }
 
 // currentBaseCounts counts the line texts the current base holds for a
@@ -557,16 +609,6 @@ func fileBlame(git func(...string) (string, error), revision, path string, cache
 	}
 	cache[key] = lines
 	return lines, nil
-}
-
-func countOrigin(lines []blameLine, origin string) int {
-	n := 0
-	for _, line := range lines {
-		if line.origin == origin {
-			n++
-		}
-	}
-	return n
 }
 
 // boundDiff applies reviewDiffBudget to a GitHub API patch. A patch within the
