@@ -49,6 +49,7 @@ Usage: mergewake <command> [flags]
   ci-policy  Check that each configured repo follows the fleet main-CI default (read-only)
   pr-status  Print a PR's last-pass merge-gate snapshot from local state, with no GitHub call unless --fresh
   round-rule-stats  Count round-ladder calls per ISO week from local decisions (read-only)
+  round-reach-stats Count reviewed PRs reaching rounds 3, 5 and 7 by week and segment
   status     Read the daemon's loop status (status --daemon)
 
 All commands accept --help. Acting commands accept --dry-run.
@@ -74,6 +75,7 @@ var ownFlagCommands = map[string]func(context.Context, []string, io.Writer, io.W
 	"archive-jobs":     runArchiveJobs,
 	"pr-status":        runPRStatus,
 	"round-rule-stats": runRoundRuleStats,
+	"round-reach-stats": runRoundReachStats,
 	"ci-policy":        runCIPolicy,
 	"server":           runServerStore,
 	"liveness":         runLivenessCLI,
