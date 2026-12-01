@@ -39,11 +39,11 @@ func runRoundRuleStats(ctx context.Context, args []string, out, stderr io.Writer
 	}
 	from, e := parseRoundRuleStatsTime("--since", *since)
 	if e != nil {
-		return e
+		return fmt.Errorf("%v; %s", e, roundRuleStatsUsage)
 	}
 	to, e := parseRoundRuleStatsTime("--until", *until)
 	if e != nil {
-		return e
+		return fmt.Errorf("%v; %s", e, roundRuleStatsUsage)
 	}
 	if !from.IsZero() && !to.IsZero() && !to.After(from) {
 		return errors.New("--until must be after --since; " + roundRuleStatsUsage)
@@ -77,7 +77,7 @@ func parseRoundRuleStatsTime(flagName, value string) (time.Time, error) {
 	if t, e := time.Parse(time.RFC3339, value); e == nil {
 		return t, nil
 	}
-	return time.Time{}, fmt.Errorf("%s must be a YYYY-MM-DD date or RFC 3339 instant; %s", flagName, roundRuleStatsUsage)
+	return time.Time{}, fmt.Errorf("%s must be a YYYY-MM-DD date or RFC 3339 instant", flagName)
 }
 
 func printRoundRuleStats(res pipeline.RoundRuleStatsResult, asJSON bool, out, stderr io.Writer) error {

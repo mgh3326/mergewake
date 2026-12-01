@@ -390,6 +390,21 @@ func (c *Client) Pull(ctx context.Context, repo string, n int) (Pull, error) {
 	})
 }
 
+// PullMetadata reads pull-request fields without resolving its merge commit.
+// Reports that only need metadata should not pay for Pull's extra GraphQL read.
+func (c *Client) PullMetadata(ctx context.Context, repo string, n int) (Pull, error) {
+	return memoized(ctx, c, memoKey{client: c, repo: repo, kind: "pull-metadata", id: strconv.Itoa(n)}, func() (Pull, error) {
+		if p, ok := c.storedPull(ctx, repo, n); ok {
+			return p, nil
+		}
+		var p Pull
+		if e := c.json(ctx, "GET", fmt.Sprintf("%s/pulls/%d", base(repo), n), nil, &p); e != nil {
+			return p, e
+		}
+		return p, nil
+	})
+}
+
 // PullReviewActivity returns the submission timestamps of every review on a PR.
 func (c *Client) PullReviewActivity(ctx context.Context, repo string, n int) ([]time.Time, error) {
 	reviews, err := list[Review](ctx, c, fmt.Sprintf("%s/pulls/%d/reviews", base(repo), n))
