@@ -1,0 +1,280 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/fsutil"
+	"github.com/mgh3326/mergewake/internal/github"
+)
+
+func releaseWakeSetup(t *testing.T, release github.Release, status string) (*Service, *fakeGH, *fakeNotifier, config.Repo, *time.Time) {
+	t.Helper()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	g := &fakeGH{latestRelease: release, releaseCommitSHA: shaA, releaseStatuses: []github.CommitStatus{{Context: "deploy-ok", State: status}}, messages: map[string]string{}}
+	n := &fakeNotifier{}
+	r := config.Repo{Name: "example/project", ReleaseWake: &config.RepoReleaseWake{RequireStatus: []string{"deploy-ok"}}}
+	s := &Service{Config: config.Config{StateDir: t.TempDir()}, GH: g, Notifier: n, Out: io.Discard, Now: func() time.Time { return now }}
+	return s, g, n, r, &now
+}
+
+func release(tag string, draft, prerelease bool) github.Release {
+	return github.Release{TagName: tag, Draft: draft, Prerelease: prerelease, PublishedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), HTMLURL: "https://github.com/example/project/releases/tag/" + tag}
+}
+
+func setAnnounced(t *testing.T, s *Service, r config.Repo, tag string) {
+	t.Helper()
+	if err := fsutil.WriteJSON(filepath.Join(s.state(r.Name), "release-wake.json"), releaseWakeState{LastAnnouncedTag: tag}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReleaseWakeAnnouncesNewLatestOnceAndSurvivesRestart(t *testing.T) {
+	s, g, n, r, now := releaseWakeSetup(t, release("v1.0.0", false, false), "success")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("bootstrap emitted: %+v", n.events)
+	}
+	g.latestRelease = release("v1.0.1", false, false)
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 1 {
+		t.Fatalf("events: %+v", n.events)
+	}
+	event := n.events[0]
+	if event.ID != "mergewake-deployable-example-project-v1.0.1" || event.Lane != r.Lane || event.Type != "order" || event.Priority != "normal" {
+		t.Fatalf("event metadata: %+v", event)
+	}
+	want := "[mergewake] DEPLOYABLE example/project v1.0.1 (aaaaaaa) | deploy-ok=success | release https://github.com/example/project/releases/tag/v1.0.1"
+	if event.Text != want {
+		t.Fatalf("text = %q, want %q", event.Text, want)
+	}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Service{Config: s.Config, GH: g, Notifier: n, Out: io.Discard, Now: func() time.Time { return *now }}
+	*now = now.Add(2 * time.Minute)
+	if err := restarted.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 1 {
+		t.Fatalf("repeat or restart emitted: %+v", n.events)
+	}
+	rows := auditRows(t, s, r, "release-wake")
+	if len(rows) != 1 {
+		t.Fatalf("audit rows: %v", rows)
+	}
+}
+
+func TestReleaseWakeWaitsForPendingStatus(t *testing.T) {
+	s, g, n, r, now := releaseWakeSetup(t, release("v1.0.0", false, false), "success")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	setAnnounced(t, s, r, "v1.0.0")
+	g.latestRelease = release("v1.0.1", false, false)
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "pending"}}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("pending emitted: %+v", n.events)
+	}
+	*now = now.Add(4 * time.Minute)
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "success"}}
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 || g.releaseStatusCalls != 2 {
+		t.Fatalf("status re-read before five minutes: calls=%d events=%+v", g.releaseStatusCalls, n.events)
+	}
+	*now = now.Add(time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("green candidate emitted before a fresh latest-release read: %+v", n.events)
+	}
+	*now = now.Add(time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 1 {
+		t.Fatalf("success did not emit: %+v", n.events)
+	}
+}
+
+func TestReleaseWakeSkipsCandidateSupersededBeforeItQualifies(t *testing.T) {
+	s, g, n, r, now := releaseWakeSetup(t, release("v1.0.0", false, false), "success")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	setAnnounced(t, s, r, "v1.0.0")
+	g.latestRelease = release("v1.0.1", false, false)
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "pending"}}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Minute)
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "success"}}
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("candidate qualified without latest refresh: %+v", n.events)
+	}
+	*now = now.Add(time.Minute)
+	g.latestRelease = release("v1.0.2", false, false)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 1 || !strings.Contains(n.events[0].Text, " v1.0.2 ") {
+		t.Fatalf("superseded candidate was announced: %+v", n.events)
+	}
+}
+
+func TestReleaseWakeRequiresEveryConfiguredStatus(t *testing.T) {
+	s, g, n, r, now := releaseWakeSetup(t, release("v1.0.0", false, false), "success")
+	r.ReleaseWake.RequireStatus = []string{"deploy-ok", "signed"}
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "success"}, {Context: "signed", State: "pending"}}
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("incomplete required statuses emitted: %+v", n.events)
+	}
+	setAnnounced(t, s, r, "v1.0.0")
+	g.latestRelease = release("v1.0.1", false, false)
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 0 {
+		t.Fatalf("pending context emitted: %+v", n.events)
+	}
+	*now = now.Add(5 * time.Minute)
+	g.releaseStatuses = []github.CommitStatus{{Context: "deploy-ok", State: "success"}, {Context: "signed", State: "success"}}
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 1 || n.events[0].Text != "[mergewake] DEPLOYABLE example/project v1.0.1 (aaaaaaa) | deploy-ok=success, signed=success | release https://github.com/example/project/releases/tag/v1.0.1" {
+		t.Fatalf("event=%+v", n.events)
+	}
+}
+
+func TestReleaseWakeSkipsDraftPrereleaseAndOlderTag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		release github.Release
+	}{
+		{"draft", release("v1.2.1", true, false)},
+		{"prerelease", release("v1.2.2", false, true)},
+		{"equal", release("v1.2.0", false, false)},
+		{"older", release("v1.1.9", false, false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, n, r, now := releaseWakeSetup(t, tc.release, "success")
+			setAnnounced(t, s, r, "v1.2.0")
+			if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if n.count != 0 {
+				t.Fatalf("events: %+v", n.events)
+			}
+			*now = now.Add(2 * time.Minute)
+			if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if n.count != 0 {
+				t.Fatalf("events: %+v", n.events)
+			}
+		})
+	}
+}
+
+func TestReleaseWakeRetriesEmitWithoutAdvancingState(t *testing.T) {
+	s, g, n, r, now := releaseWakeSetup(t, release("v1.0.0", false, false), "success")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	g.latestRelease = release("v1.0.1", false, false)
+	setAnnounced(t, s, r, "v1.0.0")
+	n.err = errors.New("emit failed")
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err == nil {
+		t.Fatal("failed emit returned nil")
+	}
+	var state releaseWakeState
+	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil || state.LastAnnouncedTag != "v1.0.0" {
+		t.Fatalf("state after failed emit = %+v, %v", state, err)
+	}
+	n.err = nil
+	*now = now.Add(2 * time.Minute)
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 1 || n.events[0].ID != "mergewake-deployable-example-project-v1.0.1" {
+		t.Fatalf("retry event: %+v", n.events)
+	}
+	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil || state.LastAnnouncedTag != "v1.0.1" {
+		t.Fatalf("state after successful emit = %+v, %v", state, err)
+	}
+}
+
+func TestReleaseWakeBootstrapRecordsWithoutEmitting(t *testing.T) {
+	s, _, n, r, _ := releaseWakeSetup(t, release("v2.3.4", false, false), "success")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var state releaseWakeState
+	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil || state.LastAnnouncedTag != "v2.3.4" {
+		t.Fatalf("bootstrap state = %+v, %v", state, err)
+	}
+	if n.count != 0 {
+		t.Fatalf("bootstrap emitted: %+v", n.events)
+	}
+}
+
+func TestReleaseWakeShadowAndDryRunDoNotEmitOrPersist(t *testing.T) {
+	for _, opts := range []Options{{Shadow: true}, {DryRun: true}} {
+		s, _, n, r, _ := releaseWakeSetup(t, release("v1.0.1", false, false), "success")
+		if err := s.ReleaseWakePass(context.Background(), r, opts); err != nil {
+			t.Fatal(err)
+		}
+		if n.count != 0 {
+			t.Fatalf("options %+v emitted: %+v", opts, n.events)
+		}
+		if _, err := os.Stat(filepath.Join(s.state(r.Name), "release-wake.json")); !os.IsNotExist(err) {
+			t.Fatalf("options %+v persisted state: %v", opts, err)
+		}
+	}
+}
+
+func TestReleaseWakeStatusTextKeepsRequiredOrder(t *testing.T) {
+	got := releaseStatusesText(map[string]string{"z": "success", "a": "success"}, []string{"z", "a"})
+	if strings.Join(strings.Fields(got), " ") != "z=success, a=success" {
+		t.Fatalf("status text %q", got)
+	}
+}

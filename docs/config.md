@@ -44,9 +44,29 @@ host, model IDs, commands, and task ID are placeholders. None is a discovery rul
 | `root` | Empty | Local checkout of the repository. Review builds its local diff and detached PR-head worktrees from it, so a repository that is reviewed needs one. Leading `~/` expands. |
 | `task` | Empty | Optional fallback numeric handoffkeep task ID when the originating PR has no `Mergewake-Task` trailer. |
 | `lane` | Empty | The repo's design-session (owner) lane: receives this repo's PR events when neither the task trailer nor a `Mergewake-Notify-Lane` trailer names one, and the human-judgment notices and holds (review failures, lost review results, review blocks, aged check failures, and out-of-scope or unacknowledged findings handed to the owner). Empty falls back to the desk (`notifier.fallback_lane`, else `notifier.lane`). |
+| `release_wake` | Off | Interim release wake for the repo's design lane; see [Release wake (interim)](#release-wake-interim). |
  | `hk_task_events` | `true` | With the `handoffkeep` sink, post a task event to hk's `POST /v1/task-events` for each PR with a `Mergewake-Task` trailer: `mergewake.pr` when an open, ready PR is first observed, `mergewake.review` when a review run claims a pass, `mergewake.merge` after mergewake's own merge, and `mergewake.revert` when a watch revert PR is merged (a revert merged more than seven days before mergewake first sees it is not posted). Dry runs and shadow mode post nothing. A failed post never fails the action; each post is an `hk-task-event` row in `decisions.jsonl`. Set `false` for a repo whose hk predates the endpoint (handoffkeep#136). |
 | `review.checkout_exclude` | Empty | Sparse reviewer checkout (hk 5099): git non-cone patterns excluded from a spec-placed reviewer's node worktree, relative to the repo root, without a leading `!`, `/` or `-`. Empty, the default, means today's full checkout. At most 64 patterns, each at most 4096 bytes, with no `..`, NUL or newline and no leading `-` (argv safety); invalid config fails at load. A PR path that would read as a flag (leading `-` or a control character) takes the full checkout for that spawn. A non-empty list adds one `--checkout-exclude` per pattern and one `--checkout-include` per PR-changed path (added, modified or renamed; deleted files excluded; at most 500 paths). More than 500 changed paths takes the full checkout and writes a `reviewer-checkout-sparse-skipped` audit row. An older hub or CLI that refuses the new flags falls back to a full spec spawn for 10 minutes (`reviewer-checkout-sparse-refused` row); a node with git older than 2.37 falls back to a full checkout with `checkout_mode=full`. The spawn answer and job record carry `checkout_mode=sparse\|full`, recorded on the `reviewer-spawn` audit row when present. The reviewer brief names the patterns and tells the reviewer to run `git sparse-checkout list` (or check `core.sparseCheckout`); absent files under those patterns are not findings, read one with `git show HEAD:<path>`. |
 | `reap.regenerable` | Empty | Per-repository additions to `reap.regenerable`, validated with the same rule (a trailing `/` is an explicit directory approval, matching a wholly ignored directory of that name at any depth). Additive to the global list and used only for this repo's passes, so panewire alone can approve its `.local/` test state dir without exposing other repos. Empty, the default, means the global list. |
+
+### Release wake (interim)
+
+Set `repos[].release_wake.require_status` to a non-empty list of commit status
+contexts, and optionally set `repos[].release_wake.lane` (otherwise
+`repos[].lane` receives the event). The latest GitHub release qualifies when it
+is published, is neither a draft nor a prerelease, has a `vX.Y.Z` tag newer
+than the last announced tag, and every required status on that tag's commit is
+`success`. Mergewake sends one `order` event at normal priority with the tag,
+commit, statuses, and release URL; a pending status is checked again after five
+minutes. The first qualifying release seeds state without an event. This
+interim key and behavior are removed when the repo moves to shiftgate; delete
+`release_wake` from the host config then.
+
+```yaml
+- name: owner/repo
+  release_wake:
+    require_status: [deploy-ok]
+```
 
 ### `hosts[]`
 
