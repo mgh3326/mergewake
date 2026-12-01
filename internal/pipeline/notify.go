@@ -934,7 +934,7 @@ func authorAction(summary string) bool {
 		if reason == "conflict" || strings.HasPrefix(reason, "review_missing (") {
 			return true
 		}
-		for _, prefix := range []string{"blocking_findings:", "finding_outside_diff:", "triage_unanswered:", "check_failed:", "check_cancelled:", "check_absent:", "base_change_dropped:"} {
+		for _, prefix := range []string{"blocking_findings:", "fix_unverifiable:", "finding_outside_diff:", "triage_unanswered:", "check_failed:", "check_cancelled:", "check_absent:", "base_change_dropped:"} {
 			if strings.HasPrefix(reason, prefix) {
 				return true
 			}
@@ -964,7 +964,14 @@ func holdingNotice(v gateVerdict, head string, room int) string {
 	if v.PassClean {
 		tail += fmt.Sprintf(" | latest review pass on %s posted no holding finding; the threads above hold from earlier passes", head[:7])
 	}
-	budget := room - len(tail) - holdReserve
+	// Each thread whose posted head left the PR gets one note, after the list.
+	var notes string
+	for _, h := range v.Holds {
+		if h.Gone {
+			notes += " | " + unverifiableNote(h)
+		}
+	}
+	budget := room - len(tail) - len(notes) - holdReserve
 	if budget < 0 {
 		return ""
 	}
@@ -998,7 +1005,21 @@ func holdingNotice(v gateVerdict, head string, room int) string {
 	if rest := len(v.Holds) - len(items); rest > 0 {
 		more = fmt.Sprintf("; and %d more", rest)
 	}
-	return fmt.Sprintf("holding threads (%d): %s%s", len(v.Holds), strings.Join(items, "; "), more) + tail
+	return fmt.Sprintf("holding threads (%d): %s%s", len(v.Holds), strings.Join(items, "; "), more) + notes + tail
+}
+
+// unverifiableNote names a holding thread whose posted head left the PR: a
+// fixed line cannot be checked against that head, so the author dismisses it.
+func unverifiableNote(h holdingThread) string {
+	ref := h.Ref
+	if h.Discussion != "" {
+		ref = "r" + h.Discussion
+	}
+	sha := h.Posted
+	if len(sha) > 7 {
+		sha = sha[:7]
+	}
+	return fmt.Sprintf("%s: the head it was posted on (%s) is no longer in this PR's history (rebase?), so a fixed line cannot be verified; answer with dismiss and evidence", ref, sha)
 }
 
 // replyLine is the first line of a reply, cut to 80 runes.

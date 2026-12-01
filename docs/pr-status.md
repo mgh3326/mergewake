@@ -23,7 +23,7 @@ fields under `state` `merged` or `closed`.
 | `checks` | Each required check and its state: `green`, `red`, `pending`, `cancelled`, `skipped`. |
 | `review` | `passes` (pass, lens, family) bound to the head, `done` marker, and `inherited_from` when the passes came from an earlier head with the same patch. |
 | `threads` | `blocking` (holds the gate), `other` (triage and advisory), `unresolved` (all unresolved threads; absent when the gate stopped before reading them). |
-| `findings` | Each unresolved thread: `id`, `location` (`path:line`), `severity`, `blocking`, `summary` (first line, at most 200 characters), `url`, `author_replied`. At most 50 are listed; `threads.unresolved` is the total. |
+| `findings` | Each unresolved thread: `id`, `location` (`path:line`), `severity`, `blocking`, `summary` (first line, at most 200 characters), `url`, `author_replied`, and `fix_unverifiable: true` when the finding blocks and its posted head has left the PR, so a fixed line cannot clear it (the text output prints `fix_unverifiable:r<id> <location>` for each). At most 50 are listed; `threads.unresolved` is the total. |
 | `base_fresh`, `base_behind` | Whether the base is an ancestor of the head (absent while the gate stopped earlier), and whether it is not while GitHub still merges the PR. |
 | `observed_at` | When the gate decided. |
 | `fresh`, `fresh_at` | The last fresh read and its time; both `null` until one happened. |

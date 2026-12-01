@@ -81,6 +81,15 @@ func printPRStatus(ctx context.Context, stateDir, repo string, n int, fresh prst
 	_, e = fmt.Fprintf(out, "%s#%d %s head=%s observed=%s source=%s\nreasons: %s\nchecks: %s\nreview: %d pass(es), done=%t\nthreads: %d blocking, %d other\ndispositions_refused:%d\nfindings: %d open\n",
 		resp.Repo, resp.PR, resp.State, resp.Head, resp.ObservedAt.Format(time.RFC3339), resp.Source,
 		orNone(resp.Reasons), orNone(checks), len(resp.Review.Passes), resp.Review.Done, resp.Threads.Blocking, resp.Threads.Other, resp.DispositionsRefused, len(resp.Findings))
+	for _, f := range resp.Findings {
+		if e == nil && f.FixUnverifiable {
+			ref := f.ID
+			if id := f.DiscussionID(); id != "" {
+				ref = "r" + id
+			}
+			_, e = fmt.Fprintf(out, "fix_unverifiable:%s %s\n", ref, f.Location)
+		}
+	}
 	if e == nil && resp.Fresh != nil {
 		f := resp.Fresh
 		_, e = fmt.Fprintf(out, "fresh_at=%s head=%s checks=%s unresolved=%d mergeable=%s/%s\n", resp.FreshAt.Format(time.RFC3339), f.Head, f.ChecksRollup, f.UnresolvedThreads, f.Mergeable, f.MergeState)
