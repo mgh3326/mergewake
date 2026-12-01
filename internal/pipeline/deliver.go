@@ -215,6 +215,11 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 		// here can have landed.
 		ladderLanded = ladderCall && st.LadderLanded
 	}
+	ladderHolding, holdErr := s.holdLadderFindings(r, pr, o, &st, ladderRound, len(inScope))
+	followErr = errors.Join(followErr, holdErr)
+	if ladderHolding {
+		inScope = nil
+	}
 	if len(inScope)+len(outScope) > 0 {
 		route, e := s.findingsRoute(ctx, r, pr)
 		if e != nil {

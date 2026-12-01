@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -28,6 +30,11 @@ func (s *Service) recordStatus(r config.Repo, pr github.Pull, v gateVerdict, sta
 		BaseBehind:          v.Review.BaseBehind,
 		DispositionsRefused: v.Status.DispositionsRefused,
 		ObservedAt:          s.now().UTC(),
+	}
+	st := s.loadRoundRuleState(r.Name, pr.Number)
+	if count := st.LadderHeldFindings[pr.Head.SHA]; count > 0 && st.ladderOwedNow() && !st.LadderHoldExpired &&
+		snap.ObservedAt.Sub(st.ladderOwedAt()) < ladderHoldBound {
+		snap.Reasons = append(snap.Reasons, fmt.Sprintf("%s findings_held:%d", strings.TrimPrefix(ladderHoldClause(st), "; "), count))
 	}
 	if s.writeStatus(r, snap) {
 		// The decision covers any re-evaluation requested before the pass began.

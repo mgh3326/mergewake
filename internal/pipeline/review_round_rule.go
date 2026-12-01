@@ -32,6 +32,8 @@ var errRoundHoldState = errors.New("round hold state persistence failed")
 // ends it.
 const ladderPendingBound = 2 * time.Hour
 
+const ladderHoldBound = 20 * time.Minute
+
 // ladderHubRefusalCodes are the rc 2 codes panewire's hub always relays to the
 // owner lane itself (panewire@2b1e4bfe hub_escalate_author.go), so mergewake
 // sends no second notice for them. Codes the hub can also return with no owner
@@ -236,7 +238,11 @@ type roundRuleState struct {
 	// names it.
 	LadderOwed      bool      `json:"ladder_owed,omitempty"`
 	LadderOwedSince time.Time `json:"ladder_owed_since,omitzero"`
-	// LadderBusy is set when an older hub answered pane_busy. The owed step is
+	// LadderHeldFindings records the batch count for each head and dedupes
+	// the hold audit even if the PR returns to a previously reviewed head.
+	LadderHeldFindings map[string]int `json:"ladder_held_findings,omitempty"`
+	LadderHoldExpired  bool           `json:"ladder_hold_expired,omitempty"`
+	// LadderBusy is set when the hub returned a retryable rc 2. The owed step is
 	// then asked again once per new done head, not on every evaluation:
 	// LadderAttemptHead is the head of that answer.
 	LadderBusy        bool   `json:"ladder_busy,omitempty"`
@@ -255,6 +261,7 @@ type roundRuleState struct {
 	LadderEndedNoSuccessor bool   `json:"ladder_ended_no_successor,omitempty"`
 	LadderEndedEventSent   bool   `json:"ladder_ended_event_sent,omitempty"`
 	LadderPaneBusyCalls    int    `json:"ladder_pane_busy_calls,omitempty"`
+	LadderTransientCalls   int    `json:"ladder_transient_calls,omitempty"`
 	LadderRefusalCode      string `json:"ladder_refusal_code,omitempty"`
 	LadderRefusalText      string `json:"ladder_refusal_text,omitempty"`
 	LadderRefusalRound     int    `json:"ladder_refusal_round,omitempty"`
@@ -308,8 +315,56 @@ func (st roundRuleState) ladderOwedNow() bool {
 	return !st.escalated() && (st.LadderOwed || !st.LadderPendingSince.IsZero())
 }
 
+// ladderOwedAt also supports pending state written before LadderOwedSince.
+func (st roundRuleState) ladderOwedAt() time.Time {
+	if st.LadderOwedSince.IsZero() {
+		return st.LadderPendingSince
+	}
+	return st.LadderOwedSince
+}
+
+// holdLadderFindings leaves the batch outside the delivery ledger until the
+// ladder ends or the author has waited long enough.
+func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, st *roundRuleState, round, count int) (bool, error) {
+	if !st.ladderOwedNow() || st.LadderHoldExpired {
+		return false, nil
+	}
+	since := st.ladderOwedAt()
+	head := pr.Head.SHA
+	fields := map[string]any{"pr": pr.Number, "round": round, "owed_since": since}
+	if s.now().Sub(since) >= ladderHoldBound {
+		if count == 0 && len(st.LadderHeldFindings) == 0 {
+			return false, nil
+		}
+		if err := s.audit(r.Name, "ladder-hold-expired", fields, o.DryRun); err != nil || !o.Reporting() {
+			return false, err
+		}
+		st.LadderHoldExpired = true
+		return false, s.saveRoundRuleState(r.Name, pr.Number, *st)
+	}
+
+	previous, recorded := st.LadderHeldFindings[head]
+	if previous == count {
+		return count > 0, nil
+	}
+	if !recorded {
+		fields["head"], fields["findings"] = head, count
+		if err := s.audit(r.Name, "ladder-hold", fields, o.DryRun); err != nil {
+			return true, err
+		}
+	}
+	if o.Reporting() {
+		if st.LadderHeldFindings == nil {
+			st.LadderHeldFindings = make(map[string]int)
+		}
+		st.LadderHeldFindings[head] = count
+		return count > 0, s.saveRoundRuleState(r.Name, pr.Number, *st)
+	}
+	return count > 0, nil
+}
+
 // ladderCallDue reports whether an owed step is asked again on this pass.
-// Pending and deferred answers are asked on every pass; an old hub's pane_busy
+// Pending and deferred answers are asked on every pass. A retryable rc 2
 // waits for a new done head, so each review round asks once.
 func (st roundRuleState) ladderCallDue(head string, done bool) bool {
 	if !st.LadderBusy {
@@ -538,7 +593,7 @@ func (s *Service) escalateAuthorRound3(ctx context.Context, r config.Repo, pr gi
 // a run error keeps the old behaviour: marked escalated and audited as an error.
 // A started step stays owed until one of those outcomes ends it (setEscalated):
 // a pending call is retried by a later evaluation, a deferred one until the
-// hub ends it, and an old hub's pane_busy once per new done head. The whole
+// hub ends it, and a retryable rc 2 once per new done head. The whole
 // step runs under the round-rule state lock, so two evaluations of the same PR
 // cannot call panewire twice. The caller reads st.LadderLanded to learn whether
 // this call escalated the author.
@@ -568,7 +623,10 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 
 	now := s.now().UTC()
 	if st.LadderOwedSince.IsZero() {
-		st.LadderOwedSince = now
+		st.LadderOwedSince = st.ladderOwedAt()
+		if st.LadderOwedSince.IsZero() {
+			st.LadderOwedSince = now
+		}
 	}
 	st.LadderOwed = true
 
@@ -666,24 +724,29 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			}
 		}
 		st.LadderRefusalCode = code
-		if hub && code == "pane_busy" {
-			// An old hub's pane_busy keeps the step owed, with no cap. The hub
-			// relays its own notice, so mergewake sends none; the next call
-			// waits for a new done head.
-			st.LadderPaneBusyCalls++
+		if code == "pane_busy" || code == "staged_expired" || code == "worktree_unreadable" {
+			// The hub relays its own notice. Keep the step owed and wait
+			// for a new done head before calling again.
+			command := "ladder-transient-retry"
+			calls := &st.LadderTransientCalls
+			if code == "pane_busy" {
+				command = "ladder-pane-busy-retry"
+				calls = &st.LadderPaneBusyCalls
+			}
+			(*calls)++
 			st.LadderBusy = true
 			st.LadderAttemptHead = pr.Head.SHA
 			st.LadderOutput = outputStr
 			_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
 			retry := map[string]any{
 				"pr": pr.Number, "round": ladderRound, "rc": 2,
-				"code": code, "calls": st.LadderPaneBusyCalls, "output": outputStr,
+				"code": code, "calls": *calls, "output": outputStr,
 				"head": pr.Head.SHA,
 			}
 			if notified != "" {
 				retry["notified"] = notified
 			}
-			_ = s.audit(r.Name, "ladder-pane-busy-retry", retry, o.DryRun)
+			_ = s.audit(r.Name, command, retry, o.DryRun)
 			return
 		}
 		// The hub's notified field decides whether the owner already has the
@@ -933,11 +996,7 @@ func ladderHoldClause(st roundRuleState) string {
 	case st.LadderLanded:
 		return "; author stepped up"
 	case st.ladderOwedNow():
-		since := st.LadderOwedSince
-		if since.IsZero() {
-			since = st.LadderPendingSince
-		}
-		clause := "; ladder step owed since " + since.UTC().Format(time.RFC3339)
+		clause := "; ladder step owed since " + st.ladderOwedAt().UTC().Format(time.RFC3339)
 		if st.LadderDeferredReason != "" || st.LadderDeferredExpires != "" {
 			clause += fmt.Sprintf(" (deferred: %s, expires %s)", st.LadderDeferredReason, st.LadderDeferredExpires)
 		}
