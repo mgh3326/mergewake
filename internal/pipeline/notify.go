@@ -182,7 +182,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	identity := ""
 	conflicted := false
 	findingsBlocked := len(v.Holds) > 0 || slices.ContainsFunc(v.Reasons, func(reason string) bool {
-		return strings.HasPrefix(reason, "blocking_findings:")
+		return strings.HasPrefix(reason, "blocking_findings:") || strings.HasPrefix(reason, "triage_unanswered:")
 	})
 	if v.State == "blocked" {
 		reasons, waiting := splitInternalWaits(v.Reasons, v.Review.Block)
@@ -284,9 +284,8 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	if identity == "" {
 		identity = summary
 	}
-	holdAuthorFindings := author && findingsBlocked && s.loadRoundRuleState(r.Name, n).ladderHoldActive(s.now())
 	end = notifyStart(ctx, "verdict")
-	lane, via, sent, e := s.verdictEvent(ctx, r, pr, v.State, summary, identity, v.Review.BaseBehind, author, designDispute, holdAuthorFindings, notice)
+	lane, via, sent, e := s.verdictEvent(ctx, r, pr, v.State, summary, identity, v.Review.BaseBehind, author, designDispute, findingsBlocked, notice)
 	end()
 	if e != nil {
 		if !errors.Is(e, errNotifyDelivery) {
@@ -361,11 +360,12 @@ func (s *Service) laneEvent(ctx context.Context, r config.Repo, pr github.Pull, 
 // the reason set with the conflict the text leaves out.
 // notice, when set, renders the BLOCKED notice into the text with the room the
 // rest of the text leaves under findingsLaneText.
-func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pull, state, summary, identity string, baseBehind, author, designDispute, holdAuthorFindings bool, notice func(room int) string) (string, string, bool, error) {
+func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pull, state, summary, identity string, baseBehind, author, designDispute, findingsBlocked bool, notice func(room int) string) (string, string, bool, error) {
 	if state == "merged" {
 		return s.queueMerged(ctx, r, pr, summary)
 	}
 	var lane, via string
+	var resolvedAuthor bool
 	var e error
 	switch {
 	case state == "ready" || state == "merged":
@@ -389,12 +389,7 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 		if err != nil {
 			return "", "", false, err
 		}
-		if holdAuthorFindings && route.author {
-			// Leave the sent key untouched so the first pass after release
-			// can deliver this verdict to the current author.
-			return "", "", false, nil
-		}
-		lane, via = route.lane, route.via
+		lane, via, resolvedAuthor = route.lane, route.via, route.resolvedAuthor
 	default:
 		end := notifyStart(ctx, "lane")
 		lane, via, e = s.notifyLane(ctx, r, pr)
@@ -402,6 +397,19 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 	}
 	if e != nil {
 		return "", "", false, e
+	}
+	if state == "blocked" && findingsBlocked {
+		st := s.loadRoundRuleState(r.Name, pr.Number)
+		ownerDestination := s.knownOwnerDestination(r, lane)
+		holding := st.ladderHoldActive(s.now())
+		if !ownerDestination && holding {
+			// Leave both keys untouched so release can notify the current author.
+			return "", "", false, nil
+		}
+		if ownerDestination && st.ladderHoldStarted() && (!resolvedAuthor || holding) {
+			// Keep the author verdict owed if release precedes the binding.
+			identity += " | ladder owner " + lane
+		}
 	}
 	textFor := func(l, v string) string {
 		shown := l
@@ -1003,6 +1011,11 @@ func (s *Service) ownerLane(r config.Repo) string {
 		desk = s.Config.Notifier.Lane
 	}
 	return desk
+}
+
+// knownOwnerDestination classifies a route without trusting a PR-supplied lane.
+func (s *Service) knownOwnerDestination(r config.Repo, lane string) bool {
+	return lane == s.ownerLane(r) || s.isDeskLane(lane)
 }
 
 // toolLane is the lane that owns mergewake's own automation

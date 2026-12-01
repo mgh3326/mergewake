@@ -55,13 +55,33 @@ func authorScanOf(ctx context.Context) *authorScan {
 
 // invalidateAuthorPanes drops pane data that may predate a successful handoff.
 // The old and successor panes can reside on different hosts.
-func (s *Service) invalidateAuthorPanes(ctx context.Context) {
+func (s *Service) invalidateAuthorPanes(ctx context.Context, predecessor, successor string) {
+	oldHost, newHost := s.authorHostKey(predecessor), s.authorHostKey(successor)
 	hostScanMu.Lock()
-	clear(s.hostScans)
+	if oldHost == "" || newHost == "" {
+		clear(s.hostScans)
+	} else {
+		delete(s.hostScans, oldHost)
+		delete(s.hostScans, newHost)
+	}
 	hostScanMu.Unlock()
 	if memo, ok := ctx.Value(authorScanKey{}).(*atomic.Pointer[authorScan]); ok {
 		memo.Store(&authorScan{})
 	}
+}
+
+// authorHostKey returns the unique scan-cache key for a recorded placement.
+func (s *Service) authorHostKey(placement string) string {
+	var key string
+	for _, h := range s.Config.Hosts {
+		if authorHostNamed(placement, h) {
+			if key != "" {
+				return ""
+			}
+			key = h.Name
+		}
+	}
+	return key
 }
 
 // hostScanSinkKey carries the report of pane-scan failures to a pass that

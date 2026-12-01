@@ -12,6 +12,7 @@ import (
 	"github.com/mgh3326/mergewake/internal/hktest"
 	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/prstatus"
+	"github.com/mgh3326/mergewake/internal/reap"
 )
 
 // holdThread is an unresolved review thread with id, opened by author with body
@@ -334,5 +335,93 @@ func TestNotifyLadderLandingRefreshesBindingInSharedEvaluation(t *testing.T) {
 	}
 	if len(n.events) != 1 {
 		t.Fatalf("fresh evaluation repeated the BLOCKED verdict: %+v", n.events)
+	}
+}
+
+func TestNotifyLadderLandingEvictsOnlyChangedHostScans(t *testing.T) {
+	for _, destination := range []string{"predecessor", "successor"} {
+		t.Run(destination, func(t *testing.T) {
+			s, g, n, sink, run, r := roundRuleSetup(t, 5)
+			fixedClock(s)
+			g.enabled, g.policyExtra, g.findings = true, gradedPolicy, 1
+			g.feedback.Threads = []github.ReviewThread{mwHigh("high", shaA, "https://example.test/pull/7#r1")}
+			run.escalateRC, run.escalateOutput = 124, ladderDeferredPending
+			deliver(t, s, r)
+
+			hk := hktest.New(t)
+			hk.SetTask(2481, `{"id":2481,"refs":{"job_id":"w-7"}}`)
+			s.Sink = ladderBindingSink{jobSink: sink}
+			for _, name := range []string{"predecessor", "successor", "failed", "scanning"} {
+				s.Config.Hosts = append(s.Config.Hosts, reap.Host{Name: name, Machine: name + "-machine"})
+			}
+			makeScan := func(h reap.Host) *hostScanEntry {
+				entry := &hostScanEntry{done: make(chan struct{}), at: s.now(), hs: &reapHost{host: h, failed: h.Name == "failed"}}
+				if h.Name != "scanning" {
+					close(entry.done)
+				}
+				return entry
+			}
+			s.hostScans = make(map[string]*hostScanEntry)
+			for _, h := range s.Config.Hosts {
+				s.hostScans[h.Name] = makeScan(h)
+			}
+			failed, scanning := s.hostScans["failed"], s.hostScans["scanning"]
+			oldScan, untouched := s.hostScans["predecessor"], s.hostScans["successor"]
+			originalScanFunc := authorHostScanFunc
+			t.Cleanup(func() { authorHostScanFunc = originalScanFunc })
+			authorHostScanFunc = func(s *Service, _ context.Context, _ *reap.Hub, h reap.Host) *reapHost {
+				hostScanMu.Lock()
+				defer hostScanMu.Unlock()
+				if s.hostScans[h.Name] == nil {
+					s.hostScans[h.Name] = makeScan(h)
+				}
+				return s.hostScans[h.Name].hs
+			}
+			ctx := WithAuthorScan(integrations.WithTaskMemo(context.Background()))
+			if _, err := s.authorHosts(ctx); !hostScanOnly(err) {
+				t.Fatalf("warm scan missed the cached failure: %v", err)
+			}
+			warm := authorScanOf(ctx)
+			record := sink.recs["w-7"]
+			record.Host = "failed"
+			sink.recs["w-7"] = record
+			if _, err := integrations.JobReadOnce(ctx, sink, "w-7"); err != nil {
+				t.Fatal(err)
+			}
+			record.Host = "predecessor-machine"
+			sink.recs["w-7"] = record
+			sink.recs["next"] = integrations.JobRecord{Host: "failed", Label: "stale-route"}
+			if _, err := integrations.JobReadOnce(ctx, sink, "next"); err != nil {
+				t.Fatal(err)
+			}
+			run.escalateRC, run.escalateOutput = 0, ""
+			s.Runner = ladderLandingRunner{roundRuleRunner: run, rebind: func() {
+				hk.SetTask(2481, `{"id":2481,"refs":{"job_id":"next"}}`)
+				sink.recs["next"] = integrations.JobRecord{Host: destination + "-machine", Label: "new-route"}
+			}}
+			if err := s.DeliverFindings(ctx, r, 7, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if s.hostScans["failed"] != failed || s.hostScans["scanning"] != scanning {
+				t.Errorf("landing evicted a cached failure or an in-flight scan on an unrelated host")
+			}
+			if authorScanOf(ctx) == warm {
+				t.Error("landing kept the evaluation's assembled scan")
+			}
+			if s.hostScans["predecessor"] == oldScan || (destination == "successor" && s.hostScans["successor"] == untouched) {
+				t.Error("landing kept a scan for a changed placement")
+			}
+			if destination == "predecessor" && s.hostScans["successor"] != untouched {
+				t.Error("same-host landing evicted a third placement")
+			}
+			for range 2 {
+				if err := s.NotifyPR(ctx, r, 7, Options{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(n.events) != 1 || n.events[0].Lane != "new-route" || !strings.Contains(n.events[0].Text, "BLOCKED") {
+				t.Fatalf("want one BLOCKED to refreshed successor, got %+v", n.events)
+			}
+		})
 	}
 }

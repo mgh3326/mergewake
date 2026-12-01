@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -180,6 +181,12 @@ const RoundDirective = Round3Directive
 
 var roundHoldReleaseRegex = regexp.MustCompile(`(?i)\bMergewake-Round-Hold:\s*release\b`)
 
+type ladderRefusalNotice struct {
+	ID    string `json:"id"`
+	Text  string `json:"text"`
+	Round int    `json:"round"`
+}
+
 // roundRuleState persists whether consult directive and ladder escalation have run,
 // and whether hold and decision event are active or released.
 type roundRuleState struct {
@@ -267,6 +274,9 @@ type roundRuleState struct {
 	LadderRefusalRound     int    `json:"ladder_refusal_round,omitempty"`
 	LadderRefusalEventSent bool   `json:"ladder_refusal_event_sent,omitempty"`
 
+	// Transient refusals can owe notices across several handoff attempts.
+	LadderTransientNotices []ladderRefusalNotice `json:"ladder_transient_notices,omitempty"`
+
 	// Hold
 	HoldHeld               bool      `json:"hold_held,omitempty"`
 	Round5Held             bool      `json:"round5_held,omitempty"` // legacy alias
@@ -321,6 +331,11 @@ func (st roundRuleState) ladderOwedAt() time.Time {
 		return st.LadderPendingSince
 	}
 	return st.LadderOwedSince
+}
+
+// ladderHoldStarted keeps fallback deliveries distinct after the hold ends.
+func (st roundRuleState) ladderHoldStarted() bool {
+	return !st.ladderOwedAt().IsZero() || st.LadderHoldExpired || len(st.LadderHeldFindings) > 0
 }
 
 func (st roundRuleState) ladderHoldActive(now time.Time) bool {
@@ -380,7 +395,7 @@ func (st roundRuleState) ladderCallDue(head string, done bool) bool {
 // ladderNoticesOwed reports whether an ended or refused step still owes its
 // owner-lane notice.
 func (st roundRuleState) ladderNoticesOwed() bool {
-	return (st.LadderEndedNoSuccessor && !st.LadderEndedEventSent) || st.ladderRefusalOwed()
+	return (st.LadderEndedNoSuccessor && !st.LadderEndedEventSent) || st.ladderRefusalOwed() || len(st.LadderTransientNotices) > 0
 }
 
 func (st *roundRuleState) held() bool {
@@ -588,7 +603,7 @@ func findingsJSON(list []escalateFinding, keep []int, cut int) ([]byte, error) {
 
 // escalateAuthorRound3 executes `panewire escalate-author` for compatibility.
 func (s *Service) escalateAuthorRound3(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, o Options, st *roundRuleState) {
-	s.escalateAuthorLadder(ctx, r, pr, fb, o, 3, st)
+	s.escalateAuthorLadder(ctx, r, pr, fb, o, 3, true, st)
 }
 
 // escalateAuthorLadder executes `panewire escalate-author` for the ladder step
@@ -599,11 +614,11 @@ func (s *Service) escalateAuthorRound3(ctx context.Context, r config.Repo, pr gi
 // a pending call is retried by a later evaluation, a deferred one until the
 // hub ends it, and a retryable rc 2 once per new done head. The whole
 // step runs under the round-rule state lock, so two evaluations of the same PR
-// cannot call panewire twice. The caller reads st.LadderLanded to learn whether
-// this call escalated the author.
-func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, o Options, ladderRound int, st *roundRuleState) {
+// cannot call panewire twice for a transient refusal on the same done head.
+// It returns whether this call landed a successor.
+func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, o Options, ladderRound int, done bool, st *roundRuleState) bool {
 	if o.DryRun {
-		return
+		return false
 	}
 	file := s.roundRuleFile(r.Name, pr.Number)
 	defer lockPath(file)()
@@ -612,17 +627,22 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		if s.Log != nil {
 			s.Log.Warn("round-rule state lock failed", "pr", pr.Number, "error", err)
 		}
-		return
+		return false
 	}
 	defer unlock()
 
 	// The caller's copy may be stale: another evaluation of this PR can
 	// settle between the caller's load and this lock.
 	*st = s.loadRoundRuleState(r.Name, pr.Number)
+	s.sendLadderTransientDecisions(ctx, r, pr, o, st)
 	if st.escalated() {
 		s.sendLadderEndedDecision(ctx, r, pr, o, st)
 		s.sendLadderRefusalDecision(ctx, r, pr, ladderRound, o, st)
-		return
+		return false
+	}
+
+	if !st.ladderCallDue(pr.Head.SHA, done) {
+		return false
 	}
 
 	now := s.now().UTC()
@@ -644,27 +664,30 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			_ = s.audit(r.Name, "ladder-no-job", map[string]any{"pr": pr.Number, "round": ladderRound, "head": pr.Head.SHA, "task": task}, o.DryRun)
 		}
 		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-		return
+		return false
 	}
+
+	jobs := s.Sink.(reapJobs)
+	predecessor, predecessorErr := jobs.Job(ctx, job)
 
 	data, fit, err := buildFindingsFile(fb)
 	if err != nil {
 		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
-		return
+		return false
 	}
 
 	cleanRepo := strings.ReplaceAll(r.Name, "/", "-")
 	tmp, err := os.CreateTemp("", fmt.Sprintf("mw-findings-%s-%d-*.json", cleanRepo, pr.Number))
 	if err != nil {
 		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
-		return
+		return false
 	}
 	defer os.Remove(tmp.Name())
 
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
-		return
+		return false
 	}
 	tmp.Close()
 
@@ -695,7 +718,18 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 
 	if err == nil {
 		integrations.ForgetTaskBinding(ctx, task, job)
-		s.invalidateAuthorPanes(ctx)
+		newHost := ""
+		nextJob, _, bindingErr := jobs.TaskJob(ctx, task)
+		if bindingErr == nil && nextJob != "" {
+			if successor, err := integrations.RefreshJobRead(ctx, jobs, nextJob); err == nil {
+				newHost = successor.Host
+			}
+		}
+		oldHost := ""
+		if predecessorErr == nil {
+			oldHost = predecessor.Host
+		}
+		s.invalidateAuthorPanes(ctx, oldHost, newHost)
 		st.setEscalated(true, now, outputStr)
 		st.LadderLanded = true
 		st.ladderKeptThreads = append([]string(nil), fit.keptRefs...)
@@ -711,7 +745,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		if s.Log != nil {
 			s.Log.Info("escalate-author escalated", "pr", pr.Number, "output", outputStr)
 		}
-		return
+		return true
 	}
 
 	exitCode := escalateExitCode(err)
@@ -731,8 +765,8 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		}
 		st.LadderRefusalCode = code
 		if code == "pane_busy" || code == "staged_expired" || code == "worktree_unreadable" {
-			// The hub relays its own notice. Keep the step owed and wait
-			// for a new done head before calling again.
+			// Keep the step owed and wait for a new done head before
+			// calling again. Notice delivery has its own retry schedule.
 			command := "ladder-transient-retry"
 			calls := &st.LadderTransientCalls
 			if code == "pane_busy" {
@@ -743,7 +777,13 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			st.LadderBusy = true
 			st.LadderAttemptHead = pr.Head.SHA
 			st.LadderOutput = outputStr
-			_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+			if notified == "none" {
+				st.LadderTransientNotices = append(st.LadderTransientNotices, ladderRefusalNotice{
+					ID:   fmt.Sprintf("mergewake-ladder-refusal-%s-%d-%d-%d", r.Name, pr.Number, st.LadderPaneBusyCalls, st.LadderTransientCalls),
+					Text: text, Round: ladderRound,
+				})
+			}
+			saveErr := s.saveRoundRuleState(r.Name, pr.Number, *st)
 			retry := map[string]any{
 				"pr": pr.Number, "round": ladderRound, "rc": 2,
 				"code": code, "calls": *calls, "output": outputStr,
@@ -753,7 +793,14 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 				retry["notified"] = notified
 			}
 			_ = s.audit(r.Name, command, retry, o.DryRun)
-			return
+			if notified == "none" && saveErr == nil {
+				notice := st.LadderTransientNotices[len(st.LadderTransientNotices)-1]
+				if s.emitLadderRefusalDecision(ctx, r, pr, o, notice) {
+					st.LadderTransientNotices = st.LadderTransientNotices[:len(st.LadderTransientNotices)-1]
+					_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+				}
+			}
+			return false
 		}
 		// The hub's notified field decides whether the owner already has the
 		// refusal: owner-lane means the relay was enqueued, none means it was
@@ -819,7 +866,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			if s.Log != nil {
 				s.Log.Info("escalate-author deferred", "pr", pr.Number, "reason", reason, "expires_at", expires)
 			}
-			return
+			return false
 		}
 		st.LadderBusy = false
 		st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
@@ -839,7 +886,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			if s.Log != nil {
 				s.Log.Info("escalate-author pending", "pr", pr.Number, "output", outputStr)
 			}
-			return
+			return false
 		}
 		s.ladderEnded(ctx, r, pr, o, st, now, outputStr, ladderRound, exitCode, fit)
 	case 1:
@@ -860,6 +907,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			s.Log.Warn("escalate-author error", "pr", pr.Number, "error", err, "output", outputStr)
 		}
 	}
+	return false
 }
 
 // sendLadderRefusalDecision tells the owner when CLI preflight prevented the
@@ -868,24 +916,43 @@ func (s *Service) sendLadderRefusalDecision(ctx context.Context, r config.Repo, 
 	if st.LadderRefusalText == "" || st.LadderRefusalEventSent || !o.Reporting() {
 		return
 	}
-	lane := s.designLane(ctx, r, pr)
-	if !config.PanewireLane(lane) {
-		lane = s.deskLane()
-	}
 	round := st.LadderRefusalRound
 	if round == 0 {
 		round = ladderRound
 	}
-	eventID := fmt.Sprintf("mergewake-ladder-refusal-%s-%d-%d", r.Name, pr.Number, round)
-	text := emitSafe(clip(fmt.Sprintf("PR %s#%d round %d: escalate-author was refused before replacing the author: %s", r.Name, pr.Number, round, strings.TrimPrefix(strings.TrimSpace(st.LadderRefusalText), "panewire: ")), findingsLaneText))
-	ctx, cancel := reportContext(ctx)
-	defer cancel()
-	if err := s.Notifier.Notify(ctx, integrations.Event{ID: eventID, Lane: lane, Type: "decision", Text: text}); err != nil {
-		_ = s.audit(r.Name, "ladder-refusal-notify-failed", map[string]any{"pr": pr.Number, "round": round, "error": roundHoldNotifyDetail(err)}, o.DryRun)
+	notice := ladderRefusalNotice{
+		ID:   fmt.Sprintf("mergewake-ladder-refusal-%s-%d-%d", r.Name, pr.Number, round),
+		Text: st.LadderRefusalText, Round: round,
+	}
+	if s.emitLadderRefusalDecision(ctx, r, pr, o, notice) {
+		st.LadderRefusalEventSent = true
+		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	}
+}
+
+func (s *Service) sendLadderTransientDecisions(ctx context.Context, r config.Repo, pr github.Pull, o Options, st *roundRuleState) {
+	if len(st.LadderTransientNotices) == 0 || !o.Reporting() {
 		return
 	}
-	st.LadderRefusalEventSent = true
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	pending := st.LadderTransientNotices
+	st.LadderTransientNotices = slices.DeleteFunc(pending, func(notice ladderRefusalNotice) bool {
+		return s.emitLadderRefusalDecision(ctx, r, pr, o, notice)
+	})
+	if len(st.LadderTransientNotices) != len(pending) {
+		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	}
+}
+
+func (s *Service) emitLadderRefusalDecision(ctx context.Context, r config.Repo, pr github.Pull, o Options, notice ladderRefusalNotice) bool {
+	lane := s.ladderOwnerLane(ctx, r, pr)
+	text := emitSafe(clip(fmt.Sprintf("PR %s#%d round %d: escalate-author was refused before replacing the author: %s", r.Name, pr.Number, notice.Round, strings.TrimPrefix(strings.TrimSpace(notice.Text), "panewire: ")), findingsLaneText))
+	ctx, cancel := reportContext(ctx)
+	defer cancel()
+	if err := s.Notifier.Notify(ctx, integrations.Event{ID: notice.ID, Lane: lane, Type: "decision", Text: text}); err != nil {
+		_ = s.audit(r.Name, "ladder-refusal-notify-failed", map[string]any{"pr": pr.Number, "round": notice.Round, "error": roundHoldNotifyDetail(err)}, o.DryRun)
+		return false
+	}
+	return true
 }
 
 func (st roundRuleState) ladderRefusalOwed() bool {
@@ -922,10 +989,7 @@ func (s *Service) sendLadderEndedDecision(ctx context.Context, r config.Repo, pr
 	if !st.LadderEndedNoSuccessor || st.LadderEndedEventSent || !o.Reporting() {
 		return
 	}
-	lane := s.designLane(ctx, r, pr)
-	if !config.PanewireLane(lane) {
-		lane = s.deskLane()
-	}
+	lane := s.ladderOwnerLane(ctx, r, pr)
 	eventID := fmt.Sprintf("mergewake-ladder-ended-%s-%d", r.Name, pr.Number)
 	text := emitSafe(fmt.Sprintf("author ended without successor; PR %s#%d needs a new author", r.Name, pr.Number))
 
@@ -965,6 +1029,39 @@ func checkRoundHoldRelease(comments []github.IssueComment) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// ladderOwnerLane accepts an explicit destination when its owner role is known.
+func (s *Service) ladderOwnerLane(ctx context.Context, r config.Repo, pr github.Pull) string {
+	owner := s.ownerLane(r)
+	trailer, err := s.prTrailer(ctx, r, pr, "Mergewake-Notify-Lane", nil)
+	if err != nil {
+		return owner
+	}
+	if config.PanewireLane(trailer) && s.knownOwnerDestination(r, trailer) {
+		return trailer
+	}
+	if config.PanewireLane(r.Lane) {
+		return owner
+	}
+	sink, ok := s.Sink.(interface {
+		Lane(context.Context, string) (string, error)
+	})
+	if !ok {
+		return owner
+	}
+	task, err := s.prTask(ctx, r, pr)
+	if err != nil || task == "" {
+		return owner
+	}
+	lane, err := sink.Lane(ctx, task)
+	if err == nil && lane != trailer && config.PanewireLane(lane) {
+		author, _, err := s.boundJobLane(ctx, task)
+		if err == nil && lane != author {
+			return lane
+		}
+	}
+	return owner
 }
 
 // designLane returns the PR's design lane for holds that need a person: the

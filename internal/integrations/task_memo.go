@@ -55,6 +55,22 @@ func JobReadOnce(ctx context.Context, jobs JobReader, id string) (JobRecord, err
 	if rec, ok := memo.getJob(id); ok {
 		return rec, nil
 	}
+	return readJob(ctx, jobs, id)
+}
+
+// RefreshJobRead replaces the evaluation's cached record with a fresh job read.
+func RefreshJobRead(ctx context.Context, jobs JobReader, id string) (JobRecord, error) {
+	memo := taskMemoOf(ctx)
+	if memo != nil {
+		memo.mu.Lock()
+		delete(memo.jobs, id)
+		memo.mu.Unlock()
+	}
+	return readJob(ctx, jobs, id)
+}
+
+func readJob(ctx context.Context, jobs JobReader, id string) (JobRecord, error) {
+	memo := taskMemoOf(ctx)
 	rec, e := jobs.Job(ctx, id)
 	if e == nil {
 		memo.putJob(id, rec)
