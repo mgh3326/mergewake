@@ -35,6 +35,11 @@ const ladderPendingBound = 2 * time.Hour
 
 const ladderHoldBound = 20 * time.Minute
 
+// ladderHoldBusyBound is the longer hold for an owed step whose last attempt
+// was deferred because the author pane was busy: the author is still working
+// and panewire cannot land the step until it stops. It is a hard cap.
+const ladderHoldBusyBound = 45 * time.Minute
+
 // ladderHubRefusalCodes are the rc 2 codes panewire's hub always relays to the
 // owner lane itself (panewire@2b1e4bfe hub_escalate_author.go), so mergewake
 // sends no second notice for them. Codes the hub can also return with no owner
@@ -249,6 +254,9 @@ type roundRuleState struct {
 	// the hold audit even if the PR returns to a previously reviewed head.
 	LadderHeldFindings map[string]int `json:"ladder_held_findings,omitempty"`
 	LadderHoldExpired  bool           `json:"ladder_hold_expired,omitempty"`
+	// LadderHoldExtended records the one ladder-hold-extended audit for the PR:
+	// the hold passed ladderHoldBound because the author pane was busy.
+	LadderHoldExtended bool `json:"ladder_hold_extended,omitempty"`
 	// LadderBusy is set when the hub returned a retryable rc 2. The owed step is
 	// then asked again once per new done head, not on every evaluation:
 	// LadderAttemptHead is the head of that answer.
@@ -338,8 +346,24 @@ func (st roundRuleState) ladderHoldStarted() bool {
 	return !st.ladderOwedAt().IsZero() || st.LadderHoldExpired || len(st.LadderHeldFindings) > 0
 }
 
+// ladderHoldActive applies the hold table: an owed step is held for
+// ladderHoldBound, and for ladderHoldBusyBound while its last attempt was
+// deferred busy. Any other owed state past ladderHoldBound has expired.
 func (st roundRuleState) ladderHoldActive(now time.Time) bool {
-	return st.ladderOwedNow() && !st.LadderHoldExpired && now.Sub(st.ladderOwedAt()) < ladderHoldBound
+	if !st.ladderOwedNow() || st.LadderHoldExpired {
+		return false
+	}
+	age := now.Sub(st.ladderOwedAt())
+	if age < ladderHoldBound {
+		return true
+	}
+	return age < ladderHoldBusyBound && st.ladderDeferredBusy()
+}
+
+// ladderDeferredBusy reports whether the last ladder attempt ended deferred
+// because the author pane was busy (see escalateAuthorLadder, rc 124 deferred).
+func (st roundRuleState) ladderDeferredBusy() bool {
+	return st.LadderDeferredReason == "busy" || st.LadderDeferredReason == "pane_changed"
 }
 
 // holdLadderFindings leaves the batch outside the delivery ledger until the
@@ -360,6 +384,21 @@ func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, s
 		}
 		st.LadderHoldExpired = true
 		return false, s.saveRoundRuleState(r.Name, pr.Number, *st)
+	}
+
+	// The hold is past ladderHoldBound only because the author pane is busy.
+	// Audit that once per PR, and persist the flag when reporting.
+	if !st.LadderHoldExtended && s.now().Sub(since) >= ladderHoldBound {
+		fields["reason"] = st.LadderDeferredReason
+		if err := s.audit(r.Name, "ladder-hold-extended", fields, o.DryRun); err != nil {
+			return true, err
+		}
+		if o.Reporting() {
+			st.LadderHoldExtended = true
+			if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
+				return true, err
+			}
+		}
 	}
 
 	previous, recorded := st.LadderHeldFindings[head]
@@ -666,6 +705,10 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
 		return false
 	}
+
+	// Each attempt replaces the last deferred answer: the reason is kept only
+	// when this attempt is deferred busy, so the hold reads this attempt's outcome.
+	st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 
 	jobs := s.Sink.(reapJobs)
 	predecessor, predecessorErr := jobs.Job(ctx, job)
