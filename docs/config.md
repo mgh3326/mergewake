@@ -1260,6 +1260,7 @@ on it.
     - **Transient refusal.** rc 2 `staged_expired` or `worktree_unreadable` keeps the step owed and retries once per new done
       head. Mergewake records `ladder-transient-retry` and the hub relays the owner notice.
     - **No job.** With no bound job no call is made. One `ladder-no-job` row is written per head, and the step stays owed.
+    - Before each `escalate-author` call, mergewake rereads the PR state from GitHub; a closed or merged PR ends the ladder without sending held findings.
     - rc 1 (or pending past the bound) marks it escalated (`ladder-ended-no-successor`)
     and sends the owner lane one `decision` event that the author ended without a successor; any
     other rc, timeout or missing command is logged (`escalate-author-error`), marked escalated, and
@@ -1269,7 +1270,8 @@ on it.
     `mergewake round-rule-stats [--repo owner/name] [--since YYYY-MM-DD|RFC3339] [--until YYYY-MM-DD|RFC3339] [--json]` counts those ladder rows from
     each configured repo's `decisions.jsonl`, one row per ISO week (UTC, Monday start): `calls` (every ladder row
     except notify failures), `landed` (`ladder-escalated`), `pending`, `refused` (`ladder-intact` and
-    `ladder-pane-busy-retry`, with `refused_by_code`; an empty code is `unknown`), `ended`, `errors`
+    `ladder-pane-busy-retry`, with `refused_by_code`; an empty code is `unknown`), `ended`
+    (`ladder-ended-no-successor` and `ladder-skipped-closed`), `errors`
     (`escalate-author-error`), `prs` (distinct PRs) and `other` (a `ladder-*` command this version does not know).
     `--since` includes rows at or after its date or instant; `--until` excludes rows at or after its date or instant.
     A date is interpreted as 00:00 UTC. It only reads the local files; malformed lines are counted once as `skipped`.

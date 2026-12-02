@@ -195,6 +195,10 @@ type ladderRefusalNotice struct {
 // roundRuleState persists whether consult directive and ladder escalation have run,
 // and whether hold and decision event are active or released.
 type roundRuleState struct {
+	ladderSkippedClosedThisPass   bool
+	ladderPreflightFailedThisPass bool
+	ladderPreflightErr            error
+
 	// ladderKeptThreads is the exact author batch carried by the findings file
 	// from the current rc 0 call. It is transient and never persisted.
 	ladderKeptThreads []string
@@ -273,8 +277,11 @@ type roundRuleState struct {
 	LadderDeferredExpires string `json:"ladder_deferred_expires,omitempty"`
 	// LadderEndedNoSuccessor records an ended or unconfirmed outcome;
 	// LadderEndedEventSent marks its one owner-lane decision event delivered.
-	LadderEndedNoSuccessor bool   `json:"ladder_ended_no_successor,omitempty"`
-	LadderEndedEventSent   bool   `json:"ladder_ended_event_sent,omitempty"`
+	LadderEndedNoSuccessor bool `json:"ladder_ended_no_successor,omitempty"`
+	LadderEndedEventSent   bool `json:"ladder_ended_event_sent,omitempty"`
+	// LadderSkippedClosed records the one terminal skip when GitHub says the PR
+	// closed before an owed author escalation could be sent.
+	LadderSkippedClosed    bool   `json:"ladder_skipped_closed,omitempty"`
 	LadderPaneBusyCalls    int    `json:"ladder_pane_busy_calls,omitempty"`
 	LadderTransientCalls   int    `json:"ladder_transient_calls,omitempty"`
 	LadderRefusalCode      string `json:"ladder_refusal_code,omitempty"`
@@ -313,7 +320,7 @@ func (st *roundRuleState) setDirectiveSent(v bool, now time.Time) {
 }
 
 func (st *roundRuleState) escalated() bool {
-	return st.LadderEscalated || st.Round3Escalated
+	return st.LadderEscalated || st.Round3Escalated || st.LadderSkippedClosed
 }
 
 // setEscalated records a terminal outcome: the step is over and no longer owed.
@@ -673,6 +680,9 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	// The caller's copy may be stale: another evaluation of this PR can
 	// settle between the caller's load and this lock.
 	*st = s.loadRoundRuleState(r.Name, pr.Number)
+	if st.LadderSkippedClosed {
+		return false
+	}
 	s.sendLadderTransientDecisions(ctx, r, pr, o, st)
 	if st.escalated() {
 		s.sendLadderEndedDecision(ctx, r, pr, o, st)
@@ -705,10 +715,6 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
 		return false
 	}
-
-	// Each attempt replaces the last deferred answer: the reason is kept only
-	// when this attempt is deferred busy, so the hold reads this attempt's outcome.
-	st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 
 	jobs := s.Sink.(reapJobs)
 	predecessor, predecessorErr := jobs.Job(ctx, job)
@@ -745,6 +751,44 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+
+	// A pass can take minutes, and its pull may have been memoized while open.
+	// Read metadata directly from GitHub immediately before the side effect.
+	var fresh github.Pull
+	if metadata, ok := s.GH.(interface {
+		PullMetadata(context.Context, string, int) (github.Pull, error)
+	}); ok {
+		fresh, err = metadata.PullMetadata(github.FreshEvidence(cmdCtx), r.Name, pr.Number)
+	} else {
+		fresh, err = s.GH.Pull(github.FreshEvidence(cmdCtx), r.Name, pr.Number)
+	}
+	if err != nil {
+		st.ladderPreflightFailedThisPass = true
+		auditErr := s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "round": ladderRound, "error": err.Error()}, o.DryRun)
+		saveErr := s.saveRoundRuleState(r.Name, pr.Number, *st)
+		st.ladderPreflightErr = errors.Join(err, auditErr, saveErr)
+		return false
+	}
+	if fresh.State != "open" || fresh.Merged {
+		st.LadderSkippedClosed = true
+		st.ladderSkippedClosedThisPass = true
+		st.LadderOwed = false
+		st.LadderOwedSince = time.Time{}
+		st.LadderPendingSince = time.Time{}
+		st.LadderHeldFindings = nil
+		st.LadderHoldExpired = false
+		st.LadderBusy = false
+		st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
+		_ = s.audit(r.Name, "ladder-skipped-closed", map[string]any{
+			"pr": pr.Number, "round": ladderRound, "state": fresh.State, "merged": fresh.Merged,
+		}, o.DryRun)
+		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		return false
+	}
+
+	// Replace the previous deferred outcome only when panewire is about to
+	// run; a failed preflight must preserve an existing busy hold.
+	st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 
 	// Run drops stdout on a failed exit; RunWithOutput keeps it, so a refusal
 	// that panewire prints there reaches ladderRefusal.
