@@ -80,6 +80,29 @@ type roundRuleGH struct {
 	commentsMu    sync.Mutex
 	issueComments []github.IssueComment
 	doneErr       map[string]error
+	freshMu       sync.Mutex
+	freshPull     github.Pull
+	freshPullSet  bool
+	freshPullErr  error
+	freshPulls    int
+}
+
+func (g *roundRuleGH) PullMetadata(ctx context.Context, repo string, n int) (github.Pull, error) {
+	if !github.IsFresh(ctx) {
+		return g.fakeGH.Pull(ctx, repo, n)
+	}
+	g.freshMu.Lock()
+	defer g.freshMu.Unlock()
+	g.freshPulls++
+	if g.freshPullErr != nil {
+		return github.Pull{}, g.freshPullErr
+	}
+	if g.freshPullSet {
+		return g.freshPull, nil
+	}
+	fakeGHMu.Lock()
+	defer fakeGHMu.Unlock()
+	return g.fakeGH.pull, nil
 }
 
 func (g *roundRuleGH) ReviewClaimed(ctx context.Context, repo string, n int, marker string) (bool, error) {
@@ -1601,6 +1624,103 @@ func TestRoundRule_LadderConcurrentEvaluationsSingleCall(t *testing.T) {
 	}
 	if st := s.loadRoundRuleState(r.Name, 7); !st.escalated() {
 		t.Fatalf("the evaluation that ran did not record the outcome")
+	}
+}
+
+func TestRoundRule_LadderFreshPullStateBeforeEscalation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      string
+		merged     bool
+		readErr    error
+		wantCalls  int
+		wantSkip   bool
+		wantErrors int
+	}{
+		{name: "open", state: "open", wantCalls: 1},
+		{name: "closed after memoized open", state: "closed", wantSkip: true},
+		{name: "merged", state: "closed", merged: true, wantSkip: true},
+		{name: "read error", readErr: errors.New("GitHub rate limit"), wantErrors: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, g, _, _, run, r := roundRuleSetup(t, 5)
+			fresh := g.fakeGH.pull
+			fresh.State, fresh.Merged = tc.state, tc.merged
+			g.freshMu.Lock()
+			g.freshPull, g.freshPullSet, g.freshPullErr = fresh, true, tc.readErr
+			g.freshMu.Unlock()
+
+			st := s.loadRoundRuleState(r.Name, 7)
+			s.escalateAuthorLadder(context.Background(), r, g.fakeGH.pull, g.feedback, Options{}, 5, true, &st)
+			calls, _, _ := escalateSnapshot(run)
+			if calls != tc.wantCalls {
+				t.Fatalf("escalate-author calls = %d, want %d", calls, tc.wantCalls)
+			}
+			g.freshMu.Lock()
+			freshReads := g.freshPulls
+			g.freshMu.Unlock()
+			if freshReads != 1 {
+				t.Fatalf("fresh metadata reads = %d, want 1", freshReads)
+			}
+			if tc.wantSkip {
+				if !auditHas(t, s, r.Name, "ladder-skipped-closed") {
+					t.Fatal("closed PR did not write ladder-skipped-closed")
+				}
+				got := s.loadRoundRuleState(r.Name, 7)
+				if got.LadderOwed || got.LadderHoldExpired || len(got.LadderHeldFindings) != 0 {
+					t.Fatalf("closed PR did not clear ladder hold: %+v", got)
+				}
+				s.escalateAuthorLadder(context.Background(), r, g.fakeGH.pull, g.feedback, Options{}, 5, true, &got)
+				if count := auditCount(t, s, r.Name, "ladder-skipped-closed"); count != 1 {
+					t.Fatalf("closed skip audit rows = %d, want one", count)
+				}
+			}
+			if tc.wantErrors > 0 && !auditHas(t, s, r.Name, "escalate-author-error") {
+				t.Fatal("fresh pull failure did not write escalate-author-error")
+			}
+			if tc.wantErrors > 0 {
+				g.freshMu.Lock()
+				g.freshPullErr = nil
+				g.freshPull.State = "open"
+				g.freshMu.Unlock()
+				st = s.loadRoundRuleState(r.Name, 7)
+				s.escalateAuthorLadder(context.Background(), r, g.fakeGH.pull, g.feedback, Options{}, 5, true, &st)
+				if calls, _, _ := escalateSnapshot(run); calls != 1 {
+					t.Fatalf("retry after fresh read error made %d escalate-author calls, want 1", calls)
+				}
+			}
+		})
+	}
+}
+
+func TestRoundRule_LadderClosedDoesNotDeliverHeldFindings(t *testing.T) {
+	s, g, notifier, _, run, r := roundRuleSetup(t, 5)
+	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+	state := roundRuleState{
+		LadderOwed:         true,
+		LadderOwedSince:    time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC),
+		LadderHeldFindings: map[string]int{shaA: 1},
+	}
+	if err := s.saveRoundRuleState(r.Name, 7, state); err != nil {
+		t.Fatal(err)
+	}
+	fresh := g.fakeGH.pull
+	fresh.State = "closed"
+	g.freshMu.Lock()
+	g.freshPull, g.freshPullSet = fresh, true
+	g.freshMu.Unlock()
+
+	if err := s.DeliverFindings(context.Background(), r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls, _, _ := escalateSnapshot(run); calls != 0 {
+		t.Fatalf("closed PR made %d escalate-author calls", calls)
+	}
+	if notifier.count != 0 {
+		t.Fatalf("closed PR received %d held finding notifications", notifier.count)
+	}
+	if !auditHas(t, s, r.Name, "ladder-skipped-closed") {
+		t.Fatal("closed PR did not audit the ladder skip")
 	}
 }
 

@@ -158,7 +158,7 @@ func countRoundRuleStat(r *RoundRuleStatsRow, ev roundRuleStatsLine) {
 			code = "unknown"
 		}
 		r.RefusedByCode[code]++
-	case "ladder-ended-no-successor":
+	case "ladder-ended-no-successor", "ladder-skipped-closed":
 		r.Ended++
 	default:
 		r.Other++

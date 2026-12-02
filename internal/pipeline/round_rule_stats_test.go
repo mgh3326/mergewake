@@ -23,3 +23,11 @@ func TestRoundRuleStatsWeekStartsMondayUTC(t *testing.T) {
 		}
 	}
 }
+
+func TestRoundRuleStatsClosedSkipCountsAsEnded(t *testing.T) {
+	row := RoundRuleStatsRow{RefusedByCode: map[string]int{}}
+	countRoundRuleStat(&row, roundRuleStatsLine{Command: "ladder-skipped-closed"})
+	if row.Calls != 1 || row.Ended != 1 || row.Other != 0 {
+		t.Fatalf("closed skip stats = %+v, want one ended call", row)
+	}
+}

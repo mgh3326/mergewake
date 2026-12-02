@@ -208,6 +208,12 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 			})
 		}
 	}
+	// A fresh GitHub read can end an owed ladder after this pass began. Do not
+	// send held author findings or a round directive to the now-closed PR.
+	if st.LadderSkippedClosed {
+		inScope = nil
+		forceDirective = false
+	}
 	// Refused dispositions lines go to the author with the next delivery, on
 	// their thread when it still holds (see dispositionNoteFindings).
 	notes, noteErr := s.dispositionNoteFindings(r.Name, pr, fb, verify, policy.NormalizeAuthor(s.Config.Review.Login), o)
