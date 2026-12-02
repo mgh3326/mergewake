@@ -55,6 +55,8 @@ func TestLadderHoldLaterHeadWithOnlyUnansweredTriage(t *testing.T) {
 			}
 
 			if release == "expiry" {
+				// Not busy, so the base bound applies; a busy deferral holds longer.
+				run.escalateOutput = ladderPendingNotBusy
 				*now = now.Add(ladderHoldBound)
 			} else {
 				run.escalateRC, run.escalateOutput = 2, "panewire: job_not_live: ended notified=owner-lane"
@@ -198,6 +200,7 @@ func TestLadderHoldOwnerCopyLeavesSameHeadAuthorDeliveryOwed(t *testing.T) {
 		}
 	}
 
+	run.escalateOutput = ladderPendingNotBusy
 	*now = now.Add(ladderHoldBound)
 	deliver(t, s, r)
 	notify()

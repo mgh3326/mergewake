@@ -130,7 +130,7 @@ func isRoundRuleCall(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "ladder-hold", "ladder-hold-expired":
+	case "ladder-hold", "ladder-hold-expired", "ladder-hold-extended":
 		return false
 	}
 	if strings.HasPrefix(cmd, "ladder-owner-") {

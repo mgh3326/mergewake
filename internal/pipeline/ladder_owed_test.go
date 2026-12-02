@@ -580,6 +580,7 @@ func TestLadderHoldsFindingsWhileOwed(t *testing.T) {
 			case "refused":
 				run.escalateRC, run.escalateOutput = 2, "panewire: quota_refused: no quota"
 			case "expired":
+				run.escalateOutput = ladderPendingNotBusy
 				now = now.Add(21 * time.Minute)
 			case "owner":
 				g.pull.Head.SHA = shaB

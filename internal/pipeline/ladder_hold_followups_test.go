@@ -91,7 +91,7 @@ func TestLadderReleasePrecedesPendingConsultForBatch(t *testing.T) {
 func reapConsultQueued() reap.ConsultRow { return reap.ConsultRow{ID: "c-1", State: "queued"} }
 
 func TestRoundRuleStatsExcludeHoldBookkeepingAndCountTransientRefusal(t *testing.T) {
-	for _, command := range []string{"ladder-hold", "ladder-hold-expired", "ladder-owner-copy", "ladder-owner-findings"} {
+	for _, command := range []string{"ladder-hold", "ladder-hold-expired", "ladder-hold-extended", "ladder-owner-copy", "ladder-owner-findings"} {
 		if isRoundRuleCall(command) {
 			t.Errorf("%q counted as a ladder call", command)
 		}

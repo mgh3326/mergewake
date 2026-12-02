@@ -1241,7 +1241,9 @@ on it.
       outcome that ends the step releases the batch to the author.
 
       While the ladder step is owed, mergewake holds author findings for up to 20 minutes from the first call, including findings
-      on newly reviewed heads, any forced consult directive, and author-facing BLOCKED verdicts carrying findings. This keeps
+      on newly reviewed heads, any forced consult directive, and author-facing BLOCKED verdicts carrying findings. If the last call was
+      deferred because the author pane was busy (`reason=busy` or `pane_changed`), the hold runs up to 45 minutes instead, and a
+      `ladder-hold-extended` row is audited once per PR. This keeps
       the author idle and the staged checkout stable while panewire tries to replace the author. When the hold expires,
       mergewake sends the batch to the author and continues the ladder retries under their existing rules. Owner-scope findings
       continue to go out during the hold.
