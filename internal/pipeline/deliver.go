@@ -160,6 +160,14 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	if ladderCall || st.ladderNoticesOwed() {
 		ladderLanded = s.escalateAuthorLadder(ctx, r, pr, fb, o, ladderRound, done, &st)
 	}
+	// A newly observed closure ends this pass before follow-up resends,
+	// consult work, or disposition notes can send findings to the old author.
+	if st.ladderSkippedClosedThisPass {
+		return errors.Join(followErr, dispErr)
+	}
+	if st.ladderPreflightFailedThisPass {
+		return errors.Join(followErr, dispErr, st.ladderPreflightErr)
+	}
 	// A follow-up that cannot read an ACK or send is reported after this
 	// pass's new deliveries, so an unreachable hub never holds new findings.
 	// ACKs are still read before the active-hold check in followUpDeliveries.
@@ -207,12 +215,6 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 				blocking: true,
 			})
 		}
-	}
-	// A fresh GitHub read can end an owed ladder after this pass began. Do not
-	// send held author findings or a round directive to the now-closed PR.
-	if st.LadderSkippedClosed {
-		inScope = nil
-		forceDirective = false
 	}
 	// Refused dispositions lines go to the author with the next delivery, on
 	// their thread when it still holds (see dispositionNoteFindings).

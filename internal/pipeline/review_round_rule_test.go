@@ -1679,6 +1679,10 @@ func TestRoundRule_LadderFreshPullStateBeforeEscalation(t *testing.T) {
 				t.Fatal("fresh pull failure did not write escalate-author-error")
 			}
 			if tc.wantErrors > 0 {
+				got := s.loadRoundRuleState(r.Name, 7)
+				if !got.ladderOwedNow() || got.LadderOwedSince.IsZero() {
+					t.Fatalf("fresh pull failure did not persist owed state: %+v", got)
+				}
 				g.freshMu.Lock()
 				g.freshPullErr = nil
 				g.freshPull.State = "open"
@@ -1704,6 +1708,13 @@ func TestRoundRule_LadderClosedDoesNotDeliverHeldFindings(t *testing.T) {
 	if err := s.saveRoundRuleState(r.Name, 7, state); err != nil {
 		t.Fatal(err)
 	}
+	prior := findingsDelivery{
+		ID: "prior-author-batch", PR: 7, Head: shaA, Scope: "author", Threads: []string{"T1"},
+		Lane: "w-7", Via: "author", SentAt: s.now().Add(-s.Config.Daemon.PR.Findings.AckWindow() - time.Minute),
+	}
+	if err := s.saveDeliveries(r.Name, 7, []findingsDelivery{prior}); err != nil {
+		t.Fatal(err)
+	}
 	fresh := g.fakeGH.pull
 	fresh.State = "closed"
 	g.freshMu.Lock()
@@ -1721,6 +1732,91 @@ func TestRoundRule_LadderClosedDoesNotDeliverHeldFindings(t *testing.T) {
 	}
 	if !auditHas(t, s, r.Name, "ladder-skipped-closed") {
 		t.Fatal("closed PR did not audit the ladder skip")
+	}
+}
+
+func TestRoundRule_LadderClosedSkipAllowsReopenedDelivery(t *testing.T) {
+	s, g, notifier, _, run, r := roundRuleSetup(t, 5)
+	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+	if err := s.saveRoundRuleState(r.Name, 7, roundRuleState{LadderOwed: true, LadderOwedSince: s.now()}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := g.fakeGH.pull
+	fresh.State = "closed"
+	g.freshMu.Lock()
+	g.freshPull, g.freshPullSet = fresh, true
+	g.freshMu.Unlock()
+	if err := s.DeliverFindings(context.Background(), r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if notifier.count != 0 {
+		t.Fatalf("closed evaluation sent %d notifications", notifier.count)
+	}
+
+	// The next evaluation's initial pull now confirms the PR is open again.
+	g.fakeGH.pull.State = "open"
+	if err := s.DeliverFindings(context.Background(), r, 7, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if notifier.count == 0 || !strings.Contains(notifier.events[len(notifier.events)-1].Text, "T1") {
+		t.Fatalf("reopened PR did not resume findings delivery: %+v", notifier.events)
+	}
+	if calls, _, _ := escalateSnapshot(run); calls != 0 {
+		t.Fatalf("terminal ladder skip made %d author escalation calls after reopen", calls)
+	}
+}
+
+func TestRoundRule_LadderPreflightErrorKeepsDeliveryOnHold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state roundRuleState
+	}{
+		{name: "first owed attempt"},
+		{name: "deferred busy past the normal hold", state: roundRuleState{
+			LadderOwed: true, LadderOwedSince: time.Date(2026, 11, 1, 8, 39, 0, 0, time.UTC),
+			LadderDeferredReason: "busy", LadderDeferredExpires: "2026-11-01T09:30:00Z",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, g, notifier, _, run, r := roundRuleSetup(t, 5)
+			g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 10)}
+			if tc.state.LadderOwed {
+				if err := s.saveRoundRuleState(r.Name, 7, tc.state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prior := findingsDelivery{
+				ID: "prior-author-batch", PR: 7, Head: shaA, Scope: "author", Threads: []string{"T1"},
+				Lane: "w-7", Via: "author", SentAt: s.now().Add(-s.Config.Daemon.PR.Findings.AckWindow() - time.Minute),
+			}
+			if err := s.saveDeliveries(r.Name, 7, []findingsDelivery{prior}); err != nil {
+				t.Fatal(err)
+			}
+			g.freshMu.Lock()
+			g.freshPullErr = errors.New("GitHub rate limit")
+			g.freshMu.Unlock()
+
+			preflightErr := s.DeliverFindings(context.Background(), r, 7, Options{})
+			if notifier.count != 0 {
+				t.Fatalf("preflight error sent %d author notifications", notifier.count)
+			}
+			if preflightErr == nil {
+				t.Fatal("fresh preflight failure was not returned")
+			}
+			got := s.loadRoundRuleState(r.Name, 7)
+			if !got.ladderOwedNow() || got.LadderOwedSince.IsZero() {
+				t.Fatalf("preflight failure did not persist owed state: %+v", got)
+			}
+			if tc.state.LadderOwed && (got.LadderDeferredReason != "busy" || !got.ladderHoldActive(s.now())) {
+				t.Fatalf("preflight error lost owed busy hold: %+v", got)
+			}
+			if calls, _, _ := escalateSnapshot(run); calls != 0 {
+				t.Fatalf("preflight error made %d author escalation calls", calls)
+			}
+			if !auditHas(t, s, r.Name, "escalate-author-error") {
+				t.Fatal("preflight error was not audited")
+			}
+		})
 	}
 }
 

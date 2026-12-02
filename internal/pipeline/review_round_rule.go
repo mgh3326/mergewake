@@ -195,6 +195,10 @@ type ladderRefusalNotice struct {
 // roundRuleState persists whether consult directive and ladder escalation have run,
 // and whether hold and decision event are active or released.
 type roundRuleState struct {
+	ladderSkippedClosedThisPass   bool
+	ladderPreflightFailedThisPass bool
+	ladderPreflightErr            error
+
 	// ladderKeptThreads is the exact author batch carried by the findings file
 	// from the current rc 0 call. It is transient and never persisted.
 	ladderKeptThreads []string
@@ -712,10 +716,6 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		return false
 	}
 
-	// Each attempt replaces the last deferred answer: the reason is kept only
-	// when this attempt is deferred busy, so the hold reads this attempt's outcome.
-	st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
-
 	jobs := s.Sink.(reapJobs)
 	predecessor, predecessorErr := jobs.Job(ctx, job)
 
@@ -763,11 +763,15 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		fresh, err = s.GH.Pull(github.FreshEvidence(cmdCtx), r.Name, pr.Number)
 	}
 	if err != nil {
-		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "round": ladderRound, "error": err.Error()}, o.DryRun)
+		st.ladderPreflightFailedThisPass = true
+		auditErr := s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "round": ladderRound, "error": err.Error()}, o.DryRun)
+		saveErr := s.saveRoundRuleState(r.Name, pr.Number, *st)
+		st.ladderPreflightErr = errors.Join(err, auditErr, saveErr)
 		return false
 	}
 	if fresh.State != "open" || fresh.Merged {
 		st.LadderSkippedClosed = true
+		st.ladderSkippedClosedThisPass = true
 		st.LadderOwed = false
 		st.LadderOwedSince = time.Time{}
 		st.LadderPendingSince = time.Time{}
@@ -781,6 +785,10 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
 		return false
 	}
+
+	// Replace the previous deferred outcome only when panewire is about to
+	// run; a failed preflight must preserve an existing busy hold.
+	st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 
 	// Run drops stdout on a failed exit; RunWithOutput keeps it, so a refusal
 	// that panewire prints there reaches ladderRefusal.
