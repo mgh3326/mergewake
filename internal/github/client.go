@@ -606,7 +606,7 @@ type CheckSuite struct {
 // HeadCheckSuites returns every check suite for sha in GitHub's response order.
 // Successful results are memoized for the current pass only.
 func (c *Client) HeadCheckSuites(ctx context.Context, repo, sha string) ([]CheckSuite, error) {
-	return memoized(ctx, c, memoKey{repo: repo, kind: "check-suites", id: sha}, func() ([]CheckSuite, error) {
+	suites, err := memoized(ctx, c, memoKey{repo: repo, kind: "check-suites", id: sha}, func() ([]CheckSuite, error) {
 		var all []CheckSuite
 		for page := 1; page <= 100; page++ {
 			var response struct {
@@ -640,15 +640,39 @@ func (c *Client) HeadCheckSuites(ctx context.Context, repo, sha string) ([]Check
 		}
 		return all, nil
 	})
+	return slices.Clone(suites), err
 }
 
 // checkEvidence is the per-name state of a head's checks plus the run or
 // status URL it was read from, and, for each name whose latest run is
 // cancelled, when that run completed.
 type checkEvidence struct {
-	states    map[string]CI
-	urls      map[string]string
-	cancelled map[string]time.Time
+	states           map[string]CI
+	urls             map[string]string
+	cancelled        map[string]time.Time
+	skippedSuites    map[string]checkSuiteRef
+	unfinishedSuites map[string]int64
+}
+
+type checkSuiteRef struct {
+	id  int64
+	app string
+}
+
+func (ev checkEvidence) requiredState(name string) CI {
+	state := ev.states[name]
+	switch state {
+	case "":
+		return Absent
+	case Skipped:
+		suite := ev.skippedSuites[name]
+		if suite.id > 0 && ev.unfinishedSuites[suite.app] > suite.id {
+			return Pending
+		}
+		return Skipped
+	default:
+		return state
+	}
 }
 
 func (c *Client) checkStates(ctx context.Context, repo, sha string, preserveVerdicts bool) (map[string]CI, error) {
@@ -694,7 +718,17 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 	cancelledAt := map[string]time.Time{}
 	ids := map[string]int64{}
 	ran := map[string]bool{}
+	var skippedSuites map[string]checkSuiteRef
+	var unfinishedSuites map[string]int64
 	for _, r := range runs {
+		// A newer run can hold a skipped sibling even if this run does not
+		// decide its own name's folded state.
+		if r.Status != "completed" && r.App.Slug != "" && r.CheckSuite.ID > unfinishedSuites[r.App.Slug] {
+			if unfinishedSuites == nil {
+				unfinishedSuites = map[string]int64{}
+			}
+			unfinishedSuites[r.App.Slug] = r.CheckSuite.ID
+		}
 		// Two workflows can define a job with the same name (a CI "test" and a
 		// release "test" that skips on PRs). A skipped or neutral run never
 		// overrides a sibling that actually ran; it only counts when it is the
@@ -727,6 +761,10 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 				cancelledAt[r.Name] = r.CompletedAt
 			case "skipped", "neutral":
 				state = Skipped
+				if skippedSuites == nil {
+					skippedSuites = map[string]checkSuiteRef{}
+				}
+				skippedSuites[r.Name] = checkSuiteRef{id: r.CheckSuite.ID, app: r.App.Slug}
 			case "failure", "timed_out", "action_required", "startup_failure", "stale":
 				state = Red
 			}
@@ -767,24 +805,24 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		urls[name] = s.TargetURL
 		delete(cancelledAt, name)
 	}
-	return checkEvidence{states, urls, cancelledAt}, nil
+	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skippedSuites: skippedSuites, unfinishedSuites: unfinishedSuites}, nil
 }
 
 func (c *Client) Check(ctx context.Context, repo, sha string, required []string) (CI, error) {
 	if len(required) == 0 {
 		return Pending, errors.New("no required checks configured")
 	}
-	states, e := c.checkStates(ctx, repo, sha, false)
+	ev, e := c.checkEvidence(ctx, repo, sha, false)
 	if e != nil {
 		return Pending, e
 	}
 	result := Green
 	for _, n := range required {
-		v, ok := states[n]
-		if ok && v == Red {
+		v := ev.requiredState(n)
+		if v == Red {
 			return Red, nil
 		}
-		if !ok || v != Green {
+		if v != Green {
 			result = Pending
 		}
 	}
@@ -801,11 +839,7 @@ func (c *Client) CheckStates(ctx context.Context, repo, sha string, required []s
 	}
 	out := make(map[string]CI, len(required))
 	for _, n := range required {
-		v, ok := ev.states[n]
-		if !ok {
-			v = Absent
-		}
-		out[n] = v
+		out[n] = ev.requiredState(n)
 	}
 	return out, nil
 }
@@ -827,11 +861,7 @@ func (c *Client) CheckEvidence(ctx context.Context, repo, sha string, required [
 	}
 	out := make([]CheckEvidence, 0, len(required))
 	for _, n := range required {
-		state, ok := ev.states[n]
-		if !ok {
-			state = Absent
-		}
-		out = append(out, CheckEvidence{Name: n, State: state, URL: ev.urls[n]})
+		out = append(out, CheckEvidence{Name: n, State: ev.requiredState(n), URL: ev.urls[n]})
 	}
 	return out, nil
 }
@@ -848,11 +878,7 @@ func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required [
 	states := make(map[string]CI, len(required))
 	at := map[string]time.Time{}
 	for _, n := range required {
-		v, ok := ev.states[n]
-		if !ok {
-			v = Absent
-		}
-		states[n] = v
+		states[n] = ev.requiredState(n)
 		if t, ok := ev.cancelled[n]; ok {
 			at[n] = t
 		}
