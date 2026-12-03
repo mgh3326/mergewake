@@ -2467,6 +2467,9 @@ workflow for it. The committer date is the clock because it needs no stored
 state, so a commit made long before it was pushed reaches the grace sooner than
 the push time alone would.
 
+A skipped or neutral check is pending if GitHub reports an unfinished newer
+suite from the same app, once a check run from a newer suite of that app is visible.
+
 A mixed reason set is sent when any reason is author or human, and its text
 lists only those reasons. A set made only of internal waits sends nothing. A
 `conflict` is left out of the BLOCKED text but not out of the verdict: the sent

@@ -6,12 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestHeadCheckSuitesPaginationAndPassMemo(t *testing.T) {
-	var pageRequests [2]int
+	var pageRequests [2]atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/example/project/commits/"+testSHA+"/check-suites" || r.URL.Query().Get("per_page") != "100" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
@@ -19,8 +20,7 @@ func TestHeadCheckSuitesPaginationAndPassMemo(t *testing.T) {
 		page := r.URL.Query().Get("page")
 		switch page {
 		case "1":
-			pageRequests[0]++
-			if pageRequests[0] > 1 {
+			if pageRequests[0].Add(1) > 1 {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -32,7 +32,7 @@ func TestHeadCheckSuitesPaginationAndPassMemo(t *testing.T) {
 			}
 			fmt.Fprint(w, `]}`)
 		case "2":
-			pageRequests[1]++
+			pageRequests[1].Add(1)
 			fmt.Fprint(w, `{"check_suites":[{"id":127350413737,"app":{"slug":"another-app"},"status":"queued","conclusion":null}]}`)
 		default:
 			t.Errorf("unexpected page %q", page)
@@ -64,11 +64,17 @@ func TestHeadCheckSuitesPaginationAndPassMemo(t *testing.T) {
 	if got[100].ID != 127350413737 || got[100].App != "another-app" || got[100].Status != "queued" || got[100].Conclusion != "" {
 		t.Fatalf("queued suite not parsed: %+v", got[100])
 	}
-	if _, err := c.HeadCheckSuites(ctx, "example/project", testSHA); err != nil {
+	got[0], got[1] = got[1], got[0]
+	got[0].Status = "queued"
+	again, err := c.HeadCheckSuites(ctx, "example/project", testSHA)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if pageRequests != [2]int{1, 1} {
-		t.Fatalf("same pass reread suites: page requests %v", pageRequests)
+	if again[0].ID != 127346859800 || again[1].ID != 127350413736 || again[1].Status != "completed" {
+		t.Fatalf("caller's changes leaked into the memo: %+v", again[:2])
+	}
+	if got := [2]int32{pageRequests[0].Load(), pageRequests[1].Load()}; got != [2]int32{1, 1} {
+		t.Fatalf("same pass reread suites: page requests %v", got)
 	}
 	if got := counts.Snapshot(); len(got) != 1 || got[0].Route != "/repos/example/project/commits/{sha}/check-suites" || got[0].Count != 2 {
 		t.Fatalf("check suite endpoint missing from request accounting: %+v", got)
@@ -77,8 +83,8 @@ func TestHeadCheckSuitesPaginationAndPassMemo(t *testing.T) {
 	if _, err := c.HeadCheckSuites(NewPass(ctx), "example/project", testSHA); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("new pass did not reread and return the server error: %v", err)
 	}
-	if pageRequests != [2]int{2, 1} {
-		t.Fatalf("new pass request counts %v", pageRequests)
+	if got := [2]int32{pageRequests[0].Load(), pageRequests[1].Load()}; got != [2]int32{2, 1} {
+		t.Fatalf("new pass request counts %v", got)
 	}
 }
 
