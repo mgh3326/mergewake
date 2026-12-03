@@ -1457,8 +1457,13 @@ func (c *Client) Commit(ctx context.Context, repo, sha string) (Commit, error) {
 	return immutable[Commit](ctx, c, repo, kindCommit, sha, base(repo)+"/commits/"+url.PathEscape(sha))
 }
 
+// PullCommitsLimit is the most commits GitHub's PR commit list returns. A PR
+// with more commits lists only its oldest PullCommitsLimit, so a list of that
+// length does not show every commit of the PR.
+const PullCommitsLimit = 250
+
 // PullCommits lists the PR's own commits, oldest first, as GitHub's PR commit
-// list gives them (at most 250): never the base branch's.
+// list gives them (at most PullCommitsLimit): never the base branch's.
 func (c *Client) PullCommits(ctx context.Context, repo string, n int) ([]Commit, error) {
 	return list[Commit](ctx, c, fmt.Sprintf("%s/pulls/%d/commits", base(repo), n))
 }

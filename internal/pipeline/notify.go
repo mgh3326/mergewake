@@ -964,14 +964,7 @@ func holdingNotice(v gateVerdict, head string, room int) string {
 	if v.PassClean {
 		tail += fmt.Sprintf(" | latest review pass on %s posted no holding finding; the threads above hold from earlier passes", head[:7])
 	}
-	// Each thread whose posted head left the PR gets one note, after the list.
-	var notes string
-	for _, h := range v.Holds {
-		if h.Gone {
-			notes += " | " + unverifiableNote(h)
-		}
-	}
-	budget := room - len(tail) - len(notes) - holdReserve
+	budget := room - len(tail) - holdReserve
 	if budget < 0 {
 		return ""
 	}
@@ -991,6 +984,11 @@ func holdingNotice(v gateVerdict, head string, room int) string {
 		} else {
 			item += ", no reply"
 		}
+		// A thread whose posted head left the PR carries its note with its
+		// entry, so the budget counts both and the list stays bounded.
+		if h.Gone {
+			item += " | " + unverifiableNote(h)
+		}
 		add := len(item)
 		if len(items) > 0 {
 			add += len("; ")
@@ -1005,7 +1003,7 @@ func holdingNotice(v gateVerdict, head string, room int) string {
 	if rest := len(v.Holds) - len(items); rest > 0 {
 		more = fmt.Sprintf("; and %d more", rest)
 	}
-	return fmt.Sprintf("holding threads (%d): %s%s", len(v.Holds), strings.Join(items, "; "), more) + notes + tail
+	return fmt.Sprintf("holding threads (%d): %s%s", len(v.Holds), strings.Join(items, "; "), more) + tail
 }
 
 // unverifiableNote names a holding thread whose posted head left the PR: a
