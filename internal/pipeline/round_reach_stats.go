@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -47,16 +48,43 @@ type roundReachPR struct {
 	repo       string
 	number     int
 	maxRound   int
-	firstSeat  string
 	prGrade    string
 	earliest   time.Time
+	headless   roundReachSeatHead
 	seatHeads  []roundReachSeatHead
 	seatByHead map[string]int
 }
 
+// roundReachSeatHead holds the first-round seats recorded for one reviewed
+// head: the first eligible pass-1 seat and the first eligible pass-2 seat.
+// A row counts only when it is first-round (see roundReachFirstRound), so
+// the result does not depend on the order the audit log was written in.
 type roundReachSeatHead struct {
-	firstRound string
-	pass2      string
+	pass1 string
+	pass2 string
+}
+
+// reviewerSeat is the first-round reviewer: pass 1's eligible seat wins, and
+// pass 2 is used only when pass 1 is absent. Rows without a head come before
+// the first reviewed head. An empty result means no eligible row.
+func (pr *roundReachPR) reviewerSeat() string {
+	var first roundReachSeatHead
+	if len(pr.seatHeads) > 0 {
+		first = pr.seatHeads[0]
+	}
+	for _, seat := range []string{pr.headless.pass1, first.pass1, pr.headless.pass2, first.pass2} {
+		if seat != "" {
+			return seat
+		}
+	}
+	return ""
+}
+
+func roundReachFirstRound(v roundReachReview) bool {
+	if v.FirstRound == nil {
+		return v.Round == 1 && v.Pass == 1
+	}
+	return *v.FirstRound
 }
 
 type roundReachPullReader interface {
@@ -75,16 +103,6 @@ func RoundReachStats(ctx context.Context, stateDir string, repos []config.Repo, 
 	for _, repo := range repos {
 		if err := scanRoundReachDecisions(filepath.Join(stateDir, repo.Name, "decisions.jsonl"), repo.Name, prs); err != nil {
 			return nil, err
-		}
-	}
-	for _, pr := range prs {
-		if pr.firstSeat != "" || len(pr.seatHeads) == 0 {
-			continue
-		}
-		first := pr.seatHeads[0]
-		pr.firstSeat = first.firstRound
-		if pr.firstSeat == "" {
-			pr.firstSeat = first.pass2
 		}
 	}
 	counts := map[[3]string]*RoundReachStatsRow{}
@@ -120,10 +138,11 @@ func RoundReachStats(ctx context.Context, stateDir string, repos []config.Repo, 
 			grade = "unknown"
 		}
 		week := weekStartUTC(created)
-		keys := [][2]string{{"lines", roundReachBand(pull.Additions)}, {"author_grade", author + " / " + grade}, {"reviewer", pr.firstSeat}}
-		if pr.firstSeat == "" {
-			keys[2][1] = "unknown"
+		reviewer := pr.reviewerSeat()
+		if reviewer == "" {
+			reviewer = "unknown"
 		}
+		keys := [][2]string{{"lines", roundReachBand(pull.Additions)}, {"author_grade", author + " / " + grade}, {"reviewer", reviewer}}
 		for _, pair := range keys {
 			key := [3]string{week, pair[0], pair[1]}
 			row := counts[key]
@@ -194,15 +213,8 @@ func scanRoundReachDecisions(path, repo string, prs map[string]*roundReachPR) er
 			pr.earliest = ev.Time
 		}
 		if ev.Value.Seat != "" {
-			firstRound := ev.Value.FirstRound != nil && *ev.Value.FirstRound
-			if ev.Value.FirstRound == nil {
-				firstRound = ev.Value.Round == 1 && ev.Value.Pass == 1
-			}
-			if ev.Value.Head == "" {
-				if firstRound && pr.firstSeat == "" {
-					pr.firstSeat = ev.Value.Seat
-				}
-			} else {
+			seats := &pr.headless
+			if ev.Value.Head != "" {
 				idx, ok := pr.seatByHead[ev.Value.Head]
 				if !ok {
 					if pr.seatByHead == nil {
@@ -212,12 +224,14 @@ func scanRoundReachDecisions(path, repo string, prs map[string]*roundReachPR) er
 					pr.seatByHead[ev.Value.Head] = idx
 					pr.seatHeads = append(pr.seatHeads, roundReachSeatHead{})
 				}
-				head := &pr.seatHeads[idx]
-				if firstRound {
-					head.firstRound = ev.Value.Seat
-				}
-				if ev.Value.Pass == 2 && head.pass2 == "" {
-					head.pass2 = ev.Value.Seat
+				seats = &pr.seatHeads[idx]
+			}
+			if roundReachFirstRound(ev.Value) {
+				switch {
+				case ev.Value.Pass == 1 && seats.pass1 == "":
+					seats.pass1 = ev.Value.Seat
+				case ev.Value.Pass == 2 && seats.pass2 == "":
+					seats.pass2 = ev.Value.Seat
 				}
 			}
 		}
@@ -247,5 +261,8 @@ func roundReachBand(additions int) string {
 }
 
 func roundReachTrailers(body string) (author, grade string) {
+	// A CRLF line ending would otherwise stay in the trailer value and fail
+	// the line match, so the body is normalized first. Duplicates still count.
+	body = strings.ReplaceAll(body, "\r\n", "\n")
 	return trailer(body, "Mergewake-Author-Profile"), trailer(body, "Mergewake-Grade")
 }
