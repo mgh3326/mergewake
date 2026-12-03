@@ -47,12 +47,13 @@ var storeAlertMu sync.Mutex
 
 // ObserveStore judges the object cache's store once per daemon pass, after the
 // pass: ctx is the pass's context. A pass that made no store call changes
-// nothing. The store is down once a pass trips its breaker and stays down
-// while passes keep tripping; it recovers when a pass's store call succeeds
-// without a trip. The first down notice goes out once the outage has lasted
-// storeDownAfter, and a recovered notice follows only a down notice. Each
-// notice carries an event ID derived from the outage's start, so a retried
-// send is a duplicate, not a second notice.
+// nothing. A pass in which no store call succeeds and one trips the breaker
+// is down, and the store stays down while such passes keep coming. A pass
+// with at least one successful store call is available, even if a later call
+// in it tripped the breaker. The first down notice goes out once the outage
+// has lasted storeDownAfter, and a recovered notice follows only a down
+// notice. Each notice carries an event ID derived from the outage's start, so
+// a retried send is a duplicate, not a second notice.
 func (s *Service) ObserveStore(ctx context.Context) error {
 	o := github.StoreOutcomeOf(ctx)
 	if !o.Called {
@@ -67,10 +68,10 @@ func (s *Service) ObserveStore(ctx context.Context) error {
 	}
 	now := s.now().UTC()
 	switch {
-	case o.Tripped:
-		return s.storeDown(ctx, file, st, o.Err, now)
 	case o.Succeeded:
 		return s.storeUp(ctx, file, st, now)
+	case o.Tripped:
+		return s.storeDown(ctx, file, st, o.Err, now)
 	}
 	return nil
 }
