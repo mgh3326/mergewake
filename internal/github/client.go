@@ -593,6 +593,55 @@ type status struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// CheckSuite is the status GitHub reports for one check suite on a commit.
+type CheckSuite struct {
+	ID         int64     `json:"id"`
+	App        string    `json:"-"`
+	Status     string    `json:"status"`
+	Conclusion string    `json:"conclusion"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// HeadCheckSuites returns every check suite for sha in GitHub's response order.
+// Successful results are memoized for the current pass only.
+func (c *Client) HeadCheckSuites(ctx context.Context, repo, sha string) ([]CheckSuite, error) {
+	return memoized(ctx, c, memoKey{repo: repo, kind: "check-suites", id: sha}, func() ([]CheckSuite, error) {
+		var all []CheckSuite
+		for page := 1; page <= 100; page++ {
+			var response struct {
+				CheckSuites []struct {
+					ID  int64 `json:"id"`
+					App struct {
+						Slug string `json:"slug"`
+					} `json:"app"`
+					Status     string    `json:"status"`
+					Conclusion string    `json:"conclusion"`
+					CreatedAt  time.Time `json:"created_at"`
+					UpdatedAt  time.Time `json:"updated_at"`
+				} `json:"check_suites"`
+			}
+			route := fmt.Sprintf("%s/commits/%s/check-suites?per_page=100&page=%d", base(repo), sha, page)
+			if err := c.json(ctx, "GET", route, nil, &response); err != nil {
+				return nil, err
+			}
+			for _, suite := range response.CheckSuites {
+				all = append(all, CheckSuite{
+					ID: suite.ID, App: suite.App.Slug, Status: suite.Status,
+					Conclusion: suite.Conclusion, CreatedAt: suite.CreatedAt, UpdatedAt: suite.UpdatedAt,
+				})
+			}
+			if len(response.CheckSuites) < 100 {
+				break
+			}
+			if page == 100 {
+				return nil, errors.New("check pagination limit")
+			}
+		}
+		return all, nil
+	})
+}
+
 // checkEvidence is the per-name state of a head's checks plus the run or
 // status URL it was read from, and, for each name whose latest run is
 // cancelled, when that run completed.
