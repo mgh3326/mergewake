@@ -162,3 +162,44 @@ func TestSkippedCheckSuiteCompletesBetweenReads(t *testing.T) {
 		})
 	}
 }
+
+func TestSkippedCheckDiscoversNewSuiteDuringConfirmation(t *testing.T) {
+	for _, tt := range []struct {
+		name                      string
+		suiteVisible, laggingRuns bool
+	}{
+		{name: "suite visible on retry", suiteVisible: true},
+		{name: "suite still missing"},
+		{name: "suite still missing with lagging runs", laggingRuns: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const newJob = `{"id":3,"name":"Other job","status":"in_progress","app":{"slug":"github-actions"},"check_suite":{"id":3}}`
+			const newSuite = `{"id":3,"app":{"slug":"github-actions"},"status":"in_progress"}`
+			var suiteReads atomic.Int32
+			c := api(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/check-runs"):
+					runs := skippedGateRun + "," + newerJobRun
+					if suiteReadCount := suiteReads.Load(); suiteReadCount == 1 || (suiteReadCount > 1 && !tt.laggingRuns) {
+						runs += "," + newJob
+					}
+					fmt.Fprint(w, `{"check_runs":[`+runs+`]}`)
+				case strings.HasSuffix(r.URL.Path, "/statuses"):
+					fmt.Fprint(w, `[]`)
+				case strings.HasSuffix(r.URL.Path, "/check-suites"):
+					suites := oldSuite + "," + finishedSuite
+					if suiteReads.Add(1) > 1 && tt.suiteVisible {
+						suites += "," + newSuite
+					}
+					fmt.Fprint(w, `{"check_suites":[`+suites+`]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			states, _, err := c.CheckSnapshot(FreshEvidence(context.Background()), "o/r", testSHA, []string{"PR gate"})
+			if err != nil || states["PR gate"] != Pending || suiteReads.Load() != 2 {
+				t.Fatalf("CheckSnapshot = %v, %v with %d suite reads, want pending with two suite reads", states, err, suiteReads.Load())
+			}
+		})
+	}
+}
