@@ -2467,9 +2467,8 @@ workflow for it. The committer date is the clock because it needs no stored
 state, so a commit made long before it was pushed reaches the grace sooner than
 the push time alone would.
 
-A skipped or neutral required check is pending while a newer suite from the same
-app is unfinished, once a run from a newer suite of that app is visible. A queued
-suite older than 20 minutes with no check runs does not hold the gate.
+A skipped or neutral required check stays pending when the same check-run read
+shows an unfinished run from the same app in a newer suite.
 
 A mixed reason set is sent when any reason is author or human, and its text
 lists only those reasons. A set made only of internal waits sends nothing. A

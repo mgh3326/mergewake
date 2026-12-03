@@ -66,20 +66,7 @@ type passMemoKey struct{}
 // ctx. Request counts and cache counters stay with the ctx's RequestCounts, so
 // accounting runs across passes.
 func NewPass(ctx context.Context) context.Context {
-	return NewCheckObservation(context.WithValue(ctx, passMemoKey{}, &passMemo{}))
-}
-
-type checkObservationKey struct{}
-
-type checkObservation struct {
-	mu    sync.Mutex
-	heads map[memoKey]func() (orderedCheckRead, error)
-}
-
-// NewCheckObservation starts a fresh scope for ordered suite and run reads
-// while retaining the surrounding pass's memo, cache breaker and accounting.
-func NewCheckObservation(ctx context.Context) context.Context {
-	return context.WithValue(ctx, checkObservationKey{}, &checkObservation{})
+	return context.WithValue(ctx, passMemoKey{}, &passMemo{})
 }
 
 // memoOf is nil outside a pass; every passMemo method accepts nil.
