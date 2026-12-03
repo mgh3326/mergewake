@@ -171,7 +171,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	// A follow-up that cannot read an ACK or send is reported after this
 	// pass's new deliveries, so an unreachable hub never holds new findings.
 	// ACKs are still read before the active-hold check in followUpDeliveries.
-	changed, followErr2 := s.followUpDeliveries(ctx, r, pr, fb, ledger, o, verify)
+	changed, followErr2 := s.followUpDeliveries(ctx, r, pr, fb, ledger, o, verify, ladderLanded)
 	followErr = errors.Join(followErr, followErr2, dispErr)
 	inScope, outScope := s.undeliveredFindings(pr, fb, ledger, done, verify)
 	// The hub consult (review.round_rule.hub_consult) replaces the author
@@ -251,8 +251,9 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 				continue
 			}
 			// A consult still queued or running holds this round's findings;
-			// they go out with its outcome on a later pass.
-			consultReleased := st.LadderHoldExpired || st.LadderRefusalCode != "" || st.LadderEndedNoSuccessor
+			// they go out with its outcome on a later pass. A refused handoff (rc 2)
+			// releases them too: the step is settled, so no later pass expires its hold.
+			consultReleased := st.LadderHoldExpired || st.LadderRefusalCode != "" || st.LadderEndedNoSuccessor || st.LadderIntact
 			if consultPending && batch.scope == "author" && !consultReleased {
 				continue
 			}
@@ -274,10 +275,11 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 				changed = true
 				// The head's directive went with the handed-over findings: without
 				// this, the forced delivery (forceDirective) would send the same
-				// threads again with the directive.
-				st.setDirectiveSent(true, s.now().UTC())
-				if consultOn {
-					st.HubConsultOwed = false
+				// threads again with the directive. The handoff file carries no consult
+				// outcome, so an owed consult stays owed, with its directive unsent,
+				// until a delivery names that outcome.
+				if !consultOn || !st.HubConsultOwed {
+					st.setDirectiveSent(true, s.now().UTC())
 				}
 				_ = s.saveRoundRuleState(r.Name, n, st)
 				if len(leftOut) > 0 {
@@ -789,7 +791,10 @@ type ackReader interface {
 
 // followUpDeliveries resends an unacknowledged delivery once. Every unresolved
 // delivery keeps aging, including one acknowledged in the inbox.
-func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, ledger []findingsDelivery, o Options, verify fixCheck) (bool, error) {
+// landed is set on the pass whose escalate-author call landed a successor: the
+// successor already holds these findings, so no old-author resend runs on that
+// pass, even though the landing ended the owed step's hold.
+func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, ledger []findingsDelivery, o Options, verify fixCheck, landed bool) (bool, error) {
 	reader, canRead := s.Notifier.(ackReader)
 	window := s.Config.Daemon.PR.Findings.AckWindow()
 	now := s.now().UTC()
@@ -888,7 +893,7 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			d.AckedAt, d.AckBy, changed = now, "inbox", true
 			errs = append(errs, s.audit(r.Name, "findings-acked", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "head": d.Head}, o.DryRun))
 		case d.ResentAt.IsZero() && now.Sub(d.SentAt) >= window:
-			if s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+			if landed || s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
 				continue
 			}
 			if err := resolve(); err != nil {
@@ -920,7 +925,7 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			d.ResentAt, changed = now, true
 			errs = append(errs, s.audit(r.Name, "findings-resent", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane}, o.DryRun))
 		case !d.ResentAt.IsZero() && d.ReroutedAt.IsZero():
-			if s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+			if landed || s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
 				continue
 			}
 			// The author this delivery went to has finished and left no pane:

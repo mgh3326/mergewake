@@ -21,7 +21,7 @@ func TestLadderHoldStopsAuthorFollowupResends(t *testing.T) {
 		t.Fatal(err)
 	}
 	ledger := []findingsDelivery{{ID: "prior", PR: 7, Head: shaA, Scope: "author", Threads: []string{"T1"}, Lane: "w-7", SentAt: now.Add(-16 * time.Minute), Text: "[mergewake] FINDINGS for lane w-7:"}}
-	changed, err := s.followUpDeliveries(context.Background(), r, github.Pull{Number: 7, Head: github.Ref{SHA: shaA}}, github.ReviewFeedback{Threads: []github.ReviewThread{ownFinding("T1", "high", 1)}}, ledger, Options{}, nil)
+	changed, err := s.followUpDeliveries(context.Background(), r, github.Pull{Number: 7, Head: github.Ref{SHA: shaA}}, github.ReviewFeedback{Threads: []github.ReviewThread{ownFinding("T1", "high", 1)}}, ledger, Options{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

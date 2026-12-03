@@ -384,7 +384,9 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 			if routeErr != nil {
 				return "", "", false, routeErr
 			}
-			if route.lane == lane {
+			// Only a route that resolved an author shows the trailer names it: with
+			// none, the route falls back to the same trailer, so equality proves nothing.
+			if route.resolvedAuthor && route.lane == lane {
 				lane, via = s.ownerLane(r), "outside-finding dispute; author destination sent to owner"
 			}
 		}

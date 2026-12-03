@@ -54,9 +54,10 @@ type roundRuleStatsBucket struct {
 
 // RoundRuleStats counts the round-ladder audit rows in each repo's
 // decisions.jsonl under stateDir, per ISO week. Rows before since or at/after
-// until are left out; a zero bound leaves that side open. It only reads: a malformed line is
+// until are left out; a nil bound leaves that side open, while a set bound
+// applies even at the zero instant. It only reads: a malformed line is
 // counted in Skipped and not audited elsewhere.
-func RoundRuleStats(stateDir string, repos []config.Repo, since, until time.Time) (RoundRuleStatsResult, error) {
+func RoundRuleStats(stateDir string, repos []config.Repo, since, until *time.Time) (RoundRuleStatsResult, error) {
 	res := RoundRuleStatsResult{Rows: []RoundRuleStatsRow{}}
 	buckets := map[[2]string]*roundRuleStatsBucket{}
 	for _, repo := range repos {
@@ -78,7 +79,7 @@ func RoundRuleStats(stateDir string, repos []config.Repo, since, until time.Time
 	return res, nil
 }
 
-func scanRoundRuleStats(path, repo string, since, until time.Time, buckets map[[2]string]*roundRuleStatsBucket, skipped *int) error {
+func scanRoundRuleStats(path, repo string, since, until *time.Time, buckets map[[2]string]*roundRuleStatsBucket, skipped *int) error {
 	f, e := os.Open(path)
 	if errors.Is(e, fs.ErrNotExist) {
 		return nil
@@ -102,10 +103,10 @@ func scanRoundRuleStats(path, repo string, since, until time.Time, buckets map[[
 			*skipped++
 			continue
 		}
-		if !since.IsZero() && ev.Time.Before(since) {
+		if since != nil && ev.Time.Before(*since) {
 			continue
 		}
-		if !until.IsZero() && !ev.Time.Before(until) {
+		if until != nil && !ev.Time.Before(*until) {
 			continue
 		}
 		if !isRoundRuleCall(ev.Command) {
@@ -130,7 +131,7 @@ func isRoundRuleCall(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "ladder-hold", "ladder-hold-expired", "ladder-hold-extended":
+	case "ladder-hold", "ladder-hold-expired", "ladder-hold-extended", "ladder-no-job":
 		return false
 	}
 	if strings.HasPrefix(cmd, "ladder-owner-") {

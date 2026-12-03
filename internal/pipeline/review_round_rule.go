@@ -279,6 +279,10 @@ type roundRuleState struct {
 	// LadderEndedEventSent marks its one owner-lane decision event delivered.
 	LadderEndedNoSuccessor bool `json:"ladder_ended_no_successor,omitempty"`
 	LadderEndedEventSent   bool `json:"ladder_ended_event_sent,omitempty"`
+	// LadderIntact records a terminal rc 2 refusal: panewire refused the handoff
+	// and the author stays, whatever the refusal's code. It releases a queued
+	// consult's hold, since no later pass can expire the settled step.
+	LadderIntact bool `json:"ladder_intact,omitempty"`
 	// LadderSkippedClosed records the one terminal skip when GitHub says the PR
 	// closed before an owed author escalation could be sent.
 	LadderSkippedClosed    bool   `json:"ladder_skipped_closed,omitempty"`
@@ -394,8 +398,9 @@ func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, s
 	}
 
 	// The hold is past ladderHoldBound only because the author pane is busy.
-	// Audit that once per PR, and persist the flag when reporting.
-	if !st.LadderHoldExtended && s.now().Sub(since) >= ladderHoldBound {
+	// Audit that once per PR, and persist the flag when reporting. A pass with
+	// nothing held extended nothing, so it does not use up the one audit.
+	if !st.LadderHoldExtended && s.now().Sub(since) >= ladderHoldBound && (count > 0 || len(st.LadderHeldFindings) > 0) {
 		fields["reason"] = st.LadderDeferredReason
 		if err := s.audit(r.Name, "ladder-hold-extended", fields, o.DryRun); err != nil {
 			return true, err
@@ -707,7 +712,9 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	job, _, _, _ := s.boundJob(ctx, task)
 	if job == "" {
 		// Nothing is bound to escalate yet: the step stays owed for a later
-		// evaluation, and the round records the gap once.
+		// evaluation, and the round records the gap once. No attempt runs, so a
+		// deferred reason from an earlier attempt no longer describes the hold.
+		st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 		if st.LadderNoJobHead != pr.Head.SHA {
 			st.LadderNoJobHead = pr.Head.SHA
 			_ = s.audit(r.Name, "ladder-no-job", map[string]any{"pr": pr.Number, "round": ladderRound, "head": pr.Head.SHA, "task": task}, o.DryRun)
@@ -909,6 +916,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			intact["notified"] = notified
 		}
 		st.setEscalated(true, now, outputStr)
+		st.LadderIntact = true
 		if !relayed {
 			// Empty output must still owe the owner a notice: an empty text
 			// would skip the send and leave the refusal owed with no retry.
@@ -1147,9 +1155,15 @@ func (s *Service) ladderOwnerLane(ctx context.Context, r config.Repo, pr github.
 		return owner
 	}
 	author := jobLane(job)
+	if trailer != "" && taskLane == trailer && job.OwnerLane == trailer && trailer != author {
+		return trailer
+	}
+	// An unconfirmed trailer (it names the author, say) does not decide the owner.
+	// The task lane still does when the job names it as owner and it is not the
+	// author's lane; with no trailer, any task lane that is not the author's counts.
 	if trailer != "" {
-		if taskLane == trailer && job.OwnerLane == trailer && trailer != author {
-			return trailer
+		if taskLane == job.OwnerLane && taskLane != author {
+			return taskLane
 		}
 		return owner
 	}

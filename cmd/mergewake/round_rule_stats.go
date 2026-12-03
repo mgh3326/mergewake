@@ -45,7 +45,15 @@ func runRoundRuleStats(ctx context.Context, args []string, out, stderr io.Writer
 	if e != nil {
 		return fmt.Errorf("%v; %s", e, roundRuleStatsUsage)
 	}
-	if !from.IsZero() && !to.IsZero() && !to.After(from) {
+	// A flag that was given is a bound even when it parses to the zero time.
+	var fromBound, toBound *time.Time
+	if *since != "" {
+		fromBound = &from
+	}
+	if *until != "" {
+		toBound = &to
+	}
+	if fromBound != nil && toBound != nil && !toBound.After(*fromBound) {
 		return errors.New("--until must be after --since; " + roundRuleStatsUsage)
 	}
 	c, e := config.Load(config.Expand(*cfg))
@@ -60,7 +68,7 @@ func runRoundRuleStats(ctx context.Context, args []string, out, stderr io.Writer
 		}
 		repos = []config.Repo{r}
 	}
-	res, e := pipeline.RoundRuleStats(c.StateDir, repos, from, to)
+	res, e := pipeline.RoundRuleStats(c.StateDir, repos, fromBound, toBound)
 	if e != nil {
 		return e
 	}
