@@ -203,3 +203,39 @@ func TestSkippedCheckDiscoversNewSuiteDuringConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestSkippedCheckConfirmsRetainedCandidateAfterSuiteRetry(t *testing.T) {
+	const newJob = `{"id":3,"name":"Other job","status":"in_progress","app":{"slug":"github-actions"},"check_suite":{"id":3}}`
+	const newSuite = `{"id":3,"app":{"slug":"github-actions"},"status":"completed","conclusion":"failure"}`
+	const newGateFailure = `{"id":4,"name":"PR gate","status":"completed","conclusion":"failure","app":{"slug":"github-actions"},"check_suite":{"id":3}}`
+	var suiteReads atomic.Int32
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			runs := skippedGateRun
+			switch suiteReads.Load() {
+			case 0:
+				runs += "," + newerJobRun + "," + newJob
+			case 1:
+				// The confirmation response has fallen behind the first read.
+			default:
+				runs += "," + newGateFailure
+			}
+			fmt.Fprint(w, `{"check_runs":[`+runs+`]}`)
+		case strings.HasSuffix(r.URL.Path, "/statuses"):
+			fmt.Fprint(w, `[]`)
+		case strings.HasSuffix(r.URL.Path, "/check-suites"):
+			suites := oldSuite + "," + finishedSuite
+			if suiteReads.Add(1) > 1 {
+				suites += "," + newSuite
+			}
+			fmt.Fprint(w, `{"check_suites":[`+suites+`]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	states, _, err := c.CheckSnapshot(FreshEvidence(context.Background()), "o/r", testSHA, []string{"PR gate"})
+	if err != nil || states["PR gate"] != Red || suiteReads.Load() != 2 {
+		t.Fatalf("CheckSnapshot = %v, %v with %d suite reads, want red with two suite reads", states, err, suiteReads.Load())
+	}
+}

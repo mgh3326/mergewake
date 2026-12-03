@@ -683,8 +683,8 @@ func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, ev 
 				active[suite.App] = max(active[suite.App], suite.ID)
 			}
 		}
-		for _, suite := range ev.skippedSuites {
-			if active[suite.app] <= suite.id && completed[suite.app] > suite.id {
+		for name, suite := range candidates {
+			if ev.states[name] == Skipped && active[suite.app] <= suite.id && completed[suite.app] > suite.id {
 				// A suite can publish the missing run and finish after the first
 				// run read. Confirm the fold after observing its completion.
 				ev, err = c.checkEvidence(pastCache(ctx), repo, sha, preserveVerdicts)
