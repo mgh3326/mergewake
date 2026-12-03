@@ -659,7 +659,7 @@ type checkEvidence struct {
 	skippedSuites map[string]checkSuiteRef
 }
 
-func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, ev checkEvidence) (checkEvidence, error) {
+func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, ev checkEvidence, preserveVerdicts bool) (checkEvidence, error) {
 	if len(ev.skippedSuites) == 0 {
 		return ev, nil
 	}
@@ -668,9 +668,23 @@ func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, ev 
 		return checkEvidence{}, err
 	}
 	active := map[string]int64{}
+	completed := map[string]int64{}
 	for _, suite := range suites {
-		if suite.Status != "completed" && suite.ID > active[suite.App] {
-			active[suite.App] = suite.ID
+		if suite.Status == "completed" {
+			completed[suite.App] = max(completed[suite.App], suite.ID)
+		} else {
+			active[suite.App] = max(active[suite.App], suite.ID)
+		}
+	}
+	for _, suite := range ev.skippedSuites {
+		if active[suite.app] <= suite.id && completed[suite.app] > suite.id {
+			// A suite can publish the missing run and finish after the first
+			// run read. Confirm the fold after observing its completion.
+			ev, err = c.checkEvidence(pastCache(ctx), repo, sha, preserveVerdicts)
+			if err != nil {
+				return checkEvidence{}, err
+			}
+			break
 		}
 	}
 	// The underlying fold may be shared by cached per-check reads.
@@ -819,7 +833,7 @@ func (c *Client) Check(ctx context.Context, repo, sha string, required []string)
 	if e != nil {
 		return Pending, e
 	}
-	ev, e = c.resolveSkippedChecks(ctx, repo, sha, ev)
+	ev, e = c.resolveSkippedChecks(ctx, repo, sha, ev, false)
 	if e != nil {
 		return Pending, e
 	}
@@ -915,7 +929,7 @@ func (c *Client) headChecks(ctx context.Context, repo, sha string) (checkEvidenc
 	if err != nil {
 		return checkEvidence{}, err
 	}
-	return c.resolveSkippedChecks(ctx, repo, sha, ev)
+	return c.resolveSkippedChecks(ctx, repo, sha, ev, true)
 }
 
 type Review struct {

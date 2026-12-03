@@ -123,3 +123,42 @@ func TestStoredChecksDeclineSkippedCheckNeedingSuites(t *testing.T) {
 		t.Fatalf("suite resolution introduced shadow mismatches: %v", diffs)
 	}
 }
+
+func TestSkippedCheckSuiteCompletesBetweenReads(t *testing.T) {
+	for _, aggregate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("aggregate=%v", aggregate), func(t *testing.T) {
+			var suiteObserved atomic.Bool
+			c := api(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/check-runs"):
+					runs := skippedGateRun + "," + newerJobRun
+					if suiteObserved.Load() {
+						runs += "," + failedGateRun
+					}
+					fmt.Fprint(w, `{"check_runs":[`+runs+`]}`)
+				case strings.HasSuffix(r.URL.Path, "/statuses"):
+					fmt.Fprint(w, `[]`)
+				case strings.HasSuffix(r.URL.Path, "/check-suites"):
+					suiteObserved.Store(true)
+					fmt.Fprint(w, `{"check_suites":[`+oldSuite+","+finishedSuite+`]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			ctx := FreshEvidence(context.Background())
+			required := []string{"PR gate"}
+			var got CI
+			var err error
+			if aggregate {
+				got, err = c.Check(ctx, "o/r", testSHA, required)
+			} else {
+				var states map[string]CI
+				states, err = c.CheckStates(ctx, "o/r", testSHA, required)
+				got = states["PR gate"]
+			}
+			if got != Red || err != nil {
+				t.Fatalf("got %s, %v, want red from the gate run reported as the suite completed", got, err)
+			}
+		})
+	}
+}
