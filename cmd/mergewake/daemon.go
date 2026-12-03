@@ -128,6 +128,11 @@ func runDaemonLoops(ctx context.Context, s *pipeline.Service, gh *github.Client,
 				// the journal's difference between two lines is the interval's rate.
 				log.Info("hk requests", "role", role, "routes", integrations.HKRouteCounts())
 				log.Info("github requests", append(queue, "hk_state_writes", state.Writes, "hk_state_stale", state.Stale, "hk_state_rejected", state.Rejected, "hk_state_unavailable", state.Unavailable, "hk_state_merged_skipped", state.Skipped, "hk_state_unchanged", state.Unchanged, "role", role, "total", total, "cache_hits", cache.Hits, "cache_misses", cache.Misses, "memo_hits", cache.MemoHits, "not_modified", cache.NotModified, "by_credential", counts.ByCredential(), "rate_remaining", gh.RateRemaining(), "gate_wait_ms", counts.GateWaitMax().Milliseconds(), "hk_review_hits", reviews.Hits, "hk_review_misses", reviews.Misses, "hk_review_mismatches", reviews.Mismatches, "routes", requests[:min(len(requests), 10)])...)
+				// The object cache store is judged after each pass, once its breaker
+				// has had its say (see pipeline.Service.ObserveStore).
+				if err := s.ObserveStore(ctx); err != nil {
+					log.Warn("object cache store alert", "role", role, "error", err.Error())
+				}
 			}()
 			// The pr role runs every repository at once: a pass is as long as
 			// its slowest repository, not their sum, so no repository starves

@@ -63,6 +63,7 @@ func (c *Client) cacheGet(ctx context.Context, repo, kind, sha, path string) ([]
 		c.cacheFailed(p, err)
 		return nil, false
 	}
+	p.storeSucceeded()
 	return body, found
 }
 
@@ -75,13 +76,15 @@ func (c *Client) cachePut(ctx context.Context, repo, kind, sha, path string, bod
 	defer cancel()
 	if err := c.Objects.PutObject(ctx, repo, kind, strings.ToLower(sha), path, body); err != nil {
 		c.cacheFailed(p, err)
+		return
 	}
+	p.storeSucceeded()
 }
 
 // cacheFailed logs the first cache error of a pass and switches the cache off
 // for the rest of it. Without a pass there is no breaker, so every error logs.
 func (c *Client) cacheFailed(p *passMemo, err error) {
-	if !p.tripCache() {
+	if !p.tripCache(err) {
 		return
 	}
 	var out io.Writer = c.Stderr

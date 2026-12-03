@@ -302,3 +302,31 @@ func TestCommitCachedAsSmallDecodedForm(t *testing.T) {
 		t.Fatalf("cached commit differs:\n%+v\n%+v", hit, live)
 	}
 }
+
+func TestStoreOutcomeOfReportsTheBreakerAndSuccess(t *testing.T) {
+	if got := StoreOutcomeOf(context.Background()); got != (StoreOutcome{}) {
+		t.Fatalf("outside a pass: %+v", got)
+	}
+	failure := errors.New("get failed")
+	var srv repoServer
+	c := srv.client(t, []byte("payload"))
+	c.Stderr = &bytes.Buffer{}
+
+	c.Objects = &fakeCache{getErr: failure}
+	ctx, _ := CountRequests(context.Background(), "pr")
+	if _, e := c.ReadFile(ctx, "example/project", testSHA, "a/b.txt"); e != nil {
+		t.Fatal(e)
+	}
+	if got := StoreOutcomeOf(ctx); !got.Called || !got.Tripped || got.Succeeded || got.Err != failure {
+		t.Fatalf("failing store: %+v", got)
+	}
+
+	c.Objects = &fakeCache{}
+	ctx, _ = CountRequests(context.Background(), "pr")
+	if _, e := c.ReadFile(ctx, "example/project", testSHA, "a/b.txt"); e != nil {
+		t.Fatal(e)
+	}
+	if got := StoreOutcomeOf(ctx); !got.Called || got.Tripped || !got.Succeeded || got.Err != nil {
+		t.Fatalf("healthy store: %+v", got)
+	}
+}
