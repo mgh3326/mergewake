@@ -3023,3 +3023,16 @@ For the MySQL HeatWave `mergewake` endpoint with a private CA named
 and use `tls=mergewake-ca` in the DSN, even when the connection address is an IP.
 Keep DSNs and certificate contents out of YAML, source control, logs and command
 arguments.
+
+The GitHub object cache uses this store, and its health is judged after each
+daemon pass. When every store call in a pass fails, the pass trips the cache
+breaker; once that outage has lasted 10 minutes, mergewake sends one
+`store unavailable` notice to `store.alert_lane` (an optional key; when unset,
+the liveness lane, with the same fallbacks). The first later pass whose store
+call succeeds sends one `store available again` notice, and only when a down
+notice went out. Each outage is announced at most once, including across
+daemon restarts: its state is kept in `<state_dir>/store-alert.json` (mode
+0600). A refused send is retried on the next pass under the same event ID, so
+it is still delivered once. A blip shorter than 10 minutes sends nothing, and a
+host without `MERGEWAKE_MYSQL_*` never alerts. The notices carry the store
+error text that the log line prints, and never the DSN.

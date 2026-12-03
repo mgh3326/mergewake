@@ -32,6 +32,32 @@ type passMemo struct {
 	entries   map[memoKey]memoEntry
 	starts    map[memoKey]uint64
 	cacheDown bool
+	// storeCalled, storeOK and storeErr record the pass's object-cache calls
+	// for StoreOutcomeOf: whether any was made, whether one returned without
+	// error, and the failure that tripped the breaker.
+	storeCalled, storeOK bool
+	storeErr             error
+}
+
+// StoreOutcome is what one pass's object-cache calls did to the store. Called
+// is whether any call was made. Tripped is whether a call failed and switched
+// the cache off for the pass; Err is that first failure, the error the log
+// line prints. Succeeded is whether any call returned without error.
+type StoreOutcome struct {
+	Called, Tripped, Succeeded bool
+	Err                        error
+}
+
+// StoreOutcomeOf reports the object-cache outcome of ctx's pass. Outside a
+// pass it is the zero outcome.
+func StoreOutcomeOf(ctx context.Context) StoreOutcome {
+	m := memoOf(ctx)
+	if m == nil {
+		return StoreOutcome{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return StoreOutcome{Called: m.storeCalled, Tripped: m.cacheDown, Succeeded: m.storeOK, Err: m.storeErr}
 }
 
 type passMemoKey struct{}
@@ -100,16 +126,32 @@ func (m *passMemo) cacheOff() bool {
 }
 
 // tripCache switches the cache off for the pass and reports whether this call
-// did it, so the caller logs once. Outside a pass it always reports true.
-func (m *passMemo) tripCache() bool {
+// did it, so the caller logs once; the call that trips it records err. Outside
+// a pass it always reports true.
+func (m *passMemo) tripCache(err error) bool {
 	if m == nil {
 		return true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.storeCalled = true
 	was := m.cacheDown
 	m.cacheDown = true
+	if !was {
+		m.storeErr = err
+	}
 	return !was
+}
+
+// storeSucceeded records a store call that returned without error.
+func (m *passMemo) storeSucceeded() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.storeCalled = true
+	m.storeOK = true
 }
 
 // memoized returns the pass's newest successful result for k while no write to

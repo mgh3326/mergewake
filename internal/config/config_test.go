@@ -1200,3 +1200,17 @@ func TestLoadWatchConfirmWindow(t *testing.T) {
 		}
 	})
 }
+
+// store.alert_lane decodes, and is the only key the store section takes.
+func TestStoreAlertLaneDecodes(t *testing.T) {
+	var c Config
+	if e := Decode(strings.NewReader("store:\n  alert_lane: example-lane\n"), &c); e != nil {
+		t.Fatal(e)
+	}
+	if c.Store.AlertLane != "example-lane" {
+		t.Fatalf("alert_lane = %q", c.Store.AlertLane)
+	}
+	if e := Decode(strings.NewReader("store:\n  lane: example-lane\n"), &Config{}); e == nil {
+		t.Fatal("an unknown store key must be refused")
+	}
+}

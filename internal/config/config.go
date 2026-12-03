@@ -655,6 +655,13 @@ const (
 	DefaultReviewRetryMaxDeferredHours  = 24
 )
 
+// Store configures the GitHub object cache's store (MERGEWAKE_MYSQL_*).
+type Store struct {
+	// AlertLane receives the one down and one recovered notice per outage.
+	// Empty means the liveness lane.
+	AlertLane string `yaml:"alert_lane"`
+}
+
 // Liveness configures the daily fleet-wide liveness checks (hk 5109).
 type Liveness struct {
 	Lane       string             `yaml:"lane"`
@@ -1030,6 +1037,7 @@ type Config struct {
 	Notifier           Notifier    `yaml:"notifier"`
 	Sink               Sink        `yaml:"sink"`
 	Liveness           Liveness    `yaml:"liveness"`
+	Store              Store       `yaml:"store"`
 }
 
 func Decode(r io.Reader, v any) error {
