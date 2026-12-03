@@ -175,14 +175,44 @@ func (s *Service) ReleaseWakePass(ctx context.Context, r config.Repo, o Options)
 		lane = s.ownerLane(r)
 	}
 	id := fmt.Sprintf("mergewake-deployable-%s-%s-%s", eventIDPart(owner), eventIDPart(repo), eventIDPart(candidate.Release.TagName))
-	if err := s.Notifier.Notify(ctx, integrations.Event{ID: id, Text: text, Lane: lane, Type: "order", Priority: "normal"}); err != nil {
+	// The order for this tag may already sit in the lane under the ID that
+	// came before the hex form. Panewire's duplicate check only matches the
+	// same ID, so it cannot stop a second send under the new one: look first.
+	legacyID := fmt.Sprintf("mergewake-deployable-%s-%s-%s", owner, repo, candidate.Release.TagName)
+	delivered, err := s.legacyOrderDelivered(ctx, lane, legacyID)
+	if err != nil {
 		return err
 	}
-	if err := s.audit(r.Name, "release-wake", map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane}, false); err != nil {
-		return err
+	if delivered {
+		if err := s.audit(r.Name, "release-wake-legacy-delivered", map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane, "event_id": legacyID}, false); err != nil {
+			return err
+		}
+	} else {
+		if err := s.Notifier.Notify(ctx, integrations.Event{ID: id, Text: text, Lane: lane, Type: "order", Priority: "normal"}); err != nil {
+			return err
+		}
+		if err := s.audit(r.Name, "release-wake", map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane}, false); err != nil {
+			return err
+		}
 	}
 	state.LastAnnouncedTag = candidate.Release.TagName
 	return fsutil.WriteJSON(file, state)
+}
+
+// legacyOrderDelivered reports whether the lane's inbox already holds the
+// event under id. Only a notifier that reads an inbox (integrations.Panewire)
+// has such a record; the others never deliver to one, so they report false.
+func (s *Service) legacyOrderDelivered(ctx context.Context, lane, id string) (bool, error) {
+	reader, ok := s.Notifier.(ackReader)
+	if !ok {
+		return false, nil
+	}
+	events, err := reader.AckedEvents(ctx, lane)
+	if err != nil {
+		return false, err
+	}
+	_, held := events[id]
+	return held, nil
 }
 
 func eventIDPart(value string) string {
