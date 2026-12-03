@@ -23,11 +23,13 @@ import (
 var storeTestSHA = strings.Repeat("a", 40)
 
 // storeFake is the object cache store. While down is set every call fails
-// with it; otherwise a read misses and a write is kept.
+// with it; otherwise a read misses and a write is kept. While writeDown is set
+// only the writes fail, so a pass can read successfully and then fail.
 type storeFake struct {
-	mu    sync.Mutex
-	down  error
-	calls int
+	mu        sync.Mutex
+	down      error
+	writeDown error
+	calls     int
 }
 
 func (f *storeFake) GetObject(context.Context, string, string, string, string) ([]byte, bool, error) {
@@ -41,13 +43,22 @@ func (f *storeFake) PutObject(context.Context, string, string, string, string, [
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	return f.down
+	if f.down != nil {
+		return f.down
+	}
+	return f.writeDown
 }
 
 func (f *storeFake) setDown(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.down = err
+}
+
+func (f *storeFake) setWriteDown(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writeDown = err
 }
 
 // storeNotifier records every notice it is asked to send; the first failNext
@@ -190,6 +201,72 @@ func TestStoreAlertBlipSendsNothing(t *testing.T) {
 	}
 	if len(n.attempts) != 0 {
 		t.Fatalf("a 5 minute blip sent %+v", n.attempts)
+	}
+}
+
+// A pass whose store call succeeds and then fails once is available: a store
+// that drops one call per pass for 15 minutes is not down, so no down notice
+// is sent and no outage starts.
+func TestStoreAlertMixedPassIsNotDown(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	now := start
+	store := &storeFake{writeDown: errors.New("server database unavailable")}
+	n := &storeNotifier{}
+	c := storeClient(t, store)
+	s := storeService(dir, n, &now)
+
+	for _, min := range []int{0, 5, 11, 15} {
+		now = start.Add(time.Duration(min) * time.Minute)
+		if err := storePass(t, c, s); err != nil {
+			t.Fatalf("pass at %d min: %v", min, err)
+		}
+	}
+	if len(n.attempts) != 0 {
+		t.Fatalf("mixed passes sent %+v, want nothing", n.attempts)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "store-alert.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("state file after mixed passes: %v, want none (no down_since)", err)
+	}
+}
+
+// After a down notice was sent, a mixed pass counts as available: it sends
+// exactly one recovered notice and removes the state.
+func TestStoreAlertMixedPassRecoversAfterDownNotice(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	now := start
+	store := &storeFake{down: errors.New("server database unavailable")}
+	n := &storeNotifier{}
+	c := storeClient(t, store)
+	s := storeService(dir, n, &now)
+	for _, min := range []int{0, 5, 11} {
+		now = start.Add(time.Duration(min) * time.Minute)
+		if err := storePass(t, c, s); err != nil {
+			t.Fatalf("pass at %d min: %v", min, err)
+		}
+	}
+
+	store.setDown(nil)
+	store.setWriteDown(errors.New("server database unavailable"))
+	for _, min := range []int{12, 13} {
+		now = start.Add(time.Duration(min) * time.Minute)
+		if err := storePass(t, c, s); err != nil {
+			t.Fatalf("mixed pass at %d min: %v", min, err)
+		}
+	}
+	if got := len(n.sentWith("[mergewake] store unavailable")); got != 1 {
+		t.Fatalf("%d down notices, want 1: %+v", got, n.sent)
+	}
+	recovered := n.sentWith("[mergewake] store available again")
+	if len(recovered) != 1 {
+		t.Fatalf("%d recovered notices, want 1: %+v", len(recovered), n.sent)
+	}
+	if recovered[0].Text != "[mergewake] store available again after 12 min (down since 2026-12-03T00:00:00Z)" {
+		t.Fatalf("recovered text %q", recovered[0].Text)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "store-alert.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("state file after recovery: %v, want removed", err)
 	}
 }
 
