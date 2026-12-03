@@ -188,4 +188,9 @@ if [ "$age" -gt "$sync_deadline" ] && [ "$sync_ok" -eq 0 ]; then
 	exit 1
 fi
 
+# The daemon is working; only its object cache store is down, and a rollback would not fix that.
+if grep -Fq 'GitHub object cache unavailable' "$journal_file"; then
+	printf '%s\n' 'degraded: GitHub object cache unavailable (reads go to GitHub)'
+fi
+
 exit 0
