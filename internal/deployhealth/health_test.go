@@ -9,6 +9,11 @@ import (
 	"testing"
 )
 
+// cacheUnavailableRow is the plain-text line the daemon prints when its object cache store is down.
+const cacheUnavailableRow = "mergewake: GitHub object cache unavailable; reading from GitHub: connection refused\n"
+
+const degradedLine = "degraded: GitHub object cache unavailable (reads go to GitHub)"
+
 func TestHealthHook(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -21,6 +26,8 @@ func TestHealthHook(t *testing.T) {
 		journalExit  int
 		syncDeadline string
 		want         int
+		checkOutput  bool
+		wantOutput   string
 	}{
 		{name: "wrapper pending at 5 seconds", pid: "123", age: "5", exe: "/opt/mergewake-wrapper", argv: "wrapper", want: 0},
 		{name: "wrapper after 15 seconds", pid: "123", age: "20", exe: "/home/test/.local/bin/mergewake", argv: "wrapper", want: 1},
@@ -37,6 +44,10 @@ func TestHealthHook(t *testing.T) {
 		{name: "sync without errors at 175 seconds", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"msg":"hk change sync run","errors":0}` + "\n", want: 0},
 		{name: "sync with errors at 175 seconds", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"msg":"hk change sync run","errors":2}` + "\n", want: 1},
 		{name: "sync deadline override", pid: "123", age: "65", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", syncDeadline: "60", want: 1},
+		{name: "cache unavailable is degraded", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: cacheUnavailableRow + `{"msg":"hk change sync run","errors":0}` + "\n", want: 0, checkOutput: true, wantOutput: degradedLine + "\n"},
+		{name: "healthy without cache line prints nothing", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: `{"msg":"hk change sync run","errors":0}` + "\n", want: 0, checkOutput: true},
+		{name: "cache unavailable with other error stays unhealthy", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: cacheUnavailableRow + `{"level":"ERROR","msg":"database unavailable"}` + "\n" + `{"msg":"hk change sync run","errors":0}` + "\n", want: 1, checkOutput: true, wantOutput: "unhealthy: error row \"database unavailable\"\n"},
+		{name: "cache unavailable without sync stays unhealthy", pid: "123", age: "175", exe: "/home/test/.local/bin/mergewake", argv: "mergewake daemon", journal: cacheUnavailableRow, want: 1, checkOutput: true, wantOutput: "unhealthy: no successful hk change sync run\n"},
 		{name: "missing pid", pid: "123", age: "130", want: 1},
 		{name: "bad usage", pid: "not-a-pid", want: 2},
 	}
@@ -109,6 +120,9 @@ func TestHealthHook(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Fatalf("exit = %d, want %d; output: %s", got, tt.want, output)
+			}
+			if tt.checkOutput && string(output) != tt.wantOutput {
+				t.Fatalf("output = %q, want %q", output, tt.wantOutput)
 			}
 		})
 	}
