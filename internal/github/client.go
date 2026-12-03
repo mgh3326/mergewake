@@ -725,24 +725,24 @@ func (c *Client) readOrderedChecks(ctx context.Context, repo, sha string, preser
 		}
 		return result, nil
 	}
-	pass := memoOf(ctx)
-	if pass == nil {
+	observation, _ := ctx.Value(checkObservationKey{}).(*checkObservation)
+	if observation == nil {
 		return read()
 	}
 
 	// Share the ordered observation across required-name sets and fold modes.
 	// Each caller still checks its initial evidence for signs of a lagging read.
-	key := memoKey{client: c, repo: normalizeMemoRepo(repo), kind: "ordered-checks", id: sha}
-	pass.mu.Lock()
-	load := pass.orderedChecks[key]
+	key := memoKey{client: c, repo: normalizeMemoRepo(repo), id: sha}
+	observation.mu.Lock()
+	load := observation.heads[key]
 	if load == nil {
 		load = sync.OnceValues(read)
-		if pass.orderedChecks == nil {
-			pass.orderedChecks = map[memoKey]func() (orderedCheckRead, error){}
+		if observation.heads == nil {
+			observation.heads = map[memoKey]func() (orderedCheckRead, error){}
 		}
-		pass.orderedChecks[key] = load
+		observation.heads[key] = load
 	}
-	pass.mu.Unlock()
+	observation.mu.Unlock()
 	return load()
 }
 

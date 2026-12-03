@@ -464,7 +464,9 @@ func (s *Service) mergePinned(ctx context.Context, r config.Repo, pr github.Pull
 	if !p.Enabled {
 		return errors.New("landing policy changed during decision")
 	}
-	v, e := s.mergeGate(ctx, r, freshPR, p, fresh)
+	// A suite can be queued while Land waits for the lock, before any of
+	// its runs appear on the head. Read suites again for this gate.
+	v, e := s.mergeGate(github.NewCheckObservation(ctx), r, freshPR, p, fresh)
 	if e != nil {
 		return e
 	}

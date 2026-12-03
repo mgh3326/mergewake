@@ -28,11 +28,10 @@ type memoEntry struct {
 // passMemo is one pass's memo and cache breaker. A pass that repeats (watch,
 // agent) starts a new one each iteration with NewPass.
 type passMemo struct {
-	mu            sync.Mutex
-	entries       map[memoKey]memoEntry
-	starts        map[memoKey]uint64
-	orderedChecks map[memoKey]func() (orderedCheckRead, error)
-	cacheDown     bool
+	mu        sync.Mutex
+	entries   map[memoKey]memoEntry
+	starts    map[memoKey]uint64
+	cacheDown bool
 	// storeCalled, storeOK and storeErr record the pass's object-cache calls
 	// for StoreOutcomeOf: whether any was made, whether one returned without
 	// error, and the failure that tripped the breaker.
@@ -67,7 +66,20 @@ type passMemoKey struct{}
 // ctx. Request counts and cache counters stay with the ctx's RequestCounts, so
 // accounting runs across passes.
 func NewPass(ctx context.Context) context.Context {
-	return context.WithValue(ctx, passMemoKey{}, &passMemo{})
+	return NewCheckObservation(context.WithValue(ctx, passMemoKey{}, &passMemo{}))
+}
+
+type checkObservationKey struct{}
+
+type checkObservation struct {
+	mu    sync.Mutex
+	heads map[memoKey]func() (orderedCheckRead, error)
+}
+
+// NewCheckObservation starts a fresh scope for ordered suite and run reads
+// while retaining the surrounding pass's memo, cache breaker and accounting.
+func NewCheckObservation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, checkObservationKey{}, &checkObservation{})
 }
 
 // memoOf is nil outside a pass; every passMemo method accepts nil.
