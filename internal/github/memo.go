@@ -28,10 +28,11 @@ type memoEntry struct {
 // passMemo is one pass's memo and cache breaker. A pass that repeats (watch,
 // agent) starts a new one each iteration with NewPass.
 type passMemo struct {
-	mu        sync.Mutex
-	entries   map[memoKey]memoEntry
-	starts    map[memoKey]uint64
-	cacheDown bool
+	mu            sync.Mutex
+	entries       map[memoKey]memoEntry
+	starts        map[memoKey]uint64
+	orderedChecks map[memoKey]func() (orderedCheckRead, error)
+	cacheDown     bool
 	// storeCalled, storeOK and storeErr record the pass's object-cache calls
 	// for StoreOutcomeOf: whether any was made, whether one returned without
 	// error, and the failure that tripped the breaker.

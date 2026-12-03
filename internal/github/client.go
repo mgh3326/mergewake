@@ -657,127 +657,210 @@ type checkEvidence struct {
 	cancelled map[string]time.Time
 	skipped   map[string]checkSuiteRef
 	runSuites map[checkSuiteRef]struct{}
+	ids       map[string]checkIDs
 }
 
-func (ev checkEvidence) needsSuites(required []string) []string {
-	var candidates []string
+type checkIDs struct {
+	run, status     int64
+	decidedByStatus bool
+}
+
+func (ev checkEvidence) needsSuites(required []string) bool {
+	if len(ev.skipped) == 0 {
+		return false
+	}
 	for _, name := range required {
-		if _, ok := ev.skipped[name]; ok {
-			candidates = append(candidates, name)
+		skip, ok := ev.skipped[name]
+		if ok && ev.hasNewerRun(skip) {
+			return true
 		}
 	}
-	if len(candidates) == 0 {
-		return nil
-	}
-	latest := map[string]int64{}
+	return false
+}
+
+func (ev checkEvidence) hasNewerRun(skip checkSuiteRef) bool {
 	for suite := range ev.runSuites {
-		latest[suite.app] = max(latest[suite.app], suite.id)
-	}
-	return slices.DeleteFunc(candidates, func(name string) bool {
-		suite := ev.skipped[name]
-		return latest[suite.app] <= suite.id
-	})
-}
-
-func (ev checkEvidence) withPending(names []string) checkEvidence {
-	if len(names) > 0 {
-		// Cached folds may be shared by concurrent per-check reads.
-		ev.states = maps.Clone(ev.states)
-		for _, name := range names {
-			ev.states[name] = Pending
+		if suite.app == skip.app && suite.id > skip.id {
+			return true
 		}
 	}
-	return ev
+	return false
 }
 
-// resolveSkippedChecks releases a candidate skip only from runs read after the
-// suite snapshot that shows its newer suites completed. Disagreement holds it.
+type headCheckRuns struct {
+	runs     []checkRun
+	statuses []status
+}
+
+type orderedCheckRead struct {
+	suites              []CheckSuite
+	aggregate, perCheck foldedCheckRead
+}
+
+type foldedCheckRead struct {
+	evidence checkEvidence
+	err      error
+}
+
+func (c *Client) readOrderedChecks(ctx context.Context, repo, sha string, preserveVerdicts bool) (orderedCheckRead, error) {
+	read := func() (orderedCheckRead, error) {
+		fresh := pastCache(FreshEvidence(ctx))
+		suites, err := c.HeadCheckSuites(fresh, repo, sha)
+		if err != nil {
+			return orderedCheckRead{}, err
+		}
+		runs, err := c.readHeadCheckRuns(fresh, repo, sha)
+		if err != nil {
+			return orderedCheckRead{}, err
+		}
+		observed, observedErr := c.observeHeadCheckRuns(fresh, repo, sha, runs, preserveVerdicts)
+		other, otherErr := foldChecks(runs.runs, runs.statuses, !preserveVerdicts)
+		result := orderedCheckRead{
+			suites:    suites,
+			aggregate: foldedCheckRead{observed, observedErr},
+			perCheck:  foldedCheckRead{other, otherErr},
+		}
+		if preserveVerdicts {
+			result.aggregate, result.perCheck = result.perCheck, result.aggregate
+		}
+		return result, nil
+	}
+	pass := memoOf(ctx)
+	if pass == nil {
+		return read()
+	}
+
+	// Share the ordered observation across required-name sets and fold modes.
+	// Each caller still checks its initial evidence for signs of a lagging read.
+	key := memoKey{client: c, repo: normalizeMemoRepo(repo), kind: "ordered-checks", id: sha}
+	pass.mu.Lock()
+	load := pass.orderedChecks[key]
+	if load == nil {
+		load = sync.OnceValues(read)
+		if pass.orderedChecks == nil {
+			pass.orderedChecks = map[memoKey]func() (orderedCheckRead, error){}
+		}
+		pass.orderedChecks[key] = load
+	}
+	pass.mu.Unlock()
+	return load()
+}
+
+// Resolve skips using runs read after the suite snapshot. A completed suite
+// has already created its runs. Missing or older evidence can only hold a gate.
 func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, initial checkEvidence, required []string, preserveVerdicts bool) (checkEvidence, error) {
-	candidates := initial.needsSuites(required)
-	if len(candidates) == 0 {
+	for _, name := range required {
+		if state := initial.states[name]; state != Green && state != Skipped {
+			return initial, nil
+		}
+	}
+	if !initial.needsSuites(required) {
 		return initial, nil
 	}
-	suites, err := c.HeadCheckSuites(ctx, repo, sha)
-	if err != nil {
-		return checkEvidence{}, err
-	}
-	blockingSuite := map[string]int64{}
-	completed := map[checkSuiteRef]bool{}
-	for _, suite := range suites {
-		if suite.Status == "completed" {
-			completed[checkSuiteRef{id: suite.ID, app: suite.App}] = true
-		} else {
-			blockingSuite[suite.App] = max(blockingSuite[suite.App], suite.ID)
-		}
-	}
-	allActive := true
-	for _, name := range candidates {
-		suite := initial.skipped[name]
-		if blockingSuite[suite.app] <= suite.id {
-			allActive = false
-			break
-		}
-	}
-	if allActive {
-		return initial.withPending(candidates), nil
-	}
 
-	confirmed, err := c.checkEvidence(pastCache(ctx), repo, sha, preserveVerdicts)
+	ordered, err := c.readOrderedChecks(ctx, repo, sha, preserveVerdicts)
 	if err != nil {
 		return checkEvidence{}, err
+	}
+	fold := ordered.aggregate
+	if preserveVerdicts {
+		fold = ordered.perCheck
+	}
+	if fold.err != nil {
+		return checkEvidence{}, fold.err
+	}
+	confirmed := fold.evidence
+
+	const queuedSuiteGrace = 20 * time.Minute
+	cutoff := c.now().Add(-queuedSuiteGrace)
+	blocking := map[string]int64{}
+	known := map[checkSuiteRef]struct{}{}
+	for _, suite := range ordered.suites {
+		ref := checkSuiteRef{id: suite.ID, app: suite.App}
+		known[ref] = struct{}{}
+		_, hasRun := confirmed.runSuites[ref]
+		oldQueue := suite.Status == "queued" && !hasRun && !suite.CreatedAt.IsZero() && suite.CreatedAt.Before(cutoff)
+		if suite.Status != "completed" && !oldQueue {
+			blocking[suite.App] = max(blocking[suite.App], suite.ID)
+		}
 	}
 	for suite := range confirmed.runSuites {
-		if !completed[suite] {
-			blockingSuite[suite.app] = max(blockingSuite[suite.app], suite.id)
+		if _, ok := known[suite]; !ok {
+			blocking[suite.app] = max(blocking[suite.app], suite.id)
 		}
 	}
+	// The later run list can lag as a whole, including on the newer suite
+	// that triggered the lookup. A missing witness is evidence of lag only.
 	for suite := range initial.runSuites {
-		_, hasRun := confirmed.runSuites[suite]
-		if !completed[suite] || !hasRun {
-			blockingSuite[suite.app] = max(blockingSuite[suite.app], suite.id)
+		if _, ok := confirmed.runSuites[suite]; !ok {
+			blocking[suite.app] = max(blocking[suite.app], suite.id)
 		}
 	}
+
 	var pending []string
 	for _, name := range required {
-		if confirmed.states[name] != Skipped {
-			continue
+		before, after := initial.ids[name], confirmed.ids[name]
+		// Runs and statuses have separate ID sequences. Check either source
+		// that decided the name, including when the deciding source changes.
+		runLag := (!before.decidedByStatus || !after.decidedByStatus) && after.run < before.run
+		statusLag := (before.decidedByStatus || after.decidedByStatus) && after.status < before.status
+		lagging := runLag || statusLag
+		if skip, ok := confirmed.skipped[name]; ok && blocking[skip.app] > skip.id {
+			lagging = lagging || initial.hasNewerRun(skip) || confirmed.hasNewerRun(skip)
 		}
-		suite, hasSuite := confirmed.skipped[name]
-		if initial.states[name] == Red || (hasSuite && blockingSuite[suite.app] > suite.id) {
-			// A lagging confirmation can omit a failure already seen.
+		if lagging || confirmed.states[name] == "" {
 			pending = append(pending, name)
 		}
 	}
-	return confirmed.withPending(pending), nil
+	if len(pending) > 0 {
+		confirmed.states = maps.Clone(confirmed.states)
+		confirmed.cancelled = maps.Clone(confirmed.cancelled)
+		confirmed.urls = maps.Clone(confirmed.urls)
+		for _, name := range pending {
+			confirmed.states[name] = Pending
+			delete(confirmed.cancelled, name)
+			delete(confirmed.urls, name)
+		}
+	}
+	return confirmed, nil
 }
 
 func (c *Client) checkEvidence(ctx context.Context, repo, sha string, preserveVerdicts bool) (checkEvidence, error) {
+	runs, err := c.readHeadCheckRuns(ctx, repo, sha)
+	if err != nil {
+		return checkEvidence{}, err
+	}
+	return c.observeHeadCheckRuns(ctx, repo, sha, runs, preserveVerdicts)
+}
+
+func (c *Client) readHeadCheckRuns(ctx context.Context, repo, sha string) (headCheckRuns, error) {
 	var all []checkRun
 	for page := 1; page <= 100; page++ {
 		var runs struct {
 			CheckRuns []checkRun `json:"check_runs"`
 		}
 		if e := c.json(ctx, "GET", fmt.Sprintf("%s/commits/%s/check-runs?filter=latest&per_page=100&page=%d", base(repo), sha, page), nil, &runs); e != nil {
-			return checkEvidence{}, e
+			return headCheckRuns{}, e
 		}
 		all = append(all, runs.CheckRuns...)
 		if len(runs.CheckRuns) < 100 {
 			break
 		}
 		if page == 100 {
-			return checkEvidence{}, errors.New("check pagination limit")
+			return headCheckRuns{}, errors.New("check pagination limit")
 		}
 	}
-	statuses, e := list[status](ctx, c, base(repo)+"/commits/"+sha+"/statuses")
-	if e != nil {
-		return checkEvidence{}, e
+	statuses, err := list[status](ctx, c, base(repo)+"/commits/"+sha+"/statuses")
+	return headCheckRuns{runs: all, statuses: statuses}, err
+}
+
+func (c *Client) observeHeadCheckRuns(ctx context.Context, repo, sha string, checks headCheckRuns, preserveVerdicts bool) (checkEvidence, error) {
+	ev, err := foldChecks(checks.runs, checks.statuses, preserveVerdicts)
+	c.shadowChecks(repo, sha, checks.runs, checks.statuses, preserveVerdicts, ev, err)
+	if err == nil {
+		c.writeChecks(ctx, repo, sha, checks.runs, checks.statuses)
 	}
-	ev, e := foldChecks(all, statuses, preserveVerdicts)
-	c.shadowChecks(repo, sha, all, statuses, preserveVerdicts, ev, e)
-	if e == nil {
-		c.writeChecks(ctx, repo, sha, all, statuses)
-	}
-	return ev, e
+	return ev, err
 }
 
 // foldChecks reduces a head's check runs and commit statuses to one state per
@@ -787,7 +870,7 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 	states := map[string]CI{}
 	urls := map[string]string{}
 	cancelledAt := map[string]time.Time{}
-	ids := map[string]int64{}
+	ids := map[string]checkIDs{}
 	ran := map[string]bool{}
 	var skippedSuites map[string]checkSuiteRef
 	for _, r := range runs {
@@ -806,12 +889,12 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		}
 		if !idle && !ran[r.Name] {
 			ran[r.Name] = true
-			ids[r.Name] = 0
+			ids[r.Name] = checkIDs{}
 		}
-		if r.ID < ids[r.Name] {
+		if r.ID < ids[r.Name].run {
 			continue
 		}
-		ids[r.Name] = r.ID
+		ids[r.Name] = checkIDs{run: r.ID}
 		state := Pending
 		delete(cancelledAt, r.Name)
 		if r.Status == "completed" {
@@ -843,6 +926,9 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 	}
 	for _, name := range slices.Sorted(maps.Keys(latest)) {
 		s := latest[name]
+		identity := ids[name]
+		identity.status = s.ID
+		ids[name] = identity
 		v := Pending
 		switch s.State {
 		case "success":
@@ -863,6 +949,8 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 				continue
 			}
 		}
+		identity.decidedByStatus = true
+		ids[name] = identity
 		states[name] = v
 		urls[name] = s.TargetURL
 		delete(cancelledAt, name)
@@ -879,7 +967,7 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 	maps.DeleteFunc(skippedSuites, func(name string, suite checkSuiteRef) bool {
 		return states[name] != Skipped || suite.app == "" || suite.id <= 0
 	})
-	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skipped: skippedSuites, runSuites: runSuites}, nil
+	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skipped: skippedSuites, runSuites: runSuites, ids: ids}, nil
 }
 
 func (c *Client) Check(ctx context.Context, repo, sha string, required []string) (CI, error) {

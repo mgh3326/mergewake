@@ -121,7 +121,7 @@ func (c *Client) storedHeadChecks(ctx context.Context, repo, sha string, require
 	}
 	runs, statuses := storedChecks(h)
 	ev, e := foldChecks(runs, statuses, true)
-	if e != nil || len(ev.needsSuites(required)) > 0 {
+	if e != nil || ev.needsSuites(required) {
 		return checkEvidence{}, false
 	}
 	c.Webhook.Hit()
