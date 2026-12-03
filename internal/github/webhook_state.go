@@ -111,7 +111,7 @@ func storedChecks(h webhookstate.Head) ([]checkRun, []status) {
 // storedHeadChecks answers a head-check read from stored state when it holds a
 // complete, recent list for the head. It serves only the gate's per-check read
 // (headChecks); Check, the aggregate the merge path calls, always asks the API.
-func (c *Client) storedHeadChecks(ctx context.Context, repo, sha string) (checkEvidence, bool) {
+func (c *Client) storedHeadChecks(ctx context.Context, repo, sha string, required []string) (checkEvidence, bool) {
 	if !c.serving(ctx) {
 		return checkEvidence{}, false
 	}
@@ -121,7 +121,7 @@ func (c *Client) storedHeadChecks(ctx context.Context, repo, sha string) (checkE
 	}
 	runs, statuses := storedChecks(h)
 	ev, e := foldChecks(runs, statuses, true)
-	if e != nil || len(ev.skippedSuites) > 0 {
+	if e != nil || len(ev.needsSuites(required)) > 0 {
 		return checkEvidence{}, false
 	}
 	c.Webhook.Hit()

@@ -655,82 +655,100 @@ type checkEvidence struct {
 	states    map[string]CI
 	urls      map[string]string
 	cancelled map[string]time.Time
-	// skippedSuites contains deciding suites for skips that need a status read.
-	skippedSuites map[string]checkSuiteRef
-	runSuites     map[checkSuiteRef]struct{}
+	skipped   map[string]checkSuiteRef
+	runSuites map[checkSuiteRef]struct{}
 }
 
-func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, ev checkEvidence, preserveVerdicts bool) (checkEvidence, error) {
-	if len(ev.skippedSuites) == 0 {
-		return ev, nil
+func (ev checkEvidence) needsSuites(required []string) []string {
+	var candidates []string
+	for _, name := range required {
+		if _, ok := ev.skipped[name]; ok {
+			candidates = append(candidates, name)
+		}
 	}
-	knownRunSuites := maps.Clone(ev.runSuites)
-	candidates := maps.Clone(ev.skippedSuites)
-	suiteCtx := ctx
-	for refresh := false; ; refresh = true {
-		suites, err := c.HeadCheckSuites(suiteCtx, repo, sha)
-		if err != nil {
-			return checkEvidence{}, err
-		}
-		active := map[string]int64{}
-		completed := map[string]int64{}
-		observed := map[checkSuiteRef]bool{}
-		for _, suite := range suites {
-			observed[checkSuiteRef{id: suite.ID, app: suite.App}] = true
-			if suite.Status == "completed" {
-				completed[suite.App] = max(completed[suite.App], suite.ID)
-			} else {
-				active[suite.App] = max(active[suite.App], suite.ID)
-			}
-		}
-		for name, suite := range candidates {
-			if ev.states[name] == Skipped && active[suite.app] <= suite.id && completed[suite.app] > suite.id {
-				// A suite can publish the missing run and finish after the first
-				// run read. Confirm the fold after observing its completion.
-				ev, err = c.checkEvidence(pastCache(ctx), repo, sha, preserveVerdicts)
-				if err != nil {
-					return checkEvidence{}, err
-				}
-				// A later run response can lag an earlier one. Keep suite IDs
-				// already seen until the suite endpoint accounts for them.
-				maps.Copy(knownRunSuites, ev.runSuites)
-				maps.Copy(candidates, ev.skippedSuites)
-				break
-			}
-		}
-		missing := map[string]int64{}
-		for suite := range knownRunSuites {
-			if !observed[suite] {
-				missing[suite.app] = max(missing[suite.app], suite.id)
-			}
-		}
-		var pending []string
-		retry := false
-		for name, suite := range candidates {
-			switch {
-			case ev.states[name] != Skipped:
-				continue
-			case active[suite.app] > suite.id:
-				pending = append(pending, name)
-			case missing[suite.app] > suite.id:
-				// The newer run may belong to a suite created during confirmation.
-				// Recheck once, and hold the skip if the snapshots still disagree.
-				pending = append(pending, name)
-				retry = true
-			}
-		}
-		if !retry || refresh {
-			if len(pending) > 0 {
-				// The fold may be shared by cached per-check reads.
-				ev.states = maps.Clone(ev.states)
-				for _, name := range pending {
-					ev.states[name] = Pending
-				}
-			}
-			return ev, nil
-		}
-		suiteCtx = pastCache(ctx)
+	if len(candidates) == 0 {
+		return nil
 	}
+	latest := map[string]int64{}
+	for suite := range ev.runSuites {
+		latest[suite.app] = max(latest[suite.app], suite.id)
+	}
+	return slices.DeleteFunc(candidates, func(name string) bool {
+		suite := ev.skipped[name]
+		return latest[suite.app] <= suite.id
+	})
+}
+
+func (ev checkEvidence) withPending(names []string) checkEvidence {
+	if len(names) > 0 {
+		// Cached folds may be shared by concurrent per-check reads.
+		ev.states = maps.Clone(ev.states)
+		for _, name := range names {
+			ev.states[name] = Pending
+		}
+	}
+	return ev
+}
+
+// resolveSkippedChecks releases a candidate skip only from runs read after the
+// suite snapshot that shows its newer suites completed. Disagreement holds it.
+func (c *Client) resolveSkippedChecks(ctx context.Context, repo, sha string, initial checkEvidence, required []string, preserveVerdicts bool) (checkEvidence, error) {
+	candidates := initial.needsSuites(required)
+	if len(candidates) == 0 {
+		return initial, nil
+	}
+	suites, err := c.HeadCheckSuites(ctx, repo, sha)
+	if err != nil {
+		return checkEvidence{}, err
+	}
+	blockingSuite := map[string]int64{}
+	completed := map[checkSuiteRef]bool{}
+	for _, suite := range suites {
+		if suite.Status == "completed" {
+			completed[checkSuiteRef{id: suite.ID, app: suite.App}] = true
+		} else {
+			blockingSuite[suite.App] = max(blockingSuite[suite.App], suite.ID)
+		}
+	}
+	allActive := true
+	for _, name := range candidates {
+		suite := initial.skipped[name]
+		if blockingSuite[suite.app] <= suite.id {
+			allActive = false
+			break
+		}
+	}
+	if allActive {
+		return initial.withPending(candidates), nil
+	}
+
+	confirmed, err := c.checkEvidence(pastCache(ctx), repo, sha, preserveVerdicts)
+	if err != nil {
+		return checkEvidence{}, err
+	}
+	for suite := range confirmed.runSuites {
+		if !completed[suite] {
+			blockingSuite[suite.app] = max(blockingSuite[suite.app], suite.id)
+		}
+	}
+	for suite := range initial.runSuites {
+		_, hasRun := confirmed.runSuites[suite]
+		if !completed[suite] || !hasRun {
+			blockingSuite[suite.app] = max(blockingSuite[suite.app], suite.id)
+		}
+	}
+	var pending []string
+	for _, name := range required {
+		if confirmed.states[name] != Skipped {
+			continue
+		}
+		suite, hasSuite := confirmed.skipped[name]
+		if initial.states[name] == Red || (hasSuite && blockingSuite[suite.app] > suite.id) {
+			// A lagging confirmation can omit a failure already seen.
+			pending = append(pending, name)
+		}
+	}
+	return confirmed.withPending(pending), nil
 }
 
 func (c *Client) checkEvidence(ctx context.Context, repo, sha string, preserveVerdicts bool) (checkEvidence, error) {
@@ -850,22 +868,18 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		delete(cancelledAt, name)
 	}
 	var runSuites map[checkSuiteRef]struct{}
-	if len(skippedSuites) > 0 {
-		latestSuite := map[string]int64{}
-		runSuites = map[checkSuiteRef]struct{}{}
-		for _, run := range runs {
-			if run.App.Slug == "" || run.CheckSuite.ID <= 0 {
-				continue
+	for _, run := range runs {
+		if run.App.Slug != "" && run.CheckSuite.ID > 0 {
+			if runSuites == nil {
+				runSuites = map[checkSuiteRef]struct{}{}
 			}
-			suite := checkSuiteRef{id: run.CheckSuite.ID, app: run.App.Slug}
-			latestSuite[suite.app] = max(latestSuite[suite.app], suite.id)
-			runSuites[suite] = struct{}{}
+			runSuites[checkSuiteRef{id: run.CheckSuite.ID, app: run.App.Slug}] = struct{}{}
 		}
-		maps.DeleteFunc(skippedSuites, func(name string, suite checkSuiteRef) bool {
-			return states[name] != Skipped || suite.app == "" || suite.id <= 0 || latestSuite[suite.app] <= suite.id
-		})
 	}
-	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skippedSuites: skippedSuites, runSuites: runSuites}, nil
+	maps.DeleteFunc(skippedSuites, func(name string, suite checkSuiteRef) bool {
+		return states[name] != Skipped || suite.app == "" || suite.id <= 0
+	})
+	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skipped: skippedSuites, runSuites: runSuites}, nil
 }
 
 func (c *Client) Check(ctx context.Context, repo, sha string, required []string) (CI, error) {
@@ -876,7 +890,7 @@ func (c *Client) Check(ctx context.Context, repo, sha string, required []string)
 	if e != nil {
 		return Pending, e
 	}
-	ev, e = c.resolveSkippedChecks(ctx, repo, sha, ev, false)
+	ev, e = c.resolveSkippedChecks(ctx, repo, sha, ev, required, false)
 	if e != nil {
 		return Pending, e
 	}
@@ -897,7 +911,7 @@ func (c *Client) Check(ctx context.Context, repo, sha string, required []string)
 // a verdict from pending evidence. A name with no run or status on the head is
 // Absent.
 func (c *Client) CheckStates(ctx context.Context, repo, sha string, required []string) (map[string]CI, error) {
-	ev, e := c.headChecks(context.WithValue(ctx, requiredChecksKey{}, required), repo, sha)
+	ev, e := c.headChecks(ctx, repo, sha, required)
 	if e != nil {
 		return nil, e
 	}
@@ -923,7 +937,7 @@ type CheckEvidence struct {
 // CheckEvidence resolves each required name with the URL of the evidence that
 // decided it. A name with no run or status on the head is Absent.
 func (c *Client) CheckEvidence(ctx context.Context, repo, sha string, required []string) ([]CheckEvidence, error) {
-	ev, e := c.headChecks(context.WithValue(ctx, requiredChecksKey{}, required), repo, sha)
+	ev, e := c.headChecks(ctx, repo, sha, required)
 	if e != nil {
 		return nil, e
 	}
@@ -943,7 +957,7 @@ func (c *Client) CheckEvidence(ctx context.Context, repo, sha string, required [
 // none). Both come from one read, so a run that replaces a cancelled one
 // cannot land between them.
 func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]CI, map[string]time.Time, error) {
-	ev, e := c.headChecks(context.WithValue(ctx, requiredChecksKey{}, required), repo, sha)
+	ev, e := c.headChecks(ctx, repo, sha, required)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -962,8 +976,9 @@ func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required [
 	return states, at, nil
 }
 
-func (c *Client) headChecks(ctx context.Context, repo, sha string) (checkEvidence, error) {
-	if ev, ok := c.storedHeadChecks(ctx, repo, sha); ok {
+func (c *Client) headChecks(ctx context.Context, repo, sha string, required []string) (checkEvidence, error) {
+	ctx = context.WithValue(ctx, requiredChecksKey{}, required)
+	if ev, ok := c.storedHeadChecks(ctx, repo, sha, required); ok {
 		return ev, nil
 	}
 	ev, err := cachedEvidence(ctx, c, evidenceKey{repo, "checks", sha}, func() (checkEvidence, error) {
@@ -972,7 +987,7 @@ func (c *Client) headChecks(ctx context.Context, repo, sha string) (checkEvidenc
 	if err != nil {
 		return checkEvidence{}, err
 	}
-	return c.resolveSkippedChecks(ctx, repo, sha, ev, true)
+	return c.resolveSkippedChecks(ctx, repo, sha, ev, required, true)
 }
 
 type Review struct {
