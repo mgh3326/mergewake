@@ -401,3 +401,62 @@ func TestReleaseWakeStatusTextKeepsRequiredOrder(t *testing.T) {
 		t.Fatalf("status text %q", got)
 	}
 }
+
+// inboxNotifier answers the lane inbox read with the event IDs it holds, as
+// integrations.Panewire does for events the lane already received.
+type inboxNotifier struct {
+	fakeNotifier
+	held    map[string]bool
+	readErr error
+}
+
+func (n *inboxNotifier) AckedEvents(_ context.Context, _ string) (map[string]bool, error) {
+	if n.readErr != nil {
+		return nil, n.readErr
+	}
+	out := map[string]bool{}
+	for id := range n.held {
+		out[id] = true
+	}
+	return out, nil
+}
+
+func TestReleaseWakeUpgradeSendsNoSecondOrderForLegacyDeliveredEvent(t *testing.T) {
+	s, _, _, r, _ := releaseWakeSetup(t, release("v1.0.1", false, false), "success")
+	inbox := &inboxNotifier{held: map[string]bool{"mergewake-deployable-example-project-v1.0.1": true}}
+	s.Notifier = inbox
+	setAnnounced(t, s, r, "v1.0.0")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if inbox.count != 0 {
+		t.Fatalf("second order sent after the legacy event was delivered: %+v", inbox.events)
+	}
+	state := releaseWakeState{}
+	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.LastAnnouncedTag != "v1.0.1" {
+		t.Fatalf("LastAnnouncedTag = %q, want v1.0.1", state.LastAnnouncedTag)
+	}
+}
+
+func TestReleaseWakeUnreadableInboxSendsNothingAndRetries(t *testing.T) {
+	s, _, _, r, _ := releaseWakeSetup(t, release("v1.0.1", false, false), "success")
+	inbox := &inboxNotifier{readErr: errors.New("inbox unavailable")}
+	s.Notifier = inbox
+	setAnnounced(t, s, r, "v1.0.0")
+	if err := s.ReleaseWakePass(context.Background(), r, Options{}); err == nil {
+		t.Fatal("want the inbox read error, got nil")
+	}
+	if inbox.count != 0 {
+		t.Fatalf("order sent without reading the lane inbox: %+v", inbox.events)
+	}
+	state := releaseWakeState{}
+	if _, err := fsutil.ReadJSON(filepath.Join(s.state(r.Name), "release-wake.json"), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.LastAnnouncedTag != "v1.0.0" {
+		t.Fatalf("LastAnnouncedTag = %q, want v1.0.0 so the next pass retries", state.LastAnnouncedTag)
+	}
+}

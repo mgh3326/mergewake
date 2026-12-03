@@ -424,8 +424,12 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		// passes nor blocks on a guess.
 		return v, fixes.err
 	}
-	gone := unverifiableFindings(fb, holding, fixes)
+	// gone is diagnosed only where a fix or dismissal reply moves the gate (the
+	// graded and fast-lane routes). The counted route holds on the raw
+	// unresolved count, so it names no unverifiable fix.
+	var gone map[string]bool
 	if (p.ReviewGate != nil && p.ReviewGate.Land == "graded") || fastLane {
+		gone = unverifiableFindings(fb, holding, fixes)
 		// Graded: findings are weighed by severity instead of counted.
 		blocking, triage := gradeThreadsWithDefer(fb, gate.WithOwnLogin(login), login, class, fastLane, fixes.verified, deferRule, s.Config.Review.FleetAuthors)
 		v.Status.Threads = prstatus.Threads{Blocking: blocking, Other: triage + v.Review.Findings.Advisory}
@@ -447,9 +451,6 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		held := open
 		if held > 0 {
 			v.Reasons = append(v.Reasons, "threads_open:"+strconv.Itoa(held))
-		}
-		if len(gone) > 0 {
-			v.Reasons = append(v.Reasons, "fix_unverifiable:"+strconv.Itoa(len(gone)))
 		}
 		v.Status.Threads = prstatus.Threads{Blocking: held, Other: v.Review.Findings.Advisory}
 		// Every unresolved thread holds the counted gate.
@@ -1214,6 +1215,9 @@ type fixVerifierState struct {
 	listed  bool
 	// rebuilt caches each posted head's rebuilt equivalents (rebuiltOf).
 	rebuilt map[string][]string
+	// partial marks the posted heads whose rebuilt equivalents the capped
+	// commit list could not establish (rebuiltOf's complete answer).
+	partial map[string]bool
 	// gone caches postedGone's answer per posted head.
 	gone map[string]bool
 	err  error
@@ -1279,7 +1283,7 @@ func (v *fixVerifierState) check(sha, posted string) (bool, error) {
 // head's tree. Only a posted head the PR's history no longer holds has one;
 // while the history still holds it, the strict-ancestor rule stands alone.
 func (v *fixVerifierState) rebuiltAfter(posted, full string) (bool, error) {
-	xs, e := v.rebuiltOf(posted)
+	xs, _, e := v.rebuiltOf(posted)
 	if e != nil {
 		return false, e
 	}
@@ -1315,9 +1319,16 @@ func (v *fixVerifierState) postedGone(posted string) (bool, error) {
 		return false, e
 	}
 	if !kept {
-		xs, e := v.rebuiltOf(posted)
+		xs, complete, e := v.rebuiltOf(posted)
 		if e != nil {
 			return false, e
+		}
+		if !complete {
+			// The PR's commit list is cut at PullCommitsLimit and holds no
+			// commit with the posted tree: a rebuilt equivalent may sit past
+			// the cut, so its absence is not established and nothing is marked.
+			v.gone[posted] = false
+			return false, nil
 		}
 		kept = len(xs) > 0
 	}
@@ -1325,35 +1336,44 @@ func (v *fixVerifierState) postedGone(posted string) (bool, error) {
 	return !kept, nil
 }
 
+// commitListCapped reports whether the PR's commit list was read and is cut at
+// GitHub's limit, so a commit missing from it may still be on the PR.
+func (v *fixVerifierState) commitListCapped() bool {
+	return v.listed && len(v.commits) >= github.PullCommitsLimit
+}
+
 // rebuiltOf lists the PR's own commits that carry posted's tree, when the
 // PR's history no longer holds posted. A posted head GitHub does not know, or
 // one the head still descends from, has none. The still-in-history answer
-// comes from the commit graph: the PR commit list is cut at 250 commits, so
-// it cannot show that a posted head past the cut is still in history.
-func (v *fixVerifierState) rebuiltOf(posted string) ([]string, error) {
+// comes from the commit graph: the PR commit list is cut at PullCommitsLimit
+// commits, so it cannot show that a posted head past the cut is still in
+// history. complete is false only when that cut list holds no commit with
+// posted's tree, so a rebuilt equivalent may sit past the cut and the list
+// cannot establish that none exists.
+func (v *fixVerifierState) rebuiltOf(posted string) ([]string, bool, error) {
 	if xs, seen := v.rebuilt[posted]; seen {
-		return xs, nil
+		return xs, !v.partial[posted], nil
 	}
 	held, e := v.gh.Ancestor(v.ctx, v.repo, posted, v.head)
 	if e != nil && !unknownToGitHub(e) {
-		return nil, e
+		return nil, false, e
 	}
 	if held || posted == v.head {
 		v.rebuilt[posted] = nil
-		return nil, nil
+		return nil, true, nil
 	}
 	p, e := v.gh.Commit(v.ctx, v.repo, posted)
 	if e != nil && !unknownToGitHub(e) {
-		return nil, e
+		return nil, false, e
 	}
 	tree := p.Commit.Tree.SHA
 	if e != nil || tree == "" {
 		v.rebuilt[posted] = nil
-		return nil, nil
+		return nil, true, nil
 	}
 	if !v.listed {
 		if v.commits, e = v.gh.PullCommits(v.ctx, v.repo, v.pr); e != nil {
-			return nil, e
+			return nil, false, e
 		}
 		v.listed = true
 	}
@@ -1364,7 +1384,14 @@ func (v *fixVerifierState) rebuiltOf(posted string) ([]string, error) {
 		}
 	}
 	v.rebuilt[posted] = xs
-	return xs, nil
+	if len(xs) == 0 && v.commitListCapped() {
+		if v.partial == nil {
+			v.partial = map[string]bool{}
+		}
+		v.partial[posted] = true
+		return nil, false, nil
+	}
+	return xs, true, nil
 }
 
 // answered reports a human reply from someone other than the finding's author.
