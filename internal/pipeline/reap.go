@@ -83,12 +83,19 @@ const (
 )
 
 // receiptError is the receipt's error text for an error that made a row skip
-// or fail. A nil error gives "", so the row keeps no error key.
+// or fail. A nil error gives "", so the row keeps no error key. A failed git
+// command's message is only its exit, so its stderr tail is appended: that is
+// what names the cause (hk 8380).
 func receiptError(e error) string {
 	if e == nil {
 		return ""
 	}
-	return boundReceiptError(e.Error())
+	s := e.Error()
+	var ce *integrations.CommandError
+	if errors.As(e, &ce) && ce.Stderr != "" {
+		s += ": " + ce.Stderr
+	}
+	return boundReceiptError(s)
 }
 
 // boundReceiptError makes s one line, redacts it and cuts it to at most
@@ -348,14 +355,30 @@ func reapRowSig(v reapReceipt) string {
 	if v.Recreated || v.Reinspects > 0 {
 		sig += fmt.Sprintf("|recreated=%t reinspects=%d", v.Recreated, v.Reinspects)
 	}
-	return sig
+	return withReceiptError(sig, v.Error)
+}
+
+// reapSigError separates a signature's error text from the result and reason.
+const reapSigError = "|error "
+
+// withReceiptError adds a row's error text to its repeat signature, so a row
+// whose error is new or changed is not a repeat. The retry key never carries
+// it: a retry is keyed on the failure, not on its text (hk 8380).
+func withReceiptError(sig, errText string) string {
+	if errText == "" {
+		return sig
+	}
+	return sig + reapSigError + errText
 }
 
 // terminalWorktreeSig reports whether a worktree's latest row is a terminal
 // outcome: removed, or proven gone (every writer records a gone worktree as
 // skipped with reason worktree-gone). Such a worktree is never offered or
-// inspected again.
+// inspected again. Its error text, if any, does not change that outcome.
 func terminalWorktreeSig(sig string) bool {
+	if i := strings.Index(sig, reapSigError); i >= 0 {
+		sig = sig[:i]
+	}
 	return sig == "removed|" || sig == "skipped|worktree-gone"
 }
 

@@ -186,7 +186,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 	lastRow := map[string]legacyLast{}
 	for _, rec := range receipts {
 		if legacyRow(rec) {
-			lastRow[legacyKey(rec.Host, filepath.Clean(rec.Worktree))] = legacyLast{sig: rec.Result + "|" + rec.Reason, result: rec.Result, branch: rec.Branch, head: rec.Head}
+			lastRow[legacyKey(rec.Host, filepath.Clean(rec.Worktree))] = legacyLast{sig: withReceiptError(rec.Result+"|"+rec.Reason, rec.Error), result: rec.Result, branch: rec.Branch, head: rec.Head}
 		}
 	}
 
@@ -602,7 +602,7 @@ func (w *legacySweep) prior(host, path, branch, head string) string {
 // the operator reviews before the apply.
 func (w *legacySweep) note(v reapReceipt) error {
 	v.Time = w.s.now().UTC()
-	key, sig := legacyKey(v.Host, w.receiptPath(v.Host, v.Worktree, false)), v.Result+"|"+v.Reason
+	key, sig := legacyKey(v.Host, w.receiptPath(v.Host, v.Worktree, false)), withReceiptError(v.Result+"|"+v.Reason, v.Error)
 	prev := w.lastRow[key]
 	repeat := prev.sig == sig && checkoutField(prev.branch, v.Branch) && checkoutField(prev.head, v.Head)
 	w.lastRow[key] = legacyLast{sig: sig, result: v.Result, branch: v.Branch, head: v.Head}
