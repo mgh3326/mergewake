@@ -368,6 +368,22 @@ func (s *Service) ObservePR(ctx context.Context, r config.Repo, p github.Pull, o
 	s.observeRevertTaskEvent(ctx, r, p, v.MergedAt, v.RevertPR, o)
 	return nil
 }
+
+// AuditObserveError records a failed ObservePR as one observe-error row, with
+// the PR's head. The outcome ledger is bookkeeping: a failed read of it (GitHub
+// answering 502 during an Actions incident, say) must not fail the review or
+// land pass, which goes on, and the next pass observes again. A nil observed
+// error writes nothing. Only the audit write's own error is returned.
+func (s *Service) AuditObserveError(r config.Repo, p github.Pull, observed error, o Options) error {
+	if observed == nil {
+		return nil
+	}
+	detail := observed.Error()
+	if len(detail) > 300 {
+		detail = detail[:300]
+	}
+	return s.audit(r.Name, "observe-error", map[string]any{"pr": p.Number, "head": p.Head.SHA, "error": detail}, o.DryRun)
+}
 func (s *Service) recordReview(repo string, pr int, head string, findings []github.Finding, receipt github.PassReceipt, dry bool) error {
 	if dry {
 		return nil

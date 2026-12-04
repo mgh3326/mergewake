@@ -317,10 +317,16 @@ func (e *prEngine) evaluate(ctx context.Context, r config.Repo, w daemon.Work) (
 	observeCtx, observeSpan := tracing.Span(prCtx, "mergewake.observe")
 	observationErr := e.s.ObservePR(observeCtx, r, pr, e.o)
 	tracing.Finish(observeSpan)
-	opts.Observed = observationErr == nil
+	// The attempt is this pass's observation: review and land do not repeat
+	// it, so its failure reaches only errs, and the PR is not remembered as
+	// settled below, which makes the next pass observe again.
+	opts.Observed = true
 	failed := observationErr != nil
 	if observationErr != nil {
 		errs = append(errs, fmt.Errorf("PR %d outcomes: %w", n, observationErr))
+	}
+	if e2 := e.s.AuditObserveError(r, pr, observationErr, e.o); e2 != nil {
+		errs = append(errs, fmt.Errorf("PR %d observe audit: %w", n, e2))
 	}
 	if ctx.Err() != nil {
 		return append(errs, ctx.Err()), res

@@ -89,6 +89,10 @@ type Service struct {
 	hostScans      map[string]*hostScanEntry
 	reapRetryState *reapRetryState
 }
+
+// Observed: the pass already attempted this PR's observation (ObservePR), so
+// review and land do not repeat it. A failed attempt is audited by its caller
+// (AuditObserveError) and never fails the pass.
 type Options struct {
 	DryRun, Shadow, Observed bool
 }
@@ -231,7 +235,7 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 		return s.holdSettledMerge(ctx, r, pr, st, o.DryRun)
 	}
 	if !o.Observed {
-		if e = s.ObservePR(ctx, r, pr, o); e != nil {
+		if e = s.AuditObserveError(r, pr, s.ObservePR(ctx, r, pr, o), o); e != nil {
 			return e
 		}
 	}
@@ -327,7 +331,7 @@ func (s *Service) finishMergeObserved(ctx context.Context, r config.Repo, pr git
 	if e != nil {
 		return e
 	}
-	if e = s.ObservePR(ctx, r, merged, o); e != nil {
+	if e = s.AuditObserveError(r, merged, s.ObservePR(ctx, r, merged, o), o); e != nil {
 		return e
 	}
 	// The merge already landed and is observed: the lane event is best-effort,
