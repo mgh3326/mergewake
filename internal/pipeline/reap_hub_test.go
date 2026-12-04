@@ -35,7 +35,11 @@ type fakeReapHub struct {
 	wtHead         string          // HEAD worktree.inspect reports for /repo.wt; headSHA when empty
 	wtPaths        map[string]bool // extra cwds worktree.inspect reports as linked worktrees at wtHead
 	// removeOutcome is worktree.remove's answer; "removed" when empty.
+	// removeDetail is the detail that answer carries beside its outcome, and
+	// removeErr makes worktree.remove answer a node error code instead.
 	removeOutcome string
+	removeDetail  string
+	removeErr     string
 	commands      []map[string]any
 	// detached cwds are linked worktrees at wtHead with no branch (reviewer
 	// checkouts); dropClosed and dropRemoved make a closed pane leave the
@@ -256,6 +260,10 @@ func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
 			// The node refuses a detached worktree unless the request says
 			// detached, and a branch worktree when it does (panewire
 			// node_worktree.go worktree.remove).
+			if h.removeErr != "" {
+				h.answerError(w, "worktree.remove", h.removeErr)
+				return
+			}
 			args := body["args"].(map[string]any)
 			wantDetached, _ := args["detached"].(bool)
 			outcome := h.removeOutcome
@@ -285,7 +293,11 @@ func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
 			if h.dropRemoved && outcome == "removed" {
 				delete(h.detached, body["args"].(map[string]any)["cwd"].(string))
 			}
-			result = map[string]any{"outcome": outcome}
+			answer := map[string]any{"outcome": outcome}
+			if h.removeDetail != "" {
+				answer["detail"] = h.removeDetail
+			}
+			result = answer
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": "cmd-1", "machine": machine, "op": body["op"], "result": result})
 	}))

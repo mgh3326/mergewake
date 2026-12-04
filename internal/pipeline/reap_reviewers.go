@@ -2885,6 +2885,7 @@ func (w *reviewerSweep) removeLocal(ctx context.Context, l reviewerLabel) {
 	}
 	switch {
 	case e != nil:
+		rec.Error = receiptError(e)
 		w.record(rec, "kept", "status-check-failed")
 		return
 	case !clean:

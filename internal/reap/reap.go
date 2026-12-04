@@ -163,6 +163,9 @@ type WorktreeRemoveResult struct {
 	Outcome     string
 	Files       []string
 	RetryAfterS int
+	// Detail is the node's one-line reason for a refusal or failure, when its
+	// answer carries one; an answer without it leaves Detail empty.
+	Detail string
 }
 
 // ListedWorktree is one row of the node's worktree.list: a worktree of one
