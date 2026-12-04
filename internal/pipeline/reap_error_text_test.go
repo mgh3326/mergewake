@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 // A receipt's error text is one line, redacted, and never a raw secret.
@@ -105,5 +108,85 @@ func TestWorkerGuardErrorRowNamesTheError(t *testing.T) {
 	}
 	if !found || !strings.Contains(got, "node_timeout") {
 		t.Fatalf("guard-error row: found %v, error %q", found, got)
+	}
+}
+
+// A failed git command's message is only its exit, so the receipt's error
+// carries the stderr tail that names the cause, redacted like any error text
+// (hk 8380).
+func TestReceiptErrorKeepsCommandStderr(t *testing.T) {
+	cmd := &integrations.CommandError{
+		Command: "git rev-parse",
+		Err:     errors.New("exit status 128"),
+		Stderr:  "fatal: detected dubious ownership in repository at '/work/a.wt'\n",
+	}
+	want := "git rev-parse failed: exit status 128: fatal: detected dubious ownership in repository at '/work/a.wt'"
+	if got := receiptError(cmd); got != want {
+		t.Fatalf("receiptError = %q, want %q", got, want)
+	}
+	if got := receiptError(fmt.Errorf("inspect: %w", cmd)); !strings.Contains(got, "fatal: detected dubious ownership") {
+		t.Fatalf("wrapped CommandError lost its stderr: %q", got)
+	}
+	leaky := &integrations.CommandError{
+		Command: "git fetch",
+		Err:     errors.New("exit status 128"),
+		Stderr:  "fatal: unable to access 'https://user:hunter2@example.com/repo.git/'\n",
+	}
+	if got := receiptError(leaky); strings.Contains(got, "hunter2") || !strings.Contains(got, "[redacted]") {
+		t.Fatalf("stderr token not redacted: %q", got)
+	}
+}
+
+// The worker's removal row: the same refusal with a new detail writes a new
+// row, the same detail is still a repeat, and a row first written with no
+// detail gains the cause when a later pass names one (hk 8380).
+func TestWorkerRemoveRowRepeatFollowsItsError(t *testing.T) {
+	s, hub, _ := workerFixture(t, workerPR(40, true, "abc123"))
+	jobState(s, "job", "completed")
+	pass := func(outcome, detail string) {
+		t.Helper()
+		hub.removeOutcome, hub.removeDetail = outcome, detail
+		if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass("git-failed", "")
+	pass("git-failed", "")
+	if n := len(workerLogRows(t, s)); n != 1 {
+		t.Fatalf("rows after two identical passes: %d, want 1", n)
+	}
+	pass("git-failed", "git failed: exit status 128: fatal: cause A")
+	if rows := workerLogRows(t, s); len(rows) != 2 || rows[1]["error"] != "git failed: exit status 128: fatal: cause A" {
+		t.Fatalf("a row that gained its cause was not written: %v", rows)
+	}
+	pass("git-failed", "git failed: exit status 128: fatal: cause A")
+	pass("git-failed", "git failed: exit status 128: fatal: cause B")
+	rows := workerLogRows(t, s)
+	if len(rows) != 3 || rows[2]["error"] != "git failed: exit status 128: fatal: cause B" {
+		t.Fatalf("a changed cause was not written: %v", rows)
+	}
+}
+
+// The legacy sweep's repeat check follows the error too: a changed error is a
+// new row, an identical one is not (hk 8380).
+func TestLegacySweepRepeatFollowsItsError(t *testing.T) {
+	s, _, _ := legacyFixture(t)
+	w := &legacySweep{s: s, lastRow: map[string]legacyLast{}}
+	row := func(errText string) reapReceipt {
+		return reapReceipt{Action: legacyAction, Repo: testRepo.Name, Host: "node-a", Worktree: legacyCwd,
+			Result: "skipped", Reason: "worktree-inspect-error", Error: errText}
+	}
+	for _, errText := range []string{"", "", "git failed: exit status 128: cause A", "git failed: exit status 128: cause A", "git failed: exit status 128: cause B"} {
+		if err := w.note(row(errText)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, r := range reapLogRows(t, s, testRepo.Name) {
+		got = append(got, fmt.Sprint(r["error"]))
+	}
+	want := []string{"<nil>", "git failed: exit status 128: cause A", "git failed: exit status 128: cause B"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("legacy rows' errors %v, want %v", got, want)
 	}
 }
