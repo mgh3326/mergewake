@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mgh3326/mergewake/internal/archive"
 	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/fleetevent"
 	"github.com/mgh3326/mergewake/internal/fsutil"
 	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/integrations"
@@ -37,6 +39,7 @@ type reapReceipt struct {
 	Saved    string    `json:"saved,omitempty"` // report/log path captured before a pane close
 	Result   string    `json:"result"`          // closed, removed, deleted, abandoned, would-*, skipped, error
 	Reason   string    `json:"reason,omitempty"`
+	Error    string    `json:"error,omitempty"`     // one-line, redacted, bounded text of the error behind a skipped or error row
 	RetryKey string    `json:"retry_key,omitempty"` // stable failure id a failed close backs off on (abandonRetryKey); a row without one keys on its reason
 	Files    []string  `json:"files,omitempty"`     // ignored paths named by a refusing removal skip
 	Job      string    `json:"job,omitempty"`       // job dir name of a closed pane or archived job
@@ -70,6 +73,36 @@ type reapReceipt struct {
 	// that answered absent or failed. The last of reviewerRemovedAttempts
 	// settles the stream (hk 7019).
 	Reinspects int `json:"reinspects,omitempty"`
+}
+
+// receiptErrorMax bounds a receipt's error text, marker included; the marker
+// shows where a longer error was cut.
+const (
+	receiptErrorMax    = 300
+	receiptErrorMarker = "...[cut]"
+)
+
+// receiptError is the receipt's error text for an error that made a row skip
+// or fail. A nil error gives "", so the row keeps no error key.
+func receiptError(e error) string {
+	if e == nil {
+		return ""
+	}
+	return boundReceiptError(e.Error())
+}
+
+// boundReceiptError makes s one line, redacts it and cuts it to at most
+// receiptErrorMax bytes on a rune boundary, marker included.
+func boundReceiptError(s string) string {
+	s = fleetevent.Redact(strings.Join(strings.Fields(s), " "))
+	if len(s) <= receiptErrorMax {
+		return s
+	}
+	cut := receiptErrorMax - len(receiptErrorMarker)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + receiptErrorMarker
 }
 
 func worktreeRemoveVerdict(v reap.WorktreeRemoveResult) (result, reason string) {
@@ -1325,6 +1358,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 				continue
 			case e != nil:
 				rec.Result, rec.Reason = "skipped", "worktree-inspect-error"
+				rec.Error = receiptError(e)
 				errs = append(errs, hostUnreachableFailure(c.hs.host.Name, fmt.Errorf("%s %s: %w", c.hs.host.Name, c.path, e)))
 			case w == nil:
 				rec.Result, rec.Reason = "skipped", "worktree-gone"
@@ -1363,6 +1397,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 					} else {
 						rec.Files = result.Files
 						rec.Result, rec.Reason = worktreeRemoveVerdict(result)
+						rec.Error = boundReceiptError(result.Detail)
 					}
 				}
 				note(rec)
@@ -1413,6 +1448,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 				switch {
 				case e != nil:
 					rec.Result, rec.Reason = "skipped", "status-check-failed"
+					rec.Error = receiptError(e)
 					errs = append(errs, fmt.Errorf("%s %s: %w", c.hs.host.Name, w.Path, e))
 				case !clean:
 					rec.Result, rec.Reason = "skipped", "dirty"

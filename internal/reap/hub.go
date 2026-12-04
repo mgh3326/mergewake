@@ -506,11 +506,17 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 		Outcome     string   `json:"outcome"`
 		Files       []string `json:"files"`
 		RetryAfterS int      `json:"retry_after_s"`
+		Detail      string   `json:"detail"`
+		Error       string   `json:"error"`
 	}
 	if err := h.Hub.Command(ctx, h.Machine, "worktree.remove", args, &v); err != nil {
 		return WorktreeRemoveResult{}, unreachableNode(h.Machine, err)
 	}
-	return WorktreeRemoveResult{Outcome: v.Outcome, Files: v.Files, RetryAfterS: v.RetryAfterS}, nil
+	detail := v.Detail
+	if detail == "" {
+		detail = v.Error
+	}
+	return WorktreeRemoveResult{Outcome: v.Outcome, Files: v.Files, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }
 
 // Capture saves into the node's <inbox>/jobs/<pane name>; a job whose dir is

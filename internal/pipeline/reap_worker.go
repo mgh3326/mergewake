@@ -648,6 +648,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	// checkout after discovery must stop the removal.
 	if e := hs.refreshPanes(ctx); e != nil {
 		*errs = append(*errs, fmt.Errorf("%s pane list: %w", hs.host.Name, e))
+		rec.Error = receiptError(e)
 		return keep("pane-scan-failed")
 	}
 	if reason := paneUse(hs, c.path); reason != "" {
@@ -659,6 +660,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	switch {
 	case e != nil:
 		*errs = append(*errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, e)))
+		rec.Error = receiptError(e)
 		return keep("worktree-inspect-error")
 	case wt == nil:
 		return keep("worktree-gone")
@@ -670,6 +672,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, false)
 	if e != nil {
 		*errs = append(*errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, e)))
+		rec.Error = receiptError(e)
 		return keep("guard-error")
 	}
 	rec.Files = result.Files
@@ -685,6 +688,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	default:
 		rec.Result, rec.Reason = worktreeRemoveVerdict(result)
 	}
+	rec.Error = boundReceiptError(result.Detail)
 	return rec
 }
 

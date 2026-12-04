@@ -635,6 +635,7 @@ func (w *legacySweep) evaluate(ctx context.Context, hs *reapHost, c *legacyCand,
 	switch {
 	case e != nil:
 		rec.Result, rec.Reason = "error", "worktree-inspect-error"
+		rec.Error = receiptError(e)
 		*errs = append(*errs, hostUnreachableFailure(c.host, fmt.Errorf("%s %s: %w", c.host, c.cwd, e)))
 		return ""
 	case wt == nil:
@@ -845,6 +846,7 @@ func (w *legacySweep) removeGuarded(ctx context.Context, hs *reapHost, wt *reap.
 	switch {
 	case e != nil:
 		rec.Result, rec.Reason = "error", "worktree-inspect-error"
+		rec.Error = receiptError(e)
 		*errs = append(*errs, fmt.Errorf("%s %s: %w", hs.host.Name, wt.Path, e))
 		return
 	case cur == nil:
