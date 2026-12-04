@@ -41,6 +41,9 @@ type reviewHub struct {
 	reviews map[int][]map[string]any
 	seq     int
 	trace   *eventLog
+	// actionsDown answers 502 for every Actions read, as during GitHub's
+	// Actions incident: the outcome observation's first-CI read fails.
+	actionsDown bool
 	// taskPerPR gives PR n the trailer Mergewake-Task: 1000+n, else every PR
 	// links task 42.
 	taskPerPR bool
@@ -219,6 +222,8 @@ func (h *reviewHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"tree":[{"path":"policy.yaml","mode":"100644","type":"blob","sha":"blob"}],"truncated":false}`)
 	case strings.HasSuffix(path, "/git/blobs/blob"):
 		fmt.Fprintf(w, `{"content":%q,"encoding":"base64","size":%d}`, base64.StdEncoding.EncodeToString(hubPolicy), len(hubPolicy))
+	case h.actionsDown && strings.Contains(path, "/actions/runs"):
+		http.Error(w, `{"message":"Bad Gateway"}`, http.StatusBadGateway)
 	case strings.HasSuffix(path, "/actions/runs"):
 		fmt.Fprint(w, `{"workflow_runs":[]}`)
 	case strings.Contains(path, "/compare/"):

@@ -155,7 +155,7 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 		return e
 	}
 	if !o.Observed {
-		if e = s.ObservePR(ctx, r, pr, o); e != nil {
+		if e = s.AuditObserveError(r, pr, s.ObservePR(ctx, r, pr, o), o); e != nil {
 			return e
 		}
 	}
