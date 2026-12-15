@@ -326,16 +326,22 @@ func (s *Service) readChecks(ctx context.Context, repo, sha string, required []s
 // (its checks never run then); mergeable unknown
 // also waits when nothing else holds.
 func (s *Service) mergeGate(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, baseHead string) (gateVerdict, error) {
+	return s.mergeGateWithOptions(ctx, r, pr, p, baseHead, Options{})
+}
+
+func (s *Service) mergeGateWithOptions(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, baseHead string, o Options) (gateVerdict, error) {
 	defer daemon.PhasesOf(ctx).Gate()()
-	v, err := s.mergeGateResult(ctx, r, pr, p, baseHead)
+	v, err := s.mergeGateResult(ctx, r, pr, p, baseHead, o.DryRun)
 	if err == nil {
 		tracing.Verdict(ctx, v.State, v.Reasons)
-		s.writeGate(ctx, r, pr, baseHead, v)
+		if !o.DryRun {
+			s.writeGate(ctx, r, pr, baseHead, v)
+		}
 	}
 	return v, err
 }
 
-func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, baseHead string) (gateVerdict, error) {
+func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, baseHead string, dryRun bool) (gateVerdict, error) {
 	v := gateVerdict{State: "ready"}
 	j, e := s.judgeHead(ctx, r.Name, pr.Head.SHA, p.RequiredChecks, conflicting(pr))
 	if e != nil {
@@ -534,7 +540,7 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 	}
 	v.SameFamily = sameFamilyOf(counted)
 	v.PassClean = reviewed && !holdsPostedOn(v.Holds, pr.Head.SHA)
-	if e := s.checkRound5Gate(ctx, r, pr, fb, v.Review.Rounds, reviewed, &v); e != nil {
+	if e := s.checkRoundHoldGate(ctx, r, pr, fb, v.Review.Rounds, reviewed, &v, dryRun); e != nil {
 		return v, e
 	}
 	records, legacyOutside, e := s.outsideGate(ctx, r, pr, history, v.Review.PatchID, v.Review.Inherited, reviewed, fixes)

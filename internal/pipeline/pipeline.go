@@ -250,7 +250,7 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 	if e != nil {
 		return e
 	}
-	v, e := s.mergeGate(ctx, r, pr, p, head)
+	v, e := s.mergeGateWithOptions(ctx, r, pr, p, head, o)
 	if e != nil {
 		return e
 	}

@@ -56,7 +56,7 @@ func TestRoundReholdSchedule(t *testing.T) {
 			evaluate := func(round int, reviewed, wantHeld bool) {
 				t.Helper()
 				var v gateVerdict
-				if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, reviewed, &v); err != nil || held(&v) != wantHeld {
+				if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, reviewed, &v, false); err != nil || held(&v) != wantHeld {
 					t.Fatalf("round %d: held=%v, want %v, reasons=%v, err=%v", round, held(&v), wantHeld, v.Reasons, err)
 				}
 			}
@@ -124,7 +124,7 @@ func TestRoundRehold_D8_FreshReleaseOnlyAndD12_Audit(t *testing.T) {
 	evaluate := func(round int, wantHeld bool) {
 		t.Helper()
 		var v gateVerdict
-		if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, true, &v); err != nil || held(&v) != wantHeld {
+		if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, true, &v, false); err != nil || held(&v) != wantHeld {
 			t.Fatalf("round %d: held=%v, want %v, err=%v", round, held(&v), wantHeld, err)
 		}
 	}

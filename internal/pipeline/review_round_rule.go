@@ -298,6 +298,8 @@ type roundRuleState struct {
 
 	// Hold
 	HoldCount              int       `json:"hold_count,omitempty"`
+	HoldFirstThreshold     int       `json:"hold_first_threshold,omitempty"`
+	HoldCommentWatermark   int64     `json:"hold_comment_watermark,omitempty"`
 	HoldRound              int       `json:"hold_round,omitempty"`
 	HoldReleaseRound       int       `json:"hold_release_round,omitempty"`
 	HoldHeld               bool      `json:"hold_held,omitempty"`
@@ -456,15 +458,19 @@ func (st *roundRuleState) held() bool {
 	return st.HoldHeld || st.Round5Held
 }
 
-func (st *roundRuleState) setHeld(v bool, now time.Time, commentCount int, baselineCaptured bool) {
-	st.HoldHeld = v
-	st.Round5Held = v
+func (st *roundRuleState) setHeld(now time.Time, comments []github.IssueComment) {
+	st.HoldHeld = true
+	st.Round5Held = true
 	st.HoldAt = now
 	st.Round5At = now
-	st.HoldCommentCount = commentCount
-	st.Round5CommentCount = commentCount
-	st.HoldBaselineCaptured = baselineCaptured
-	st.Round5BaselineCaptured = baselineCaptured
+	st.HoldCommentCount = len(comments)
+	st.Round5CommentCount = len(comments)
+	st.HoldBaselineCaptured = true
+	st.Round5BaselineCaptured = true
+	st.HoldCommentWatermark = 0
+	for _, comment := range comments {
+		st.HoldCommentWatermark = max(st.HoldCommentWatermark, comment.ID)
+	}
 }
 
 func (st *roundRuleState) released() bool {
@@ -1117,8 +1123,11 @@ func (s *Service) sendLadderEndedDecision(ctx context.Context, r config.Repo, pr
 // mergewake generated — those carry a `<!-- mergewake` marker. The review
 // login is not skipped: it is also the operator's account, and only its
 // mergewake-marked comments are excluded.
-func checkRoundHoldRelease(comments []github.IssueComment) (bool, string) {
+func checkRoundHoldRelease(comments []github.IssueComment, watermark int64) (bool, string) {
 	for _, c := range comments {
+		if watermark > 0 && c.ID <= watermark {
+			continue
+		}
 		if c.User.Type == "Bot" || strings.HasSuffix(c.User.Login, "[bot]") || strings.Contains(c.Body, "<!-- mergewake") {
 			continue
 		}
@@ -1259,7 +1268,7 @@ func (s *Service) issueComments(ctx context.Context, repo string, n int) (commen
 
 // refreshRoundHold anchors legacy state and checks for a release. The round
 // count is read lazily so an active hold with no release does not need history.
-func (s *Service) refreshRoundHold(ctx context.Context, r config.Repo, pr github.Pull, st *roundRuleState, currentRound func() (int, error)) error {
+func (s *Service) refreshRoundHold(ctx context.Context, r config.Repo, pr github.Pull, st *roundRuleState, dryRun bool, currentRound func() (int, error)) error {
 	legacy := st.HoldCount == 0
 	if legacy {
 		round, err := currentRound()
@@ -1271,8 +1280,10 @@ func (s *Service) refreshRoundHold(ctx context.Context, r config.Repo, pr github
 		if st.released() {
 			st.HoldReleaseRound = round
 		}
-		if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
-			return fmt.Errorf("%w: anchor legacy round hold: %v", errRoundHoldState, err)
+		if !dryRun {
+			if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
+				return fmt.Errorf("%w: anchor legacy round hold: %v", errRoundHoldState, err)
+			}
 		}
 	}
 	if st.released() {
@@ -1284,16 +1295,20 @@ func (s *Service) refreshRoundHold(ctx context.Context, r config.Repo, pr github
 		return nil
 	}
 	if !st.baselineCaptured() {
-		st.setHeld(true, st.HoldAt, len(comments), true)
-		if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
-			return fmt.Errorf("%w: save round hold baseline: %v", errRoundHoldState, err)
+		st.setHeld(st.HoldAt, comments)
+		if !dryRun {
+			if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
+				return fmt.Errorf("%w: save round hold baseline: %v", errRoundHoldState, err)
+			}
 		}
 		return nil
 	}
-	if len(comments) <= st.commentCount() {
-		return nil
+	// Legacy states only recorded a count. An empty baseline also works
+	// with count zero: all conversation comments are then eligible.
+	if st.HoldCommentWatermark == 0 {
+		comments = comments[min(len(comments), st.commentCount()):]
 	}
-	released, by := checkRoundHoldRelease(comments[st.commentCount():])
+	released, by := checkRoundHoldRelease(comments, st.HoldCommentWatermark)
 	if !released {
 		return nil
 	}
@@ -1306,6 +1321,9 @@ func (s *Service) refreshRoundHold(ctx context.Context, r config.Repo, pr github
 	}
 	st.setReleased(true, by)
 	st.HoldReleaseRound = round
+	if dryRun {
+		return nil
+	}
 	if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
 		return fmt.Errorf("%w: save round hold release: %v", errRoundHoldState, err)
 	}
@@ -1320,7 +1338,7 @@ func (s *Service) isRoundHoldActive(ctx context.Context, r config.Repo, pr githu
 	if !st.held() {
 		return false
 	}
-	err := s.refreshRoundHold(ctx, r, pr, &st, func() (int, error) {
+	err := s.refreshRoundHold(ctx, r, pr, &st, false, func() (int, error) {
 		history, err := s.GH.ReviewHistory(ctx, r.Name, pr.Number, s.Config.Review.Login)
 		if err != nil {
 			return 0, err
@@ -1335,13 +1353,8 @@ func (s *Service) isRoundHoldActive(ctx context.Context, r config.Repo, pr githu
 	return err != nil || !st.released()
 }
 
-// checkRound5Gate evaluates the round hold condition during gate evaluation.
-func (s *Service) checkRound5Gate(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, rounds int, reviewed bool, v *gateVerdict) error {
-	return s.checkRoundHoldGate(ctx, r, pr, fb, rounds, reviewed, v)
-}
-
 // checkRoundHoldGate evaluates the round hold condition during gate evaluation.
-func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, rounds int, reviewed bool, v *gateVerdict) error {
+func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, rounds int, reviewed bool, v *gateVerdict, dryRun bool) error {
 	defer lockPath(s.roundRuleFile(r.Name, pr.Number))()
 	st := s.loadRoundRuleState(r.Name, pr.Number)
 	open, _, err := s.roundEndsWithoutPass(ctx, r, pr, fb)
@@ -1349,9 +1362,10 @@ func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr gith
 		return err
 	}
 
-	due := rounds >= s.Config.Review.RoundRuleHold()
+	threshold := s.Config.Review.RoundRuleHold()
+	due := rounds >= threshold
 	if st.held() {
-		if err := s.refreshRoundHold(ctx, r, pr, &st, func() (int, error) { return rounds, nil }); err != nil {
+		if err := s.refreshRoundHold(ctx, r, pr, &st, dryRun, func() (int, error) { return rounds, nil }); err != nil {
 			return err
 		}
 		step := s.Config.Review.RoundRuleReholdEvery()
@@ -1363,15 +1377,23 @@ func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr gith
 		if err != nil {
 			return fmt.Errorf("read round hold release baseline: %w", err)
 		}
-		st.setHeld(true, s.now().UTC(), len(comments), true)
+		if st.HoldCount == 0 {
+			// A delayed decision keeps the threshold from when hold 1 began.
+			// That suffix is at or below the first hold round and cannot
+			// collide with the actual round of a later hold.
+			st.HoldFirstThreshold = threshold
+		}
+		st.setHeld(s.now().UTC(), comments)
 		st.setReleased(false, "")
 		st.setEventSent(false)
 		st.HoldCount++
 		st.HoldRound = rounds
-		if err := s.saveRoundRuleState(r.Name, pr.Number, st); err != nil {
-			return fmt.Errorf("%w: save round hold state: %v", errRoundHoldState, err)
+		if !dryRun {
+			if err := s.saveRoundRuleState(r.Name, pr.Number, st); err != nil {
+				return fmt.Errorf("%w: save round hold state: %v", errRoundHoldState, err)
+			}
+			_ = s.audit(r.Name, "round-hold", map[string]any{"pr": pr.Number, "hold": st.HoldCount, "round": rounds}, false)
 		}
-		_ = s.audit(r.Name, "round-hold", map[string]any{"pr": pr.Number, "hold": st.HoldCount, "round": rounds}, false)
 	}
 	if st.held() && !st.released() {
 		v.Reasons = append(v.Reasons, "round_hold")
@@ -1411,9 +1433,12 @@ func (s *Service) sendRoundHoldDecision(ctx context.Context, r config.Repo, pr g
 		st.HoldCount = 1
 		st.HoldRound = rounds
 	}
-	idRound := s.Config.Review.RoundRuleHold()
-	if st.HoldCount > 1 {
-		idRound = st.HoldRound
+	idRound := st.HoldRound
+	if st.HoldCount == 1 {
+		idRound = st.HoldFirstThreshold
+		if idRound == 0 {
+			idRound = s.Config.Review.RoundRuleHold()
+		}
 	}
 	text := round5DecisionText(r, pr, st.HoldCount, st.HoldRound, s.Config.Review.RoundRuleReholdEvery(), openThreads, ladderHoldClause(st))
 	eventID := fmt.Sprintf("mergewake-round-hold-%s-%d-%d", r.Name, pr.Number, idRound)

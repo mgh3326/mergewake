@@ -15,7 +15,7 @@ func TestRoundRehold_D5_RepeatsWithFreshEventAndBaseline(t *testing.T) {
 	release := github.IssueComment{User: github.PullUser{Login: "operator", Type: "User"}, Body: "Mergewake-Round-Hold: release"}
 	for baseline, round := range []int{7, 10, 13} {
 		var v gateVerdict
-		if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, true, &v); err != nil || !held(&v) {
+		if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, true, &v, false); err != nil || !held(&v) {
 			t.Fatalf("round %d: expected hold, reasons=%v, error=%v", round, v.Reasons, err)
 		}
 		if got := s.loadRoundRuleState(r.Name, g.pull.Number).HoldCommentCount; got != baseline {
@@ -33,7 +33,7 @@ func TestRoundRehold_D5_RepeatsWithFreshEventAndBaseline(t *testing.T) {
 		}
 		g.issueComments = append(g.issueComments, release)
 		v = gateVerdict{}
-		if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, true, &v); err != nil || held(&v) {
+		if err := s.checkRoundHoldGate(ctx, r, g.pull, g.feedback, round, true, &v, false); err != nil || held(&v) {
 			t.Fatalf("round %d: expected release, reasons=%v, error=%v", round, v.Reasons, err)
 		}
 	}
