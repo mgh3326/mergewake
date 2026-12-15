@@ -1368,8 +1368,7 @@ func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr gith
 		if err := s.refreshRoundHold(ctx, r, pr, &st, dryRun, func() (int, error) { return rounds, nil }); err != nil {
 			return err
 		}
-		step := s.Config.Review.RoundRuleReholdEvery()
-		due = st.released() && step > 0 && rounds > st.HoldReleaseRound && rounds-st.HoldRound >= step
+		due = st.released() && st.reholdDue(rounds, s.Config.Review.RoundRuleReholdEvery())
 	}
 
 	if reviewed && open && due {
@@ -1396,12 +1395,20 @@ func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr gith
 		}
 	}
 	if st.held() && !st.released() {
-		v.Reasons = append(v.Reasons, "round_hold")
-		v.Review.Block = "round_hold"
-		v.Review.Hold = "round_hold"
-		v.State = "blocked"
+		blockRoundHold(v)
 	}
 	return nil
+}
+
+func (st roundRuleState) reholdDue(rounds, step int) bool {
+	return step > 0 && rounds > st.HoldReleaseRound && rounds-st.HoldRound >= step
+}
+
+func blockRoundHold(v *gateVerdict) {
+	v.Reasons = append(v.Reasons, "round_hold")
+	v.Review.Block = "round_hold"
+	v.Review.Hold = "round_hold"
+	v.State = "blocked"
 }
 
 // sendRound5Decision sends exactly one decision event for compatibility.

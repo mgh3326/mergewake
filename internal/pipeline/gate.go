@@ -371,10 +371,25 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 			v.State = "pending"
 		}
 		v.Reasons = append(v.Reasons, j.Waiting...)
-		// The review record stays readable while CI runs.
+		// Keep the CI verdict while independently checking an existing
+		// round hold against the same evidence used after CI settles.
 		s.readReviewRecord(ctx, r, pr, &v)
+		st := s.loadRoundRuleState(r.Name, pr.Number)
+		if st.held() && (!st.released() || st.HoldCount == 0 || st.reholdDue(v.Review.Rounds, s.Config.Review.RoundRuleReholdEvery())) {
+			review, err := s.mergeGateReview(ctx, r, pr, p, baseHead, v, true, dryRun)
+			if err != nil {
+				return v, err
+			}
+			if review.Review.Hold == "round_hold" {
+				blockRoundHold(&v)
+			}
+		}
 		return v, nil
 	}
+	return s.mergeGateReview(ctx, r, pr, p, baseHead, v, false, dryRun)
+}
+
+func (s *Service) mergeGateReview(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, baseHead string, v gateVerdict, checksPending, dryRun bool) (gateVerdict, error) {
 	// The decision-head review feedback and the file list come first: the
 	// PR's class and size decide whether findings are graded or counted.
 	fb, e := s.GH.ReviewFeedback(ctx, r.Name, pr.Number)
@@ -542,6 +557,9 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 	v.PassClean = reviewed && !holdsPostedOn(v.Holds, pr.Head.SHA)
 	if e := s.checkRoundHoldGate(ctx, r, pr, fb, v.Review.Rounds, reviewed, &v, dryRun); e != nil {
 		return v, e
+	}
+	if checksPending {
+		return v, nil
 	}
 	records, legacyOutside, e := s.outsideGate(ctx, r, pr, history, v.Review.PatchID, v.Review.Inherited, reviewed, fixes)
 	if e != nil {
