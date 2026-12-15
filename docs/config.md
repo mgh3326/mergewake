@@ -1277,14 +1277,21 @@ on it.
     A date is interpreted as 00:00 UTC. It only reads the local files; malformed lines are counted once as `skipped`.
     `mergewake round-reach-stats [--repo owner/name] [--since YYYY-MM-DD|RFC3339] [--until YYYY-MM-DD|RFC3339] [--json]` counts reviewed PRs once in the ISO week (UTC, Monday start) of their GitHub `created_at`, grouped by added-line band, author profile and grade, and first-round reviewer seat. It reads `review` rows from each configured repo's `decisions.jsonl` and makes one budget-aware GitHub pull read per PR for additions, creation time and body trailers. Missing author or grade trailers are `unknown`; when the grade trailer is missing, a review row's `pr_grade` is used if present. Each group reports PRs and counts reaching rounds 3+, 5+ and 7; text output also shows each count's share of PRs, and `--json` emits `{week, table, key, prs, r3, r5, r7}` rows. The date bounds apply to PR creation time; `--until` is exclusive.
   - **Round hold (`review.round_rule.hold`, default 7):** mergewake holds the PR (no further review rounds or merges for it; gate blocks with `round_hold`)
-    and sends the design lane (the task's lane, else the desk) exactly one `decision` event naming the PR,
-    round count, open findings, and the two choices: cut the scope or request one SS consult on the design While the ladder step is owed, the
-    event adds `ladder step owed since <first call, UTC>`, with the deferred reason and expiry while panewire defers it;
+    and sends the design lane (the task's lane, else the desk) one `decision` event per hold. It names the hold number,
+    starting round, open findings, and two choices. First, take the part that keeps drawing critical or high findings
+    out of the PR: restore main's behaviour for that part, file its own ticket, and merge the rest. Try at most one
+    redesign of that part inside the PR. Second, request one SS consult on the design. While the ladder step is owed,
+    the event adds `ladder step owed since <first call, UTC>`, with the deferred reason and expiry while panewire defers it;
     once the author has stepped up it says `author stepped up`.
-  - **Releasing the hold:** The hold ends when a PR comment matching `Mergewake-Round-Hold: release` is posted after the hold began
-    by a non-bot account — the review login counts, since it is also the operator's account. Comments mergewake generated
-    (they carry a `<!-- mergewake` marker, including the hold decision text itself) never count. Once released, review and gate resume;
-    the release is audited with the releasing login.
+  - **Re-hold (`review.round_rule.rehold_every`, default 3 when unset or zero):** After release, the next reviewed
+    round without a pass at least this many rounds after the previous hold began holds the PR again. The round
+    must also be newer than the round recorded at release. A first hold at 7 can re-hold at 10, 13, and so on.
+    Set a negative value for a single hold. Legacy holds use the round at first evaluation as their starting point.
+  - **Releasing the hold:** Each hold ends when a PR comment matching `Mergewake-Round-Hold: release` is posted after
+    that hold's comment baseline by a non-bot account. The review login counts, since it is also the operator's account.
+    Comments mergewake generated (they carry a `<!-- mergewake` marker, including the hold decision text itself)
+    never count. Once released, review and gate resume. The hold is audited with its number and starting round.
+    The release is audited with the hold number and releasing login.
 
 Round, `delta_base`, `quiet`, `prior_context`, `advisory` and the drop counts
 are on the `review` audit event.

@@ -67,9 +67,10 @@ type Review struct {
 
 // RoundRuleConfig configures the review-round thresholds.
 type RoundRuleConfig struct {
-	Consult int `yaml:"consult"`
-	Ladder  int `yaml:"ladder"`
-	Hold    int `yaml:"hold"`
+	Consult     int `yaml:"consult"`
+	Ladder      int `yaml:"ladder"`
+	Hold        int `yaml:"hold"`
+	ReholdEvery int `yaml:"rehold_every"`
 	// HubConsult, when true, asks the hub for the consult-round consult and
 	// delivers its answer with the findings instead of telling the author to
 	// start one (operator decision 250, hk 4551). Off keeps the directive.
@@ -115,6 +116,15 @@ func (r Review) RoundRuleHold() int {
 		return r.RoundRule.Hold
 	}
 	return 7
+}
+
+// RoundRuleReholdEvery returns the re-hold interval (default 3).
+// A negative value disables re-holds.
+func (r Review) RoundRuleReholdEvery() int {
+	if r.RoundRule.ReholdEvery == 0 {
+		return 3
+	}
+	return r.RoundRule.ReholdEvery
 }
 
 // PanewireReview configures the panewire review executor. A reviewer pane uploads

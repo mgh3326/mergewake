@@ -101,7 +101,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		return e
 	}
 	end = notifyStart(ctx, "gate")
-	v, e := s.mergeGate(ctx, r, pr, p, baseSHA)
+	v, e := s.mergeGateWithOptions(ctx, r, pr, p, baseSHA, o)
 	end()
 	if e != nil {
 		// mergeGate hands back the verdict it had reached. A persisted hold still

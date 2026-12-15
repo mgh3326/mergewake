@@ -122,7 +122,7 @@ func TestRoundHoldDecisionEmitPassesPanewireEmitRules(t *testing.T) {
 	if got := flagValue(args, "--type"); got != "decision" {
 		t.Errorf("--type = %q, want decision", got)
 	}
-	for _, want := range []string{"#7", "round 7", "finding 1:", "cut the scope", "SS consult", "Mergewake-Round-Hold: release", "<!-- mergewake"} {
+	for _, want := range []string{"#7", "round 7", "finding 1:", "take the part that keeps drawing critical/high findings out of the PR", "SS consult", "Mergewake-Round-Hold: release", "<!-- mergewake"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("decision text missing %q: %q", want, text)
 		}

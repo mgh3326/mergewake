@@ -588,7 +588,7 @@ func TestRoundRule_e_Round5HoldAndDecisionEvent(t *testing.T) {
 	if !strings.Contains(text, "7") || !strings.Contains(text, "round 7") {
 		t.Errorf("decision text missing PR / round 7: %s", text)
 	}
-	if !strings.Contains(text, "cut the scope") || !strings.Contains(text, "SS consult") {
+	if !strings.Contains(text, "take the part that keeps drawing critical/high findings out of the PR") || !strings.Contains(text, "SS consult") {
 		t.Errorf("decision text missing choices: %s", text)
 	}
 
