@@ -68,6 +68,7 @@ func TestReviewerBudgetFinishedPaneIsReplaced(t *testing.T) {
 	budgetPane(t, s, runner, old, "done")
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}

@@ -55,6 +55,19 @@ func readReviewerJob(t *testing.T, s *Service, r config.Repo, pass int) reviewer
 	return rj
 }
 
+// pastFinishGrace records an earlier sighting and advances the fake clock
+// so replacement tests exercise the loss path after its grace has elapsed.
+func pastFinishGrace(t *testing.T, s *Service, r config.Repo, c *clock) {
+	t.Helper()
+	job := readReviewerJob(t, s, r, 1)
+	seen := c.t
+	job.FinishedSeenAt = &seen
+	if err := fsutil.WriteJSON(s.reviewerJobPath(r.Name, 7, 1), job); err != nil {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(finishGrace)
+}
+
 func reviewerJobGone(t *testing.T, s *Service, r config.Repo, pass int) {
 	t.Helper()
 	if _, err := os.Stat(s.reviewerJobPath(r.Name, 7, pass)); !errors.Is(err, os.ErrNotExist) {
@@ -453,6 +466,7 @@ func TestReviewerFinishedWithoutResultIsReplaced(t *testing.T) {
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	c.t = c.t.Add(time.Second)
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now()
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -514,11 +528,13 @@ func TestReviewerSecondLostResultDoesNotSpawnThird(t *testing.T) {
 	runner.exits = []int{runningReviewer}
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now()
 	c.t = c.t.Add(time.Second)
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
 	replacement := readReviewerJob(t, s, r, 1)
 	done(replacement)
+	pastFinishGrace(t, s, r, c)
 	c.t = c.t.Add(time.Second)
 	err := s.Review(context.Background(), r, 7, "", Options{})
 	if !errors.Is(err, ErrReviewUnavailable) || len(runner.spawns) != 2 || len(runner.closes) != 2 {
@@ -528,6 +544,8 @@ func TestReviewerSecondLostResultDoesNotSpawnThird(t *testing.T) {
 
 func TestReviewerLeaseAcrossReplacementOutlivesOriginalTTL(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
+	// Keep lease renewal in scope after the fake clock advances through grace.
+	s.Config.Review.Panewire.StaleAfter = "2m"
 	start := c.t
 	old := readReviewerJob(t, s, r, 1)
 	hub := newFakeReapHub()
@@ -546,6 +564,7 @@ func TestReviewerLeaseAcrossReplacementOutlivesOriginalTTL(t *testing.T) {
 	runner.exits = []int{runningReviewer, runningReviewer}
 	ref := claimRef(7, shaA, 1)
 	c.t = c.t.Add(4 * time.Second)
+	pastFinishGrace(t, s, r, c)
 	g.leaseTimes[ref] = time.Now().Add(-4 * time.Second)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)

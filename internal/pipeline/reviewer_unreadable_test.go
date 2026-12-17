@@ -132,6 +132,7 @@ func TestReviewerUnreadableHkPastBudgetIsReplacedOnceThenReleased(t *testing.T) 
 		t.Fatalf("lease released while the replacement runs: %d rows", got)
 	}
 	budgetPane(t, f.s, f.runner.panewireRunner, fresh, "done")
+	pastFinishGrace(t, f.s, f.r, f.c)
 	err := f.again(t, fresh.Recorded.Add(26*time.Minute))
 	if !errors.Is(err, ErrReviewUnavailable) || len(f.runner.spawns) != 2 {
 		t.Fatalf("err=%v spawns=%d", err, len(f.runner.spawns))

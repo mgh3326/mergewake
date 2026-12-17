@@ -37,6 +37,9 @@ func TestReviewerRemoteResult(t *testing.T) {
 			} else {
 				g.leaseTimes[claimRef(7, shaA, 1)] = time.Now().Add(-time.Hour)
 			}
+			if !tc.recovered {
+				pastFinishGrace(t, s, repo, c)
+			}
 			if err := s.Review(context.Background(), repo, 7, "", Options{}); err != nil {
 				t.Fatal(err)
 			}
@@ -180,6 +183,7 @@ func TestReviewerRemoteResultTransientRetry(t *testing.T) {
 		t.Fatalf("record=%+v", got)
 	}
 	pastBudget(g, c)
+	pastFinishGrace(t, s, repo, c)
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	if err := s.Review(context.Background(), repo, 7, "", Options{}); err != nil {
 		t.Fatal(err)
