@@ -15,6 +15,7 @@ import (
 type finishGraceFixture struct {
 	*asyncFixture
 	old reviewerJob
+	hub *fakeReapHub
 }
 
 func setupFinishGrace(t *testing.T, gone bool) finishGraceFixture {
@@ -31,7 +32,7 @@ func setupFinishGrace(t *testing.T, gone bool) finishGraceFixture {
 	}
 	f.c.t = old.budgetStart().Add(24 * time.Minute)
 	f.runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
-	return finishGraceFixture{f, old}
+	return finishGraceFixture{f, old, hub}
 }
 
 func (f finishGraceFixture) evaluate(t *testing.T, ctx context.Context) error {
@@ -201,5 +202,88 @@ func TestReviewerFinishGraceSyncPassPending(t *testing.T) {
 	f.pendingGrace(t, context.Background())
 	if len(f.v.got) != 0 {
 		t.Fatalf("sync evaluation changed revisits=%v", f.v.got)
+	}
+}
+
+func TestReviewerFinishGraceResetsAfterRunningAgain(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	if f.old.FinishedSeenAt != nil {
+		t.Fatalf("fixture already has finished_seen_at=%v", f.old.FinishedSeenAt)
+	}
+	f.pendingGrace(t, f.ctx)
+	firstSeen := f.c.t
+	if rows := auditRows(t, f.s, f.r, "reviewer-finish-grace"); len(rows) != 1 {
+		t.Fatalf("initial finish grace audits=%v", rows)
+	}
+
+	setFinishGraceAgentStatus(t, f, "working")
+	f.pendingGrace(t, f.ctx)
+	clearedWhileRunning := readReviewerJob(t, f.s, f.r, 1).FinishedSeenAt == nil
+
+	f.c.t = firstSeen.Add(finishGrace + time.Second)
+	setFinishGraceAgentStatus(t, f, "idle")
+	f.pendingGrace(t, f.ctx)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(f.c.t) {
+		t.Fatalf("finished_seen_at=%v, want fresh stamp %s", got.FinishedSeenAt, f.c.t)
+	}
+	if !clearedWhileRunning {
+		t.Fatal("FinishedSeenAt was not cleared and saved after observing reviewer running")
+	}
+	if rows := auditRows(t, f.s, f.r, "reviewer-finish-grace"); len(rows) != 2 {
+		t.Fatalf("finish grace audits=%v, want one audit per finish", rows)
+	}
+	if len(f.runner.spawns) != 1 || len(f.runner.closes) != 0 || len(auditRows(t, f.s, f.r, "review-result-lost")) != 0 {
+		t.Fatalf("spawns=%d closes=%v lost=%v", len(f.runner.spawns), f.runner.closes, auditRows(t, f.s, f.r, "review-result-lost"))
+	}
+}
+
+func TestReviewerFinishedUnknownKeepsFinishGrace(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.pendingGrace(t, f.ctx)
+	seen := readReviewerJob(t, f.s, f.r, 1).FinishedSeenAt
+	if seen == nil {
+		t.Fatal("fixture did not stamp FinishedSeenAt")
+	}
+	f.hub.mu.Lock()
+	f.hub.agents["agents"] = []any{}
+	f.hub.mu.Unlock()
+	f.pendingGrace(t, f.ctx)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(*seen) {
+		t.Fatalf("finished_seen_at=%v, want unchanged %s", got.FinishedSeenAt, *seen)
+	}
+}
+
+func TestReviewerFinishedRunningWithoutStampDoesNotSave(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	if f.old.FinishedSeenAt != nil {
+		t.Fatalf("fixture already has finished_seen_at=%v", f.old.FinishedSeenAt)
+	}
+	rj := f.old
+	saves := 0
+	if clearFinishedSeenAt(&rj, true) {
+		saves++
+	}
+	if saves != 0 || rj.FinishedSeenAt != nil {
+		t.Fatalf("saves=%d finished_seen_at=%v, want no save and nil stamp", saves, rj.FinishedSeenAt)
+	}
+	setFinishGraceAgentStatus(t, f, "working")
+	f.pendingGrace(t, f.ctx)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt != nil {
+		t.Fatalf("finished_seen_at=%v, want nil", got.FinishedSeenAt)
+	}
+}
+
+func setFinishGraceAgentStatus(t *testing.T, f finishGraceFixture, status string) {
+	t.Helper()
+	f.hub.mu.Lock()
+	defer f.hub.mu.Unlock()
+	for _, rows := range []string{"panes", "agents"} {
+		entries := f.hub.agents[rows].([]any)
+		for _, entry := range entries {
+			row := entry.(map[string]any)
+			if row["name"] == f.old.Label {
+				row["agent_status"] = status
+			}
+		}
 	}
 }

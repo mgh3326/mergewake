@@ -833,9 +833,14 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			}
 		}
 		if e == nil && collected == nil && state != "completed" && state != "escalated" && state != "lost" {
-			finished, gone, err := x.reviewerFinished(ctx, rec, rj)
+			finished, gone, running, err := x.reviewerFinished(ctx, rec, rj)
 			if err != nil {
 				return out, err
+			}
+			if clearFinishedSeenAt(&rj, running) {
+				if err := x.saveReviewerJob(rj); err != nil {
+					return out, err
+				}
 			}
 			// An escalated or lost job is held for the operator by the switch below,
 			// whatever its age.
@@ -3018,10 +3023,11 @@ func exitStatus(e error) int {
 
 // reviewerFinished checks only the recorded pane on its recorded host. finished
 // is set when the pane is idle or done, or has disappeared; gone is set only
-// when it has disappeared.
-func (x *panewireExecutor) reviewerFinished(ctx context.Context, rec integrations.JobRecord, rj reviewerJob) (finished, gone bool, err error) {
+// when it has disappeared. running is set only when the pane matches the
+// reviewer agent and its status is not closable.
+func (x *panewireExecutor) reviewerFinished(ctx context.Context, rec integrations.JobRecord, rj reviewerJob) (finished, gone, running bool, err error) {
 	if rec.Host == "" || rec.PaneID == "" {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	var ops reviewerPanes
 	if rec.Host == "local" || x.localReviewerHost(rec.Host) {
@@ -3029,16 +3035,16 @@ func (x *panewireExecutor) reviewerFinished(ctx context.Context, rec integration
 	} else {
 		hub, err := x.s.reapHub()
 		if err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		if hub == nil {
-			return false, false, nil
+			return false, false, false, nil
 		}
 		ops = reap.HubHost{Hub: hub, Machine: rec.Host}
 	}
 	panes, err := ops.AllPanes(ctx)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	for _, p := range panes {
 		if p.ID != rec.PaneID {
@@ -3046,14 +3052,22 @@ func (x *panewireExecutor) reviewerFinished(ctx context.Context, rec integration
 		}
 		agents, err := ops.Panes(ctx)
 		if err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		for _, a := range agents {
 			if a.ID == p.ID && a.Name == rj.Label && a.Cwd == p.Cwd {
-				return closableStatus[a.Status], false, nil
+				return closableStatus[a.Status], false, !closableStatus[a.Status], nil
 			}
 		}
-		return false, false, nil
+		return false, false, false, nil
 	}
-	return true, true, nil
+	return true, true, false, nil
+}
+
+func clearFinishedSeenAt(rj *reviewerJob, running bool) bool {
+	if !running || rj.FinishedSeenAt == nil {
+		return false
+	}
+	rj.FinishedSeenAt = nil
+	return true
 }
