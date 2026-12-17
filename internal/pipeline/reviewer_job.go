@@ -64,6 +64,8 @@ type reviewerJob struct {
 	// no result, to write its output now. Nil when it was never nudged; a
 	// record written before the field existed reads as not nudged.
 	NudgedAt *time.Time `json:"nudged_at,omitempty"`
+	// FinishedSeenAt is when a finished pane first had no result and an open job.
+	FinishedSeenAt *time.Time `json:"finished_seen_at,omitempty"`
 	// Replaced lists the reviewers this pass replaced for a lost result.
 	// A replaced reviewer may still finish validly while its
 	// replacement runs; the pass collects such a late result (lateReviewerResult).

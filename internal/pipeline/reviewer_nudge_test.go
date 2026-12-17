@@ -202,6 +202,7 @@ func TestReviewerNudgedWaitsWithoutSecondNudge(t *testing.T) {
 func TestReviewerNudgeSkippedWhenBudgetShort(t *testing.T) {
 	s, g, r, runner, c, old, _, n := nudgeSetup(t, "done")
 	s.Config.Review.Timeout = "5m"
+	pastFinishGrace(t, s, r, c)
 	c.t = old.Recorded.Add(3*time.Minute + 30*time.Second)
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now().Add(-time.Hour)
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
@@ -223,9 +224,10 @@ func TestReviewerNudgeSkippedWhenBudgetShort(t *testing.T) {
 // (f) An emit refused for any reason but a duplicate event id sends no
 // nudge: the pass is lost as before, with a skipped row naming the refusal.
 func TestReviewerNudgeEmitRefusedIsLost(t *testing.T) {
-	s, g, r, runner, _, old, _, n := nudgeSetup(t, "done")
+	s, g, r, runner, c, old, _, n := nudgeSetup(t, "done")
 	s.Notifier = nudgeRefused{n}
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -261,9 +263,10 @@ func TestReviewerNotNudgedWhenOverdueOrGone(t *testing.T) {
 		}
 	})
 	t.Run("disappeared pane", func(t *testing.T) {
-		s, _, r, runner, _, old, hub, n := nudgeSetup(t, "done")
+		s, _, r, runner, c, old, hub, n := nudgeSetup(t, "done")
 		hub.agents["panes"] = []any{}
 		hub.agents["agents"] = []any{}
+		pastFinishGrace(t, s, r, c)
 		runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 		if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 			t.Fatal(err)

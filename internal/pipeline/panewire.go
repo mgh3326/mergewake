@@ -809,10 +809,9 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			return out, fmt.Errorf("panewire reviewer %s: %w", label, err)
 		}
 		// The record is answered in this order, and the total budget comes after
-		// the first two: a completed job or an available result is collected, a
-		// finished pane without one is replaced, and only then does a record older
-		// than review.timeout since it landed count as lost. A record never stays while every run
-		// would return the same budget error.
+		// the first two: collect a completed job or an available result, give a
+		// finished pane without a result its grace before replacement, then
+		// count a record older than review.timeout since landing as lost.
 		timeout, err := config.Duration(s.Config.Review.Timeout)
 		if err != nil {
 			return out, err
@@ -865,13 +864,34 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 					default:
 						cause = lostOverdue
 					}
+					firstFinished := finished && rj.FinishedSeenAt == nil
+					if firstFinished {
+						now := s.now()
+						rj.FinishedSeenAt = &now
+					}
 					// A reviewer whose pane is idle or done may only have
-					// its output left to write: nudge it once, and lose the
-					// pass only if it still writes nothing. A vanished pane
-					// is lost as before, unless it was already nudged.
+					// its output left to write. Give an already nudged
+					// reviewer its full wait even if its pane vanished.
 					if finished && (!gone || rj.NudgedAt != nil) {
 						if err := x.nudgeIdleReviewer(ctx, plan, rj, timeout, revisit); err != nil {
 							return out, err
+						}
+					}
+					if finished {
+						until := rj.FinishedSeenAt.Add(finishGrace)
+						if s.now().Before(until) {
+							if err := x.saveReviewerJob(rj); err != nil {
+								return out, err
+							}
+							if firstFinished {
+								if err := s.audit(x.repo.Name, "reviewer-finish-grace", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until}, false); err != nil {
+									return out, err
+								}
+							}
+							if revisit != nil {
+								revisit(x.repo.Name, x.pr.Number, label, until.Add(revisitMargin))
+							}
+							return out, errPassPending
 						}
 					}
 					if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
@@ -1471,8 +1491,8 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			}
 		}
 		rj.Spawned = ""
-		// The replacement is a reviewer of its own: it gets its own nudge.
-		rj.NudgedAt = nil
+		// The replacement gets its own finish grace and nudge.
+		rj.NudgedAt, rj.FinishedSeenAt = nil, nil
 		if next.Host != "" || next.PaneID != "" {
 			rj.Spawned = fmt.Sprintf("OK pane=%s host=%s cwd=%s", next.PaneID, next.Host, next.Cwd)
 		}
@@ -2229,11 +2249,14 @@ const (
 // output before its pass is lost. It is a constant, not a config key.
 const nudgeWait = 2 * time.Minute
 
+// finishGrace gives the job record time to catch up with a finished pane.
+const finishGrace = 90 * time.Second
+
 // nudgeIdleReviewer answers a finished pane with no result before its pass is
 // lost. The first answer is one nudge to the reviewer, which may only have its
 // two output files left to write; the second is to wait nudgeWait for them.
 // It returns an error that holds the pass while the reviewer may still write,
-// and nil when the pass is lost now: the review budget cannot hold a nudge, the
+// and nil when there is no nudge wait left: the budget cannot hold a nudge, the
 // nudge was refused, or the nudged reviewer had its nudgeWait and wrote nothing.
 func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan, rj reviewerJob, timeout time.Duration, revisit Revisit) error {
 	s, cfg, pr := x.s, x.s.Config.Review.Panewire, x.pr

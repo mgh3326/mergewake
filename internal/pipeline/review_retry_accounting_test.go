@@ -256,6 +256,7 @@ func TestRetryPlacedReviewerResetsState(t *testing.T) {
 		budgetPane(t, s, runner, old, "done")
 		runner.exits = []int{runningReviewer}
 		pastBudget(g, c)
+		pastFinishGrace(t, s, r, c)
 		if err := fsutil.WriteJSON(filepath.Join(s.state(r.Name), "review-retry-7.json"), stale(c, shaA)); err != nil {
 			t.Fatal(err)
 		}
@@ -377,11 +378,13 @@ func TestRetrySecondLossIsCollectionFailure(t *testing.T) {
 	runner.exits = []int{runningReviewer}
 	budgetPane(t, s, runner, readReviewerJob(t, s, r, 1), "done")
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	if err := s.RetryReview(context.Background(), r, g.pull, Options{}); err != nil && !errors.Is(err, ErrReviewPending) {
 		t.Fatalf("replacement run: %v", err)
 	}
 	budgetPane(t, s, runner, readReviewerJob(t, s, r, 1), "done")
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	st := retryStateOf(t, s, r)
 	// Retry an hour later. st.Next is zero here (no retry failure is recorded
 	// yet), so moving the clock to it would run the clock back before the

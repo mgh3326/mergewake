@@ -1,0 +1,205 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/integrations"
+)
+
+type finishGraceFixture struct {
+	*asyncFixture
+	old reviewerJob
+}
+
+func setupFinishGrace(t *testing.T, gone bool) finishGraceFixture {
+	t.Helper()
+	f := asyncReview(t)
+	if err := f.review(t); err != nil {
+		t.Fatal(err)
+	}
+	old := readReviewerJob(t, f.s, f.r, 1)
+	hub := budgetPane(t, f.s, f.runner.panewireRunner, old, "idle")
+	if gone {
+		hub.agents["panes"] = []any{}
+		hub.agents["agents"] = []any{}
+	}
+	f.c.t = old.budgetStart().Add(24 * time.Minute)
+	f.runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
+	return finishGraceFixture{f, old}
+}
+
+func (f finishGraceFixture) evaluate(t *testing.T, ctx context.Context) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	x := &panewireExecutor{s: f.s, repo: f.r, pr: f.g.pull}
+	_, err := x.runPass(ctx, &passPlan{pass: 1, lens: "default"}, func() (string, bool, error) {
+		return f.old.LeaseSHA, true, nil
+	})
+	return err
+}
+
+func (f finishGraceFixture) noReplacement(t *testing.T) {
+	t.Helper()
+	if len(f.runner.spawns) != 1 || len(f.runner.closes) != 0 {
+		t.Fatalf("spawns=%d closes=%d, want one initial spawn and no closes", len(f.runner.spawns), len(f.runner.closes))
+	}
+	if rows := auditRows(t, f.s, f.r, "review-result-lost"); len(rows) != 0 {
+		t.Fatalf("lost audits=%v", rows)
+	}
+}
+
+func (f finishGraceFixture) pendingGrace(t *testing.T, ctx context.Context) {
+	t.Helper()
+	err := f.evaluate(t, ctx)
+	f.noReplacement(t)
+	if !errors.Is(err, errPassPending) {
+		t.Fatalf("err=%v, want errPassPending", err)
+	}
+}
+
+func TestReviewerFinishGraceGoneQuotaHandover(t *testing.T) {
+	checkFinishGraceHandover(t, true)
+}
+
+func TestReviewerFinishGraceIdleShortBudgetQuotaHandover(t *testing.T) {
+	checkFinishGraceHandover(t, false)
+}
+
+func checkFinishGraceHandover(t *testing.T, gone bool) {
+	t.Helper()
+	f := setupFinishGrace(t, gone)
+	seen := f.c.t
+	f.v.got = nil
+	notifier := f.s.Notifier.(*fakeNotifier)
+	noticeCount := len(notifier.events)
+	f.pendingGrace(t, f.ctx)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(seen) {
+		t.Fatalf("finished_seen_at=%v, want %s", got.FinishedSeenAt, seen)
+	}
+	if rows := auditRows(t, f.s, f.r, "reviewer-nudge"); !gone && (len(rows) != 1 || rows[0]["reason"] != "budget" || rows[0]["status"] != "skipped") {
+		t.Fatalf("nudge audits=%v, want budget skip", rows)
+	}
+	until := seen.Add(finishGrace)
+	f.c.t = seen.Add(time.Second)
+	f.pendingGrace(t, f.ctx)
+	if len(notifier.events) != noticeCount {
+		t.Fatalf("grace sent %d notices", len(notifier.events)-noticeCount)
+	}
+	if len(f.v.got) != 2 {
+		t.Fatalf("revisits=%v", f.v.got)
+	}
+	for _, visit := range f.v.got {
+		if visit.pr != 7 || visit.label != f.old.Label || !visit.at.Equal(until.Add(revisitMargin)) {
+			t.Fatalf("unexpected revisit %+v", visit)
+		}
+	}
+	rows := auditRows(t, f.s, f.r, "reviewer-finish-grace")
+	if len(rows) != 1 || rows[0]["pr"] != float64(7) || rows[0]["head"] != shaA || rows[0]["pass"] != float64(1) || rows[0]["label"] != f.old.Label || rows[0]["until"] != until.Format(time.RFC3339Nano) {
+		t.Fatalf("finish grace audits=%v", rows)
+	}
+
+	next := f.quotaHandover(t)
+	replaced := auditRows(t, f.s, f.r, "review-reviewer-replaced")
+	if got := readReviewerJob(t, f.s, f.r, 1); got.Label != next || len(replaced) != 1 || replaced[0]["new_label"] != next {
+		t.Fatalf("record label=%s, replacement audits=%v", got.Label, replaced)
+	}
+}
+
+func (f finishGraceFixture) quotaHandover(t *testing.T) string {
+	t.Helper()
+	next := f.old.Label + "-q1"
+	f.runner.sink.jobs[f.old.Label] = integrations.JobRecord{State: "lost", EndReason: "quota_stop pool=p1 reset_at=" + f.c.t.Add(time.Hour).Format(time.RFC3339) + " replaced_by=" + next}
+	f.runner.sink.jobs[next] = integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p2"}
+	f.pendingGrace(t, f.ctx)
+	return next
+}
+
+func TestReviewerFinishGraceExpiresOverBudget(t *testing.T) {
+	f := setupFinishGrace(t, true)
+	f.c.t = f.old.budgetStart().Add(26 * time.Minute)
+	f.pendingGrace(t, f.ctx)
+	f.c.t = f.c.t.Add(finishGrace)
+	f.runner.sink.missing = &integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p2"}
+	if err := f.evaluate(t, f.ctx); !errors.Is(err, errPassPending) {
+		t.Fatalf("replacement err=%v, want errPassPending", err)
+	}
+	if got := readReviewerJob(t, f.s, f.r, 1); got.Label == f.old.Label || got.FinishedSeenAt != nil {
+		t.Fatalf("replacement label=%s finished_seen_at=%v", got.Label, got.FinishedSeenAt)
+	}
+	closedOnce(t, f.runner.panewireRunner, f.old.Label)
+	rows := auditRows(t, f.s, f.r, "review-result-lost")
+	if len(f.runner.spawns) != 2 || len(rows) != 1 || rows[0]["collect_error"] != lostPaneFinished {
+		t.Fatalf("spawns=%d lost=%v", len(f.runner.spawns), rows)
+	}
+}
+
+func TestReviewerFinishGraceNudgeKeepsItsWait(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.c.t = f.old.budgetStart().Add(time.Second)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	got := readReviewerJob(t, f.s, f.r, 1)
+	if len(nudgeEvents(f.s.Notifier.(*fakeNotifier))) != 1 || got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(f.c.t) || got.NudgedAt == nil {
+		t.Fatalf("nudged_at=%v finished_seen_at=%v", got.NudgedAt, got.FinishedSeenAt)
+	}
+	if rows := auditRows(t, f.s, f.r, "reviewer-finish-grace"); len(rows) != 0 {
+		t.Fatalf("unexpected grace audits=%v", rows)
+	}
+	if len(f.v.got) != 1 || !f.v.got[0].at.Equal(f.c.t.Add(nudgeWait+revisitMargin)) {
+		t.Fatalf("revisits=%v, want the original nudge wait", f.v.got)
+	}
+}
+
+func TestReviewerFinishGraceCollectsCompleted(t *testing.T) {
+	f := setupFinishGrace(t, true)
+	f.pendingGrace(t, f.ctx)
+	f.c.t = f.c.t.Add(time.Second)
+	f.finish(f.old.Label)
+	if err := f.review(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.runner.spawns) != 1 || f.g.postCount != 1 || len(auditRows(t, f.s, f.r, "review-result-lost")) != 0 {
+		t.Fatalf("spawns=%d posts=%d", len(f.runner.spawns), f.g.postCount)
+	}
+}
+
+func TestReviewerFinishGraceResetsOnHandover(t *testing.T) {
+	f := setupFinishGrace(t, true)
+	f.pendingGrace(t, f.ctx)
+	f.c.t = f.c.t.Add(time.Second)
+	next := f.quotaHandover(t)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.Label != next || got.FinishedSeenAt != nil {
+		t.Fatalf("label=%s finished_seen_at=%v", got.Label, got.FinishedSeenAt)
+	}
+}
+
+func TestReviewerFinishGraceLegacyRecord(t *testing.T) {
+	f := setupFinishGrace(t, true)
+	raw, err := os.ReadFile(f.s.reviewerJobPath(f.r.Name, 7, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "finished_seen_at") || f.old.FinishedSeenAt != nil {
+		t.Fatal("legacy reviewer record carries a finish timestamp")
+	}
+	f.pendingGrace(t, f.ctx)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(f.c.t) {
+		t.Fatalf("finished_seen_at=%v, want %s", got.FinishedSeenAt, f.c.t)
+	}
+}
+
+func TestReviewerFinishGraceSyncPassPending(t *testing.T) {
+	f := setupFinishGrace(t, true)
+	f.v.got = nil
+	f.pendingGrace(t, context.Background())
+	if len(f.v.got) != 0 {
+		t.Fatalf("sync evaluation changed revisits=%v", f.v.got)
+	}
+}

@@ -175,6 +175,7 @@ func TestLateResultCollectsFinishedPaneLoss(t *testing.T) {
 	// has not finished; the first reviewer's pane is the one that vanished.
 	runner.exits = []int{runningReviewer}
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}

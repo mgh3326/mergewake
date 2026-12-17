@@ -57,6 +57,9 @@ func TestReplacedPaneOwedUntilNodeClosesIt(t *testing.T) {
 			hub := budgetPane(t, s, runner, old, tt.status)
 			runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 			pastBudget(g, c)
+			if tt.status == "done" {
+				pastFinishGrace(t, s, r, c)
+			}
 			if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 				t.Fatal(err)
 			}
@@ -110,6 +113,7 @@ func TestReplacedJobCloseRetriedBySweep(t *testing.T) {
 	runner.closeErrs = []error{fmt.Errorf("hk unavailable")}
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +139,7 @@ func TestReplacedPaneGoneStopsRetry(t *testing.T) {
 	hub.closeFails = 1
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +261,7 @@ func TestAlreadyClosedJobRefusalIsClosed(t *testing.T) {
 	}
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	pastBudget(g, c)
+	pastFinishGrace(t, s, r, c)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -287,6 +293,7 @@ func TestOtherCloseRefusalsStayOwed(t *testing.T) {
 			runner.closeErrs = []error{closeRefusal(refused), closeRefusal(refused)}
 			runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 			pastBudget(g, c)
+			pastFinishGrace(t, s, r, c)
 			if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 				t.Fatal(err)
 			}

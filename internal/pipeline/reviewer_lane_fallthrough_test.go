@@ -76,7 +76,7 @@ func TestReviewerLaneErrorJobResultCollected(t *testing.T) {
 // nothing on its host the reviewer is lost and replaced, and the file's
 // findings are never posted.
 func TestReviewerLaneErrorLocalFileIgnored(t *testing.T) {
-	s, g, repo, runner, _, old := laneDown(t)
+	s, g, repo, runner, c, old := laneDown(t)
 	budgetPane(t, s, runner, old, "done")
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	dir := filepath.Join(s.Config.Review.Panewire.Jobs, old.Label)
@@ -87,6 +87,7 @@ func TestReviewerLaneErrorLocalFileIgnored(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "findings.json"), []byte(local), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	pastFinishGrace(t, s, repo, c)
 	if err := s.Review(context.Background(), repo, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
