@@ -320,9 +320,16 @@ func loadDispositionLedger(path string) (dispositionLedger, error) {
 // findings delivery records, and only when it is reporting: the gate also
 // runs for a dry-run land, which must leave no state behind.
 func (s *Service) foldDispositionsPass(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, c dispositionCheck, record bool) (github.ReviewFeedback, int, error) {
+	folded, refused, _, e := s.foldDispositionsPassWithBlocks(ctx, r, pr, fb, c, record)
+	return folded, refused, e
+}
+
+// foldDispositionsPassWithBlocks is foldDispositionsPass also handing back
+// the blocks it folded, for the defer notice pass.
+func (s *Service) foldDispositionsPassWithBlocks(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, c dispositionCheck, record bool) (github.ReviewFeedback, int, []dispositionBlock, error) {
 	comments, e := s.GH.IssueComments(ctx, r.Name, pr.Number)
 	if e != nil {
-		return fb, 0, e
+		return fb, 0, nil, e
 	}
 	folded, blocks := foldDispositionBlocks(comments, fb, c)
 	refused := 0
@@ -332,9 +339,9 @@ func (s *Service) foldDispositionsPass(ctx context.Context, r config.Repo, pr gi
 		}
 	}
 	if !record {
-		return folded, refused, nil
+		return folded, refused, blocks, nil
 	}
-	return folded, refused, s.recordDispositionBlocks(r, pr, blocks)
+	return folded, refused, blocks, s.recordDispositionBlocks(r, pr, blocks)
 }
 
 // recordDispositionBlocks audits each settled block the ledger has not seen,
