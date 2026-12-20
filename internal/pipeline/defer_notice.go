@@ -243,6 +243,8 @@ func filterDeferNotices(groups []deferNoticeGroup, p policy.Policy) ([]deferNoti
 // deferNoticeLedger is one PR's record of the defer notice keys already sent.
 type deferNoticeLedger struct {
 	Sent       []string          `json:"sent,omitempty"`
+	Merged     bool              `json:"merged,omitempty"`
+	RetryAt    time.Time         `json:"retry_at,omitempty,omitzero"`
 	Swept      bool              `json:"swept,omitempty"`
 	Watch      *deferNoticeWatch `json:"watch,omitempty"`
 	CapAudited bool              `json:"cap_audited,omitempty"`
@@ -330,14 +332,15 @@ func deferNoticeText(r config.Repo, pr github.Pull, state string, g deferNoticeG
 
 // sendDeferNotices reports accepted defers without failing the calling pass.
 // Its result tells the merged sweep whether it can advance its watch.
-func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, o Options, basePolicy ...policy.Policy) bool {
+func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, o Options, merged ...mergedDeferNoticeDelivery) bool {
 	if !o.Reporting() {
 		return false
 	}
 	var p policy.Policy
 	var err error
-	if len(basePolicy) != 0 {
-		p = basePolicy[0]
+	var watch *deferNoticeWatch
+	if len(merged) != 0 {
+		p, watch = merged[0].policy, merged[0].watch
 	} else {
 		p, err = s.deferNoticePolicy(ctx, r)
 	}
@@ -345,7 +348,7 @@ func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github
 		return false
 	}
 	if err == nil {
-		err = s.deliverDeferNotices(ctx, r, pr, fb, blocks, c, state, p)
+		err = s.deliverDeferNotices(ctx, r, pr, fb, blocks, c, state, p, watch)
 	}
 	if err != nil && !errors.Is(err, errDeferNoticeSettling) && !errors.Is(err, errDeferNoticeSendFailed) {
 		s.deferNoticeFailed(r, pr.Number, "delivery", err)
@@ -363,7 +366,7 @@ func (s *Service) deferNoticePolicy(ctx context.Context, r config.Repo) (policy.
 
 var errDeferNoticeSettling = errors.New("defer notice files are settling")
 
-func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, p policy.Policy) error {
+func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, p policy.Policy, watch *deferNoticeWatch) error {
 	files, err := s.GH.Files(ctx, r.Name, pr.Number)
 	if err != nil {
 		return err
@@ -392,7 +395,7 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 	}
 	// An open delivery can finish after the first merged sweep. Its older
 	// snapshot must not prune or resend keys from that sweep.
-	if state == "open" && led.Swept {
+	if state == "open" && (led.Swept || led.Merged) {
 		return nil
 	}
 	live := make(map[string]bool)
@@ -429,16 +432,20 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 		}
 		led.CapAudited = true
 	}
-	if len(led.Sent) != before || capReached {
+	markMerged := state == "merged" && !led.Merged
+	if markMerged {
+		led.Merged = true
+	}
+	if len(led.Sent) != before || capReached || markMerged {
 		if err := fsutil.WriteJSON(path, led); err != nil {
 			return err
 		}
 	}
-	sendFailed := false
+	sendFailed, dirty := false, false
 	lane := ""
 	for _, g := range groups {
 		if state == "merged" && ctx.Err() != nil {
-			return ctx.Err()
+			break
 		}
 		remaining := maxDeferNoticeKeys - len(led.Sent)
 		if remaining <= 0 {
@@ -471,6 +478,17 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 		key := strings.Join(batch, "\n")
 		sum := sha256.Sum256([]byte(key))
 		id := fmt.Sprintf("mergewake-defer-notice-%s-%d-%s", r.Name, pr.Number, hex.EncodeToString(sum[:12]))
+		// Persist earlier merged sends before attempting another batch.
+		// The final batch can share the watch transition's write.
+		if dirty {
+			if err := fsutil.WriteJSON(path, led); err != nil {
+				return err
+			}
+			dirty = false
+		}
+		if state == "merged" && ctx.Err() != nil {
+			break
+		}
 		noticeCtx := ctx
 		cancel := func() {}
 		if state == "open" {
@@ -487,20 +505,35 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 			continue
 		}
 		led.Sent = append(led.Sent, batch...)
-		if err := fsutil.WriteJSON(path, led); err != nil {
-			return err
+		dirty = true
+		if state == "open" {
+			if err := fsutil.WriteJSON(path, led); err != nil {
+				return err
+			}
+			dirty = false
 		}
 		for _, k := range batch {
 			sent[k] = true
 		}
 	}
-	if state == "merged" && (blocksIncomplete || repliesIncomplete) {
-		return errors.New("defer notice dispositions could not be fully checked")
+	var deliveryErr error
+	switch {
+	case sendFailed:
+		deliveryErr = errDeferNoticeSendFailed
+	case state == "merged" && ctx.Err() != nil:
+		deliveryErr = ctx.Err()
+	case state == "merged" && (blocksIncomplete || repliesIncomplete):
+		deliveryErr = errors.New("defer notice dispositions could not be fully checked")
+	case state == "merged":
+		led.Swept, led.Watch, led.RetryAt = true, watch, time.Time{}
+		dirty = true
 	}
-	if sendFailed {
-		return errDeferNoticeSendFailed
+	if dirty {
+		if err := fsutil.WriteJSON(path, led); err != nil {
+			return err
+		}
 	}
-	return nil
+	return deliveryErr
 }
 
 var errDeferNoticeSendFailed = errors.New("defer notice send failed")

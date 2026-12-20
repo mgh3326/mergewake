@@ -235,6 +235,9 @@ func (c *Client) send(ctx context.Context, method, route, accept string, data []
 		return nil, fmt.Errorf("GitHub %s request failed: %w", method, e)
 	}
 	defer resp.Body.Close()
+	if hasNext, ok := ctx.Value(closedPullNextLinkKey{}).(*bool); ok {
+		*hasNext = nextLink(resp.Header) != ""
+	}
 	recordRequest(ctx, method, route, resp.StatusCode, cred.kind, requestTime)
 	var errorBody []byte
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {

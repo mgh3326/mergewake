@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -524,6 +525,45 @@ func (c *Client) ClosedPulls(ctx context.Context, repo, branch string) ([]Pull, 
 	var out []Pull
 	route := base(repo) + "/pulls?state=closed&sort=updated&direction=desc&per_page=100&base=" + url.QueryEscape(branch)
 	return out, c.json(ctx, "GET", route, nil, &out)
+}
+
+// ErrClosedListingTruncated reports that the closed pull listing hit its page
+// limit before reaching the time cutoff or the last page.
+var ErrClosedListingTruncated = errors.New("closed pull listing exceeded its page limit")
+
+type closedPullNextLinkKey struct{}
+
+// ClosedPullsSince lists closed PRs against branch, newest update first.
+// It includes the page that crosses since and returns at most ten pages.
+func (c *Client) ClosedPullsSince(ctx context.Context, repo, branch string, since time.Time) ([]Pull, error) {
+	route := base(repo) + "/pulls?state=closed&sort=updated&direction=desc&per_page=100&base=" + url.QueryEscape(branch)
+	var out []Pull
+	var hasNext bool
+	// Pagination depends on the live Link header, which is absent on cache hits.
+	ctx = context.WithValue(pastCache(ctx), closedPullNextLinkKey{}, &hasNext)
+	for page := 1; page <= 10; page++ {
+		hasNext = false
+		pageRoute := route
+		if page > 1 {
+			pageRoute += "&page=" + strconv.Itoa(page)
+		}
+		data, err := c.request(ctx, http.MethodGet, pageRoute, "application/vnd.github+json", nil)
+		if err != nil {
+			return nil, err
+		}
+		var batch []Pull
+		if err := json.Unmarshal(data, &batch); err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+		if len(batch) == 0 || !hasNext {
+			return out, nil
+		}
+		if updated, err := time.Parse(time.RFC3339, batch[len(batch)-1].UpdatedAt); err == nil && updated.Before(since) {
+			return out, nil
+		}
+	}
+	return out, ErrClosedListingTruncated
 }
 
 // AllClosedPulls lists every closed PR of the repo, merged or not, against any
