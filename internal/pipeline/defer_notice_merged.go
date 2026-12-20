@@ -17,8 +17,11 @@ import (
 )
 
 const (
-	deferNoticeInterval = 15 * time.Minute
-	deferNoticeWindow   = 7 * 24 * time.Hour
+	deferNoticeInterval    = 15 * time.Minute
+	deferNoticeWindow      = 7 * 24 * time.Hour
+	deferNoticeSweepBudget = 30 * time.Second
+	// Leave the caller time to enqueue the open PRs it already discovered.
+	deferNoticeEnqueueReserve = 5 * time.Second
 )
 
 type deferNoticeWatch struct {
@@ -27,12 +30,12 @@ type deferNoticeWatch struct {
 }
 
 type deferNoticeClosedScan struct {
+	mu     sync.Mutex
 	nextAt time.Time
 	pulls  []github.Pull
 }
 
-// deferNoticeScanMu protects each service's map. The per-scan path lock
-// protects the listing and schedule without blocking other repositories.
+// deferNoticeScanMu protects each service's map. Each scan has its own lock.
 var deferNoticeScanMu sync.Mutex
 
 func (s *Service) deferNoticeScan(key string) *deferNoticeClosedScan {
@@ -68,13 +71,27 @@ func (s *Service) auditDeferNoticeSettling(r config.Repo, pr github.Pull) error 
 // sweepMergedDeferNotices shares the periodic PR pass's closed listing with
 // the feed. Between discoveries, due watches and failed sweeps can retry
 // without another listing.
-func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, closed func() ([]github.Pull, error), o Options) {
+func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, closed func(context.Context) ([]github.Pull, error), o Options) {
 	if !o.Reporting() {
 		return
 	}
-	scanKey := filepath.Join(s.state(r.Name), "defer-notices", r.Branch, "scan")
-	unlock := lockPath(scanKey)
-	defer unlock()
+	deadline := time.Now().Add(deferNoticeSweepBudget)
+	if parentDeadline, ok := ctx.Deadline(); ok {
+		reserved := parentDeadline.Add(-deferNoticeEnqueueReserve)
+		if reserved.Before(deadline) {
+			deadline = reserved
+		}
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	scan := s.deferNoticeScan(filepath.Join(s.state(r.Name), r.Branch))
+	if !scan.mu.TryLock() {
+		return
+	}
+	defer scan.mu.Unlock()
 	p, err := s.deferNoticePolicy(ctx, r)
 	if err != nil {
 		s.deferNoticeFailed(r, 0, "policy", err)
@@ -84,10 +101,9 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 		return
 	}
 	now := s.now()
-	scan := s.deferNoticeScan(scanKey)
 	if !now.Before(scan.nextAt) {
 		scan.nextAt = now.Add(deferNoticeInterval)
-		if pulls, err := closed(); err != nil {
+		if pulls, err := closed(ctx); err != nil {
 			s.deferNoticeFailed(r, 0, "closed pulls", err)
 		} else {
 			scan.pulls = pulls
@@ -101,6 +117,9 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 	}
 	existing := make(map[int]bool)
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		name, ok := strings.CutSuffix(entry.Name(), ".json")
 		if !ok || entry.IsDir() {
 			continue
@@ -122,6 +141,9 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 		}
 	}
 	for _, pr := range scan.pulls {
+		if ctx.Err() != nil {
+			return
+		}
 		if existing[pr.Number] || pr.MergedAt == nil {
 			continue
 		}

@@ -74,12 +74,17 @@ func (s *Service) feedBaseline(repo string) (time.Time, error) {
 // the daemon, or while it was down, still posts. It takes the PR list after
 // daemon.pr.skip_bots, so skipped bot PRs stay out of the feed too.
 func (s *Service) FeedPRs(ctx context.Context, r config.Repo, open []github.Pull, o Options) {
-	closed := sync.OnceValues(func() ([]github.Pull, error) {
-		if lister, ok := s.GH.(closedLister); ok {
-			return lister.ClosedPulls(ctx, r.Name, r.Branch)
-		}
-		return nil, nil
-	})
+	var closedOnce sync.Once
+	var closedPulls []github.Pull
+	var closedErr error
+	closed := func(ctx context.Context) ([]github.Pull, error) {
+		closedOnce.Do(func() {
+			if lister, ok := s.GH.(closedLister); ok {
+				closedPulls, closedErr = lister.ClosedPulls(ctx, r.Name, r.Branch)
+			}
+		})
+		return closedPulls, closedErr
+	}
 	if s.feedOn(r.Name, "pr", o) {
 		s.feedError(r.Name, s.feedPRState(ctx, r, open, closed))
 	}
@@ -98,7 +103,7 @@ func feedRead(e error) error {
 	return e
 }
 
-func (s *Service) feedPRState(ctx context.Context, r config.Repo, open []github.Pull, listClosed func() ([]github.Pull, error)) error {
+func (s *Service) feedPRState(ctx context.Context, r config.Repo, open []github.Pull, listClosed func(context.Context) ([]github.Pull, error)) error {
 	baseline, e := s.feedBaseline(r.Name)
 	if e != nil {
 		return e
@@ -130,7 +135,7 @@ func (s *Service) feedPRState(ctx context.Context, r config.Repo, open []github.
 		// A force push is not a new PR, so this key has no head.
 		emit(pr, "pr.opened", "-")
 	}
-	closed, e := listClosed()
+	closed, e := listClosed(ctx)
 	if e != nil {
 		return errors.Join(append(errs, feedRead(e))...)
 	}

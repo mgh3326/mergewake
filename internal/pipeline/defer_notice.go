@@ -252,17 +252,17 @@ func (s *Service) deferNoticeLedgerFile(repo string, pr int) string {
 	return filepath.Join(s.state(repo), "defer-notices", strconv.Itoa(pr)+".json")
 }
 
-// lockDeferNoticeLedger takes the ledger's in-process lock and its flock, as
-// the dispositions ledger does.
+// lockDeferNoticeLedger skips a busy PR so one busy notice cannot consume
+// the sweep's budget while waiting for a ledger writer.
 func (s *Service) lockDeferNoticeLedger(repo string, pr int) (func(), error) {
-	path := s.deferNoticeLedgerFile(repo, pr)
-	unlockProc := lockPath(path)
-	unlockFile, e := lockFile(filepath.Join(s.state(repo), fmt.Sprintf("defer-notice-%d.lock", pr)))
-	if e != nil {
-		unlockProc()
-		return nil, e
+	unlock, free, err := tryLockFile(filepath.Join(s.state(repo), fmt.Sprintf("defer-notice-%d.lock", pr)))
+	if err != nil {
+		return nil, err
 	}
-	return func() { unlockFile(); unlockProc() }, nil
+	if !free {
+		return nil, errors.New("defer notice ledger is busy")
+	}
+	return unlock, nil
 }
 
 func loadDeferNoticeLedger(path string) (deferNoticeLedger, error) {
@@ -437,6 +437,9 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 	sendFailed := false
 	lane := ""
 	for _, g := range groups {
+		if state == "merged" && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		remaining := maxDeferNoticeKeys - len(led.Sent)
 		if remaining <= 0 {
 			break
@@ -468,8 +471,12 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 		key := strings.Join(batch, "\n")
 		sum := sha256.Sum256([]byte(key))
 		id := fmt.Sprintf("mergewake-defer-notice-%s-%d-%s", r.Name, pr.Number, hex.EncodeToString(sum[:12]))
-		reportCtx, cancel := reportContext(ctx)
-		err = s.Notifier.Notify(reportCtx, integrations.Event{
+		noticeCtx := ctx
+		cancel := func() {}
+		if state == "open" {
+			noticeCtx, cancel = reportContext(ctx)
+		}
+		err = s.Notifier.Notify(noticeCtx, integrations.Event{
 			ID: id, Lane: lane, Type: "findings",
 			Text: deferNoticeText(r, pr, state, g, unsent),
 		})

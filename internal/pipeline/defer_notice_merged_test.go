@@ -10,6 +10,7 @@ import (
 
 	"github.com/mgh3326/mergewake/internal/config"
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 type mergedDeferNoticeGH struct {
@@ -185,5 +186,47 @@ func assertNoMergedDeferNotice(t *testing.T, s *Service, g *mergedDeferNoticeGH,
 	}
 	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
 		t.Fatalf("ledger written: %v", err)
+	}
+}
+
+type deferNoticeBudgetNotifier struct {
+	deadline time.Time
+}
+
+func (n *deferNoticeBudgetNotifier) Notify(ctx context.Context, _ integrations.Event) error {
+	n.deadline, _ = ctx.Deadline()
+	return context.DeadlineExceeded
+}
+
+func TestDeferNoticeMergedPreservesParentDeadline(t *testing.T) {
+	s, g, n, r, _ := mergedDeferNoticeSetup(t)
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	blocked := &deferNoticeBudgetNotifier{}
+	s.Notifier = blocked
+
+	deadline := time.Now().Add(10 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	s.FeedPRs(ctx, r, nil, Options{})
+	if !blocked.deadline.After(time.Now()) || !blocked.deadline.Before(deadline) {
+		t.Fatalf("notifier deadline=%v, want a live deadline before the parent deadline %v", blocked.deadline, deadline)
+	}
+	if ctx.Err() != nil || decisionRows(s, r, "defer-notice-failed") != 1 {
+		t.Fatalf("parent context error=%v, failure audits=%d", ctx.Err(), decisionRows(s, r, "defer-notice-failed"))
+	}
+	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
+		t.Fatalf("failed notice advanced the merged sweep: %v", err)
+	}
+
+	nearlyDone, nearCancel := context.WithTimeout(context.Background(), time.Second)
+	defer nearCancel()
+	s.Notifier = n
+	s.FeedPRs(nearlyDone, r, nil, Options{})
+	if g.pullCalls != 1 || g.closedCalls != 1 || len(deferNoticeEvents(n)) != 0 {
+		t.Fatal("started merged notice work within the enqueue reserve")
+	}
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if g.pullCalls != 2 || g.closedCalls != 1 || len(deferNoticeEvents(n)) != 1 {
+		t.Fatal("unfinished merged notice was not retried from the existing listing")
 	}
 }
