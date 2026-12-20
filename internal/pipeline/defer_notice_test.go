@@ -125,7 +125,7 @@ func TestDeferNoticeBlockEventAndVerdict(t *testing.T) {
 	if e.Type != "findings" || e.Lane != "repo-design" || e.Lane != s.ownerLane(r) {
 		t.Fatalf("event type=%q lane=%q, owner lane=%q", e.Type, e.Lane, s.ownerLane(r))
 	}
-	sum := sha256.Sum256([]byte(dispositionBlockKey(g.issueComments[0]) + "#0"))
+	sum := sha256.Sum256([]byte("block:501:101:r101 defer hk 101"))
 	wantID := fmt.Sprintf("mergewake-defer-notice-%s-7-%s", r.Name, hex.EncodeToString(sum[:12]))
 	if e.ID != wantID {
 		t.Fatalf("event id=%q, want %q", e.ID, wantID)
@@ -375,5 +375,164 @@ func TestDeferNoticeDryRun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.state(r.Name), "defer-notices")); !os.IsNotExist(err) {
 		t.Fatalf("dry run wrote defer-notices state: %v", err)
+	}
+}
+
+type deferNoticeCountingSink struct {
+	jobSink
+	calls int
+}
+
+func (s *deferNoticeCountingSink) TaskJob(ctx context.Context, task string) (string, string, error) {
+	s.calls++
+	return s.jobSink.TaskJob(ctx, task)
+}
+
+// Editing a block comment or moving its lines keeps the key of an unchanged
+// defer line, so that line is not notified twice; a changed target or a new
+// line is notified.
+func TestDeferNoticeEditedBlockKeys(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	g.feedback.Threads = []github.ReviewThread{
+		deferThreadAt("101", "money/order.go", "low", 3),
+		deferThreadAt("102", "money/order.go", "low", 5),
+		deferThreadAt("103", "money/order.go", "low", 7),
+	}
+	g.issueComments = []github.IssueComment{deferBlock(501,
+		"r101 defer hk 101",
+		"r102 defer hk 102",
+	)}
+	deliver(t, s, r)
+	evs := deferNoticeEvents(n)
+	if len(evs) != 1 || !strings.Contains(evs[0].Text, "r101 money/order.go:3 low -> hk 101") || !strings.Contains(evs[0].Text, "r102 money/order.go:5 low -> hk 102") {
+		t.Fatalf("first event=%+v", evs)
+	}
+	// Adding a refused line edits the comment body but not the unchanged lines.
+	g.issueComments = []github.IssueComment{deferBlock(501,
+		"r999 defer hk 101",
+		"r101 defer hk 101",
+		"r102 defer hk 102",
+	)}
+	deliver(t, s, r)
+	if evs := deferNoticeEvents(n); len(evs) != 1 {
+		t.Fatalf("edited unrelated line resent unchanged defers: %+v", evs)
+	}
+	// Adding a new accepted line first shifts positions and changing r102's
+	// task re-keys only the new/changed lines.
+	g.issueComments = []github.IssueComment{deferBlock(501,
+		"r103 defer hk 103",
+		"r102 defer hk 103",
+		"r101 defer hk 101",
+	)}
+	deliver(t, s, r)
+	evs = deferNoticeEvents(n)
+	if len(evs) != 2 {
+		t.Fatalf("defer notice events=%d, want 2", len(evs))
+	}
+	text := evs[1].Text
+	for _, want := range []string{"r103 money/order.go:7 low -> hk 103", "r102 money/order.go:5 low -> hk 103"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	if strings.Contains(text, "r101") {
+		t.Fatalf("unchanged r101 resent: %q", text)
+	}
+}
+
+// Editing a defer reply's task gets a new key and a new event; the old task
+// stays in the ledger.
+func TestDeferNoticeEditedReplyTask(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	reply := deferReplyAt("9001", "Disposition: defer hk 101", dispT0.Add(time.Minute))
+	g.feedback.Threads = []github.ReviewThread{deferThreadAt("101", "money/order.go", "low", 3, reply)}
+	deliver(t, s, r)
+	evs := deferNoticeEvents(n)
+	if len(evs) != 1 || !strings.Contains(evs[0].Text, "-> hk 101") {
+		t.Fatalf("first event=%+v", evs)
+	}
+	g.feedback.Threads[0].Comments[1].Body = "Disposition: defer hk 102"
+	deliver(t, s, r)
+	evs = deferNoticeEvents(n)
+	if len(evs) != 2 || !strings.Contains(evs[1].Text, "via thread reply 9001") || !strings.Contains(evs[1].Text, "-> hk 102") {
+		t.Fatalf("edited task event=%+v", evs)
+	}
+}
+
+// A configured review_gate block grade never accepts a defer, so a low
+// finding the policy grades block sends no notice.
+func TestDeferNoticePolicyBlockGrade(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	g.policyExtra = "review_gate:\n  land: graded\n  block:\n    - author: review-bot\n      severity: [low]\n" +
+		"defer_notice:\n  paths: [\"money/**\"]\n"
+	g.feedback.Threads = []github.ReviewThread{deferThreadAt("101", "money/order.go", "low", 3)}
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	deliver(t, s, r)
+	if evs := deferNoticeEvents(n); len(evs) != 0 {
+		t.Fatalf("block-graded finding notified: %+v", evs)
+	}
+}
+
+// With no defer_notice key the feature returns before any candidate task
+// lookup and writes no defer notice state.
+func TestDeferNoticeFeatureOff(t *testing.T) {
+	s, g, n, sink, r, _ := deferNoticeSetup(t, "money/**")
+	g.policyExtra = gradedPolicy
+	counting := &deferNoticeCountingSink{jobSink: *sink}
+	s.Sink = counting
+	g.feedback.Threads = []github.ReviewThread{deferThreadAt("101", "money/order.go", "low", 3,
+		deferReplyAt("9001", "Disposition: defer hk 101", dispT0.Add(time.Minute)))}
+	deliver(t, s, r)
+	if evs := deferNoticeEvents(n); len(evs) != 0 {
+		t.Fatalf("feature-off sent events: %+v", evs)
+	}
+	if counting.calls != 0 {
+		t.Fatalf("feature-off made %d TaskJob lookups", counting.calls)
+	}
+	if _, err := os.Stat(filepath.Join(s.state(r.Name), "defer-notices")); !os.IsNotExist(err) {
+		t.Fatalf("feature-off wrote defer-notices state: %v", err)
+	}
+	if rows := decisionRows(s, r, "defer-notice-failed"); rows != 0 {
+		t.Fatalf("feature-off audited %d defer-notice failures", rows)
+	}
+}
+
+// An author-lane send failure does not stop the design-lane defer notice.
+func TestDeferNoticeRunsDespiteAuthorDeliveryFailure(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	g.feedback.Threads = []github.ReviewThread{
+		ownFinding("T1", "medium", 3),
+		deferThreadAt("101", "money/order.go", "low", 5),
+	}
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	n.failLanes = map[string]error{"w-7": errors.New("author lane down")}
+	if err := s.DeliverFindings(context.Background(), r, 7, Options{}); err == nil {
+		t.Fatal("DeliverFindings returned nil despite the failing author send")
+	}
+	evs := deferNoticeEvents(n)
+	if len(evs) != 1 || evs[0].Lane != "repo-design" || !strings.Contains(evs[0].Text, "r101 money/order.go:5 low -> hk 101") {
+		t.Fatalf("defer notices=%+v, want one to the design lane", evs)
+	}
+}
+
+// The per-PR ledger keeps at most maxDeferNoticeKeys newest keys.
+func TestDeferNoticeLedgerCap(t *testing.T) {
+	s, _, _, _, r, _ := deferNoticeSetup(t, "money/**")
+	keys := make([]string, 0, 600)
+	for i := range 600 {
+		keys = append(keys, fmt.Sprintf("reply:%d:%d", i, i))
+	}
+	if err := s.recordDeferNoticeKeys(r.Name, 7, keys); err != nil {
+		t.Fatalf("record keys: %v", err)
+	}
+	led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+	if err != nil {
+		t.Fatalf("load ledger: %v", err)
+	}
+	if len(led.Sent) != maxDeferNoticeKeys {
+		t.Fatalf("ledger has %d keys, want %d", len(led.Sent), maxDeferNoticeKeys)
+	}
+	if led.Sent[0] != keys[600-maxDeferNoticeKeys] {
+		t.Fatalf("oldest kept key=%q, want %q", led.Sent[0], keys[600-maxDeferNoticeKeys])
 	}
 }

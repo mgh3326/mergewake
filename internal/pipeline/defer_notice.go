@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,18 +53,22 @@ const (
 // foldDispositionBlocks on the raw feedback and comments; thread replies come
 // from the raw feedback itself, so a synthetic reply folded from a block can
 // never read as a thread reply.
-func acceptedDeferNotices(fb github.ReviewFeedback, comments []github.IssueComment, c dispositionCheck, p policy.Policy) ([]deferNoticeGroup, error) {
+func acceptedDeferNotices(fb github.ReviewFeedback, comments []github.IssueComment, c dispositionCheck, p policy.Policy, class ...string) ([]deferNoticeGroup, error) {
 	_, blocks := foldDispositionBlocks(comments, fb, c)
-	return filterDeferNotices(deferNoticeCandidates(fb, blocks, c), p)
+	cls := "routine"
+	if len(class) > 0 && class[0] != "" {
+		cls = class[0]
+	}
+	return filterDeferNotices(deferNoticeCandidates(fb, blocks, c, deferNoticeBlocked(p, c.own, cls)), p)
 }
 
 // deferNoticeCandidates lists every accepted defer, grouped by its accepting
 // comment, before the policy's path globs are applied. A settled block line
 // counts when the fold accepted it as a defer; a reply counts when it is an
 // admitted author's defer naming an existing hk task other than the PR's own.
-// A critical/high finding's defer is never accepted. A lookup error is left
-// out this pass and retried later.
-func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck) []deferNoticeGroup {
+// A finding the gate grades block never accepts a defer. A lookup error is
+// left out this pass and retried later.
+func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, blocked func(github.ReviewThread, string) bool) []deferNoticeGroup {
 	byThread := map[string]github.ReviewThread{}
 	for _, t := range fb.Threads {
 		byThread[t.ID] = t
@@ -76,7 +79,7 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 			continue
 		}
 		g := deferNoticeGroup{Kind: deferNoticeKindDispositions, ID: strconv.FormatInt(b.comment.ID, 10)}
-		for i, bl := range b.lines {
+		for _, bl := range b.lines {
 			if bl.line.verb != "defer" || bl.reason != "" {
 				continue
 			}
@@ -86,7 +89,7 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 			}
 			first := t.Comments[0]
 			sev := github.ThreadSeverity(first.Author, first.Body)
-			if deferNoticeBlockedSeverity(sev) {
+			if blocked != nil && blocked(t, sev) {
 				continue
 			}
 			m := dispositionDeferRe.FindStringSubmatch(bl.line.arg)
@@ -94,7 +97,7 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 				continue
 			}
 			g.Lines = append(g.Lines, deferNoticeLine{
-				Key:      b.key + "#" + strconv.Itoa(i),
+				Key:      deferNoticeBlockLineKey(b, bl),
 				Thread:   deferNoticeThreadRef(t),
 				Path:     t.Path,
 				Line:     t.Line,
@@ -114,7 +117,7 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 		author := policy.NormalizeAuthor(first.Author)
 		ownReview := c.own != "" && author == c.own
 		sev := github.ThreadSeverity(first.Author, first.Body)
-		if deferNoticeBlockedSeverity(sev) {
+		if blocked != nil && blocked(t, sev) {
 			continue
 		}
 		for i := 1; i < len(t.Comments); i++ {
@@ -143,7 +146,7 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 				Kind: deferNoticeKindReply,
 				ID:   id,
 				Lines: []deferNoticeLine{{
-					Key:      "reply:" + id,
+					Key:      "reply:" + id + ":" + m[1],
 					Thread:   deferNoticeThreadRef(t),
 					Path:     t.Path,
 					Line:     t.Line,
@@ -156,10 +159,32 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 	return groups
 }
 
-// deferNoticeBlockedSeverity reports whether a finding's severity is one a
-// defer never answers: critical/high rank with blocking in the gate.
-func deferNoticeBlockedSeverity(sev string) bool {
-	return mustFix(strings.ToLower(sev)) || strings.EqualFold(sev, "p1")
+// deferNoticeBlockLineKey keys one block line by its comment, thread and line
+// content, so editing another line or moving this line keeps its key while a
+// changed defer target gets a new one.
+func deferNoticeBlockLineKey(b dispositionBlock, bl blockLine) string {
+	return fmt.Sprintf("block:%d:%s:%s", b.comment.ID, bl.thread, bl.line.raw)
+}
+
+// deferNoticeBlocked reports whether the configured review_gate grades the
+// finding block for the PR's class: a block finding never accepts a defer.
+func deferNoticeBlocked(p policy.Policy, login, class string) func(github.ReviewThread, string) bool {
+	gate := policy.ReviewGate{}
+	if p.ReviewGate != nil {
+		gate = *p.ReviewGate
+	}
+	gate = gate.WithOwnLogin(login)
+	return func(t github.ReviewThread, sev string) bool {
+		if len(t.Comments) == 0 {
+			return true
+		}
+		author := policy.NormalizeAuthor(t.Comments[0].Author)
+		f := policy.ReviewFinding{
+			Author: author, Severity: sev, Path: t.Path, Line: t.Line,
+			OwnReview: login != "" && author == login, CommitSHA: postedOn(t.Comments[0]),
+		}
+		return gate.Grade(f, class) == policy.GradeBlock
+	}
 }
 
 // deferNoticeThreadRef is the thread's discussion id, or its GraphQL id when
@@ -236,6 +261,10 @@ func loadDeferNoticeLedger(path string) (deferNoticeLedger, error) {
 	return led, e
 }
 
+// maxDeferNoticeKeys bounds the per-PR defer notice ledger, as the
+// dispositions ledger bounds its seen blocks.
+const maxDeferNoticeKeys = 500
+
 // recordDeferNoticeKeys saves a batch's keys after its event was sent. The
 // ledger is reread under the lock so a concurrent writer's keys are kept.
 func (s *Service) recordDeferNoticeKeys(repo string, pr int, keys []string) error {
@@ -249,12 +278,21 @@ func (s *Service) recordDeferNoticeKeys(repo string, pr int, keys []string) erro
 	if e != nil {
 		return e
 	}
+	seen := make(map[string]bool, len(led.Sent))
+	for _, k := range led.Sent {
+		seen[k] = true
+	}
 	changed := false
 	for _, k := range keys {
-		if !slices.Contains(led.Sent, k) {
+		if !seen[k] {
 			led.Sent = append(led.Sent, k)
+			seen[k] = true
 			changed = true
 		}
+	}
+	if len(led.Sent) > maxDeferNoticeKeys {
+		led.Sent = led.Sent[len(led.Sent)-maxDeferNoticeKeys:]
+		changed = true
 	}
 	if !changed {
 		return nil
@@ -325,27 +363,29 @@ func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github
 	if !o.Reporting() {
 		return
 	}
-	groups := deferNoticeCandidates(fb, blocks, c)
-	if len(groups) == 0 {
-		return
-	}
-	firstKey := deferNoticeGroupsKey(groups)
 	base, err := s.GH.Head(ctx, r.Name, r.Branch)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, firstKey, err)
+		s.deferNoticeFailed(r, pr.Number, "policy", err)
 		return
 	}
 	p, err := s.Policy(ctx, r, base)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, firstKey, err)
+		s.deferNoticeFailed(r, pr.Number, "policy", err)
 		return
 	}
 	if len(p.DeferNotice.Paths) == 0 {
 		return
 	}
+	files, err := s.GH.Files(ctx, r.Name, pr.Number)
+	if err != nil {
+		s.deferNoticeFailed(r, pr.Number, "policy", err)
+		return
+	}
+	class := p.ClassifyGuarded(files, r.Policy).Class
+	groups := deferNoticeCandidates(fb, blocks, c, deferNoticeBlocked(p, c.own, class))
 	groups, err = filterDeferNotices(groups, p)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, firstKey, err)
+		s.deferNoticeFailed(r, pr.Number, "policy", err)
 		return
 	}
 	if len(groups) == 0 {
@@ -358,14 +398,18 @@ func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github
 	path := s.deferNoticeLedgerFile(r.Name, pr.Number)
 	led, err := loadDeferNoticeLedger(path)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, firstKey, err)
+		s.deferNoticeFailed(r, pr.Number, deferNoticeGroupsKey(groups), err)
 		return
+	}
+	sent := make(map[string]bool, len(led.Sent))
+	for _, k := range led.Sent {
+		sent[k] = true
 	}
 	for _, g := range groups {
 		var unsent []deferNoticeLine
 		var keys []string
 		for _, l := range g.Lines {
-			if slices.Contains(led.Sent, l.Key) {
+			if sent[l.Key] {
 				continue
 			}
 			unsent = append(unsent, l)
@@ -393,7 +437,9 @@ func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github
 			s.deferNoticeFailed(r, pr.Number, key, err)
 			continue
 		}
-		led.Sent = append(led.Sent, keys...)
+		for _, k := range keys {
+			sent[k] = true
+		}
 	}
 }
 

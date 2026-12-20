@@ -120,6 +120,16 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 		own: policy.NormalizeAuthor(s.Config.Review.Login), fleet: s.Config.Review.FleetAuthors,
 	}
 	fb, _, blocks, dispErr := s.foldDispositionsPassWithBlocks(ctx, r, pr, rawFB, check, o.Reporting())
+	// Accepted defers on money/order paths notify the design lane after the
+	// rest of the pass, independently of an author delivery failure; a failed
+	// notice is audited and never fails the pass. A closure observed during
+	// the pass stops the notice as it stops delivery.
+	noticeClosed := false
+	defer func() {
+		if o.Reporting() && !noticeClosed {
+			s.sendDeferNotices(ctx, r, pr, rawFB, blocks, check, "open", o)
+		}
+	}()
 	done, e := s.GH.ReviewClaimed(ctx, r.Name, n, pr.Head.SHA+"-done")
 	if errors.Is(e, github.ErrPollSkipped) {
 		done, e = false, nil
@@ -165,6 +175,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	// A newly observed closure ends this pass before follow-up resends,
 	// consult work, or disposition notes can send findings to the old author.
 	if st.ladderSkippedClosedThisPass {
+		noticeClosed = true
 		return errors.Join(followErr, dispErr)
 	}
 	if st.ladderPreflightFailedThisPass {
@@ -346,11 +357,6 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	}
 	if changed && o.Reporting() {
 		followErr = errors.Join(followErr, s.saveDeliveries(r.Name, n, ledger))
-	}
-	// Accepted defers on money/order paths notify the design lane after the
-	// rest of the pass; a failed notice is audited and never fails the pass.
-	if o.Reporting() {
-		s.sendDeferNotices(ctx, r, pr, rawFB, blocks, check, "open", o)
 	}
 	return followErr
 }
