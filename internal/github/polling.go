@@ -535,6 +535,7 @@ type closedPullNextLinkKey struct{}
 
 // ClosedPullsSince lists closed PRs against branch, newest update first.
 // It includes the page that crosses since and returns at most ten pages.
+// On failure it returns the pulls from earlier pages alongside the error.
 func (c *Client) ClosedPullsSince(ctx context.Context, repo, branch string, since time.Time) ([]Pull, error) {
 	route := base(repo) + "/pulls?state=closed&sort=updated&direction=desc&per_page=100&base=" + url.QueryEscape(branch)
 	var out []Pull
@@ -549,11 +550,11 @@ func (c *Client) ClosedPullsSince(ctx context.Context, repo, branch string, sinc
 		}
 		data, err := c.request(ctx, http.MethodGet, pageRoute, "application/vnd.github+json", nil)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		var batch []Pull
 		if err := json.Unmarshal(data, &batch); err != nil {
-			return nil, err
+			return out, err
 		}
 		out = append(out, batch...)
 		if len(batch) == 0 || !hasNext {

@@ -61,3 +61,25 @@ func TestClosedPullsSince(t *testing.T) {
 		})
 	}
 }
+
+func TestClosedPullsSinceReturnsSuccessfulPagesOnError(t *testing.T) {
+	since := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		switch page := r.URL.Query().Get("page"); page {
+		case "":
+			w.Header().Set("Link", fmt.Sprintf("<http://%s%s?page=2>; rel=\"next\"", r.Host, r.URL.Path))
+			reply(w, []Pull{{Number: 7, UpdatedAt: since.Format(time.RFC3339)}})
+		case "2":
+			http.Error(w, "page two unavailable", http.StatusInternalServerError)
+		default:
+			t.Errorf("unexpected page %q", page)
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	pulls, err := c.ClosedPullsSince(ctx, "example/project", "main", since)
+	if err == nil || len(pulls) != 1 || pulls[0].Number != 7 {
+		t.Fatalf("pulls=%+v err=%v, want page one's PR and an error", pulls, err)
+	}
+}
