@@ -50,6 +50,12 @@ type ReviewGateRule struct {
 	Classes  []string `yaml:"classes"`
 }
 
+// DeferNotice lists the path globs whose accepted review deferrals notify the
+// repo's design lane. Empty turns the notice off.
+type DeferNotice struct {
+	Paths []string `yaml:"paths"`
+}
+
 // MergeRules are the policy's merge-time rules.
 type MergeRules struct {
 	// FreshPaths lists path globs. A PR whose diff touches one merges only from
@@ -360,10 +366,13 @@ type Policy struct {
 	// on the default-branch head the design lane gets one notice per red
 	// streak, with the merges since the last green, and watch never reverts,
 	// latches or bisects on them. Empty means no notify-only checks.
-	NotifyChecks []string    `yaml:"notify_checks"`
-	Blocking     []Rule      `yaml:"blocking"`
-	ReviewGate   *ReviewGate `yaml:"review_gate"`
-	FastLane     *FastLane   `yaml:"fast_lane"`
+	NotifyChecks []string `yaml:"notify_checks"`
+	Blocking     []Rule   `yaml:"blocking"`
+	// DeferNotice lists paths whose accepted deferrals notify the design lane;
+	// see DeferNoticePath.
+	DeferNotice DeferNotice `yaml:"defer_notice"`
+	ReviewGate  *ReviewGate `yaml:"review_gate"`
+	FastLane    *FastLane   `yaml:"fast_lane"`
 	// Merge holds the merge-time rules; see FreshPathGlob.
 	Merge MergeRules `yaml:"merge"`
 	// AnyRefWorkflow names a workflow file in .github/workflows that runs the
@@ -509,6 +518,11 @@ func (p Policy) Validate() error {
 	if w := p.AnyRefWorkflow; w != "" && (strings.TrimSpace(w) != w || strings.Contains(w, "/") || !(strings.HasSuffix(w, ".yml") || strings.HasSuffix(w, ".yaml"))) {
 		return fmt.Errorf("any_ref_workflow %q must be a workflow file name ending in .yml or .yaml", w)
 	}
+	for _, g := range p.DeferNotice.Paths {
+		if _, err := Match(g, "probe"); err != nil {
+			return err
+		}
+	}
 	if p.Merge.FreshPaths != nil {
 		if len(p.Merge.FreshPaths) == 0 {
 			return errors.New("merge.fresh_paths must name at least one glob")
@@ -596,6 +610,12 @@ func validKind(k string) bool {
 		return true
 	}
 	return false
+}
+
+// DeferNoticePath reports whether path matches any defer_notice.paths glob.
+// An empty list matches nothing.
+func (p Policy) DeferNoticePath(path string) (bool, error) {
+	return MatchAny(p.DeferNotice.Paths, path)
 }
 
 // MatchAny reports whether name matches any glob. Every glob is checked, so

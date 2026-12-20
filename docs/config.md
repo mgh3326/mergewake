@@ -1745,6 +1745,7 @@ a successful post and recording it can post that message once more.
 | `deploy_checks` | Empty | Exact, unique check names of the deploy stage, for example `[deploy-ok]`. When set, the watch deploy stream judges by them; empty means the repository has no deploy stage and the main checks judge the commit. |
 | `notify_checks` | Empty | Exact, unique check names that only notify: a red streak on the default branch sends the design lane one notice per streak and never reverts, latches or bisects. See [Notify-only checks](#notify-only-checks). |
 | `blocking` | Empty list | Rules identifying changes whose harm may happen before a revert. Routine is the default for other changes. A change to this policy file itself always counts as blocking. |
+| `defer_notice` | Absent | `{paths: [globs]}`: accepted defers on review threads whose path matches send the repo's design lane one `findings` event; never holds the merge. |
 | `review_gate` | Absent | Review-gate settings. With `land: graded` the land gate grades review findings instead of counting unresolved threads; see [Graded review findings](#graded-review-findings). Without `land: graded` the section does not change the land gate (raw count). |
 | `fast_lane` | Absent | `{max_changed_lines: N}`: a PR that touches no blocking path and changes at most `N` lines (additions plus deletions) is held only by block-class findings. See [Graded review findings](#graded-review-findings). |
 | `merge` | Absent | `{fresh_paths: [globs]}`: a PR whose diff touches a fresh path merges only from a head that contains the current base. See [Fresh paths](#fresh-paths). |
@@ -1779,6 +1780,15 @@ segment and spans zero or more components. Ordinary `*` never crosses `/`.
 Leading `/`, backslashes, empty segments and `..` are refused. Blocking rules
 combine with OR; there are no per-rule merge overrides, finding severity bypasses,
 or advisory rounds for blocking findings.
+
+`defer_notice: {paths: [globs]}` lists money or order path globs, matched the
+way blocking `paths` are. When the findings delivery records an accepted defer
+on a matching thread — a dispositions-block line or thread reply naming an
+existing hk task other than the PR's own — it sends the repo's design lane one
+`findings` event naming the thread, path, line, severity and task. A per-PR
+ledger keeps a line from notifying twice, and a failed send retries on a later
+pass. The notice is recorded after the gate verdict and never holds the merge.
+An absent key or an empty `paths` list turns it off.
 
 ### Fresh paths
 
