@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/fsutil"
 	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/integrations"
 )
@@ -246,5 +247,31 @@ func TestDeferNoticeMergedPreservesParentDeadline(t *testing.T) {
 	s.FeedPRs(context.Background(), r, nil, Options{})
 	if g.pullCalls != 2 || g.closedCalls != 2 || len(deferNoticeEvents(n)) != 1 {
 		t.Fatal("unfinished merged notice was not retried from the existing listing")
+	}
+}
+
+func TestDeferNoticeMergedWatchBacksOffAfterTimeout(t *testing.T) {
+	s, g, n, r, now := mergedDeferNoticeSetup(t)
+	notifier := &mergedNoticeNotifier{ackNotifier: n, hang: "-7-"}
+	s.Notifier = notifier
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	path := s.deferNoticeLedgerFile(r.Name, 7)
+	watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
+	if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
+	defer cancel()
+	s.FeedPRs(ctx, r, nil, Options{})
+	led, err := loadDeferNoticeLedger(path)
+	if err != nil || led.Watch == nil || !led.RetryAt.Equal(now.Add(deferNoticeInterval)) || !led.Watch.NextAt.Equal(led.RetryAt) {
+		t.Fatalf("backoff ledger=%+v err=%v", led, err)
+	}
+	*now = now.Add(time.Minute)
+	retryCtx, cancelRetry := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
+	defer cancelRetry()
+	s.FeedPRs(retryCtx, r, nil, Options{})
+	if notifier.hungCalls != 1 {
+		t.Fatalf("notifier called %d times, want one attempt during backoff", notifier.hungCalls)
 	}
 }

@@ -138,27 +138,3 @@ func TestDeferNoticeMergedDiscoversPageTwo(t *testing.T) {
 		t.Fatalf("paged calls=%d since=%v", paged.pagedCalls, paged.since)
 	}
 }
-
-func TestDeferNoticeMergedWatchBacksOffAfterTimeout(t *testing.T) {
-	s, g, n, r, now := mergedDeferNoticeSetup(t)
-	notifier := &mergedNoticeNotifier{ackNotifier: n, hang: "-7-"}
-	s.Notifier = notifier
-	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
-	path := s.deferNoticeLedgerFile(r.Name, 7)
-	watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
-	if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
-	defer cancel()
-	s.FeedPRs(ctx, r, nil, Options{})
-	led, err := loadDeferNoticeLedger(path)
-	if err != nil || led.Watch == nil || !led.RetryAt.Equal(now.Add(deferNoticeInterval)) || !led.Watch.NextAt.Equal(led.RetryAt) {
-		t.Fatalf("backoff ledger=%+v err=%v", led, err)
-	}
-	*now = now.Add(time.Minute)
-	s.FeedPRs(context.Background(), r, nil, Options{})
-	if notifier.hungCalls != 1 {
-		t.Fatalf("notifier called %d times, want one attempt during backoff", notifier.hungCalls)
-	}
-}
