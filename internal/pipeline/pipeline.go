@@ -61,7 +61,8 @@ type Service struct {
 	Notifier integrations.Notifier
 	Out      io.Writer
 	// Feed posts events to Discord; nil means off. Only the daemon sets it.
-	Feed *Feed
+	Feed             *Feed
+	deferNoticeScans map[string]*deferNoticeClosedScan // guarded by deferNoticeScanMu
 	// Now is the clock for stamps and age decisions; nil means time.Now.
 	Now func() time.Time
 	// reviewRetryStateWriter persists rate-limit state; nil uses fsutil.WriteJSON.

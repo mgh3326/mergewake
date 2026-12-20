@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +21,7 @@ import (
 
 // A defer notice tells the repo's design lane that a review finding on a
 // money or order path was deferred to an hk task. It is recorded by the
-// findings delivery after its own work and never returns an error into a
+// findings delivery and the merged-PR sweep. It never returns an error into a
 // verdict or a delivery: a failed send is audited and retried on a later pass.
 
 // deferNoticeLine is one accepted defer on a matching path.
@@ -134,6 +136,9 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 				continue
 			}
 			own, err := rule.isOwnTask(m[1])
+			if err != nil {
+				rule.err = err
+			}
 			if err != nil || own {
 				continue
 			}
@@ -163,7 +168,9 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 // content, so editing another line or moving this line keeps its key while a
 // changed defer target gets a new one.
 func deferNoticeBlockLineKey(b dispositionBlock, bl blockLine) string {
-	return fmt.Sprintf("block:%d:%s:%s", b.comment.ID, bl.thread, bl.line.raw)
+	task := dispositionDeferRe.FindStringSubmatch(bl.line.arg)[1]
+	sum := sha256.Sum256([]byte(bl.line.raw))
+	return fmt.Sprintf("block:%d:%s:%s:%s:%x", b.comment.ID, bl.thread, bl.line.verb, task, sum[:8])
 }
 
 // deferNoticeBlocked reports whether the configured review_gate grades the
@@ -235,24 +242,27 @@ func filterDeferNotices(groups []deferNoticeGroup, p policy.Policy) ([]deferNoti
 
 // deferNoticeLedger is one PR's record of the defer notice keys already sent.
 type deferNoticeLedger struct {
-	Sent []string `json:"sent,omitempty"`
+	Sent       []string          `json:"sent,omitempty"`
+	Swept      bool              `json:"swept,omitempty"`
+	Watch      *deferNoticeWatch `json:"watch,omitempty"`
+	CapAudited bool              `json:"cap_audited,omitempty"`
 }
 
 func (s *Service) deferNoticeLedgerFile(repo string, pr int) string {
 	return filepath.Join(s.state(repo), "defer-notices", strconv.Itoa(pr)+".json")
 }
 
-// lockDeferNoticeLedger takes the ledger's in-process lock and its flock, as
-// the dispositions ledger does.
+// lockDeferNoticeLedger skips a busy PR so one busy notice cannot consume
+// the sweep's budget while waiting for a ledger writer.
 func (s *Service) lockDeferNoticeLedger(repo string, pr int) (func(), error) {
-	path := s.deferNoticeLedgerFile(repo, pr)
-	unlockProc := lockPath(path)
-	unlockFile, e := lockFile(path + ".lock")
-	if e != nil {
-		unlockProc()
-		return nil, e
+	unlock, free, err := tryLockFile(filepath.Join(s.state(repo), fmt.Sprintf("defer-notice-%d.lock", pr)))
+	if err != nil {
+		return nil, err
 	}
-	return func() { unlockFile(); unlockProc() }, nil
+	if !free {
+		return nil, errors.New("defer notice ledger is busy")
+	}
+	return unlock, nil
 }
 
 func loadDeferNoticeLedger(path string) (deferNoticeLedger, error) {
@@ -261,44 +271,8 @@ func loadDeferNoticeLedger(path string) (deferNoticeLedger, error) {
 	return led, e
 }
 
-// maxDeferNoticeKeys bounds the per-PR defer notice ledger, as the
-// dispositions ledger bounds its seen blocks.
+// maxDeferNoticeKeys limits new notifications without evicting live keys.
 const maxDeferNoticeKeys = 500
-
-// recordDeferNoticeKeys saves a batch's keys after its event was sent. The
-// ledger is reread under the lock so a concurrent writer's keys are kept.
-func (s *Service) recordDeferNoticeKeys(repo string, pr int, keys []string) error {
-	unlock, e := s.lockDeferNoticeLedger(repo, pr)
-	if e != nil {
-		return e
-	}
-	defer unlock()
-	path := s.deferNoticeLedgerFile(repo, pr)
-	led, e := loadDeferNoticeLedger(path)
-	if e != nil {
-		return e
-	}
-	seen := make(map[string]bool, len(led.Sent))
-	for _, k := range led.Sent {
-		seen[k] = true
-	}
-	changed := false
-	for _, k := range keys {
-		if !seen[k] {
-			led.Sent = append(led.Sent, k)
-			seen[k] = true
-			changed = true
-		}
-	}
-	if len(led.Sent) > maxDeferNoticeKeys {
-		led.Sent = led.Sent[len(led.Sent)-maxDeferNoticeKeys:]
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	return fsutil.WriteJSON(path, led)
-}
 
 // deferNoticeFailed logs and audits a notice failure. It never returns an
 // error into a verdict or the findings delivery.
@@ -354,101 +328,179 @@ func deferNoticeText(r config.Repo, pr github.Pull, state string, g deferNoticeG
 	return text
 }
 
-// sendDeferNotices sends one findings event per accepting comment whose
-// accepted defer lines are on matching paths and not yet in this PR's defer
-// notice ledger. It runs in a findings recording pass after the pass's own
-// work; every failure is audited as defer-notice-failed and nothing is
-// returned. The event's state word is a parameter for the merged-PR sweep.
-func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, o Options) {
+// sendDeferNotices reports accepted defers without failing the calling pass.
+// Its result tells the merged sweep whether it can advance its watch.
+func (s *Service) sendDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, o Options, basePolicy ...policy.Policy) bool {
 	if !o.Reporting() {
-		return
+		return false
 	}
+	var p policy.Policy
+	var err error
+	if len(basePolicy) != 0 {
+		p = basePolicy[0]
+	} else {
+		p, err = s.deferNoticePolicy(ctx, r)
+	}
+	if err == nil && len(p.DeferNotice.Paths) == 0 {
+		return false
+	}
+	if err == nil {
+		err = s.deliverDeferNotices(ctx, r, pr, fb, blocks, c, state, p)
+	}
+	if err != nil && !errors.Is(err, errDeferNoticeSettling) && !errors.Is(err, errDeferNoticeSendFailed) {
+		s.deferNoticeFailed(r, pr.Number, "delivery", err)
+	}
+	return err == nil
+}
+
+func (s *Service) deferNoticePolicy(ctx context.Context, r config.Repo) (policy.Policy, error) {
 	base, err := s.GH.Head(ctx, r.Name, r.Branch)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, "policy", err)
-		return
+		return policy.Policy{}, err
 	}
-	p, err := s.Policy(ctx, r, base)
-	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, "policy", err)
-		return
-	}
-	if len(p.DeferNotice.Paths) == 0 {
-		return
-	}
+	return s.Policy(ctx, r, base)
+}
+
+var errDeferNoticeSettling = errors.New("defer notice files are settling")
+
+func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, state string, p policy.Policy) error {
 	files, err := s.GH.Files(ctx, r.Name, pr.Number)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, "policy", err)
-		return
+		return err
+	}
+	if len(files) != pr.ChangedFiles {
+		if err := s.auditDeferNoticeSettling(r, pr); err != nil {
+			return err
+		}
+		return errDeferNoticeSettling
 	}
 	class := p.ClassifyGuarded(files, r.Policy).Class
-	groups := deferNoticeCandidates(fb, blocks, c, deferNoticeBlocked(p, c.own, class))
-	groups, err = filterDeferNotices(groups, p)
+	candidates := deferNoticeCandidates(fb, blocks, c, deferNoticeBlocked(p, c.own, class))
+	groups, err := filterDeferNotices(candidates, p)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, "policy", err)
-		return
+		return err
 	}
-	if len(groups) == 0 {
-		return
+	unlock, err := s.lockDeferNoticeLedger(r.Name, pr.Number)
+	if err != nil {
+		return err
 	}
-	lane := s.designLane(ctx, r, pr)
-	if !config.PanewireLane(lane) {
-		lane = s.deskLane()
-	}
+	defer unlock()
 	path := s.deferNoticeLedgerFile(r.Name, pr.Number)
 	led, err := loadDeferNoticeLedger(path)
 	if err != nil {
-		s.deferNoticeFailed(r, pr.Number, deferNoticeGroupsKey(groups), err)
-		return
+		return err
 	}
+	// An open delivery can finish after the first merged sweep. Its older
+	// snapshot must not prune or resend keys from that sweep.
+	if state == "open" && led.Swept {
+		return nil
+	}
+	live := make(map[string]bool)
+	for _, g := range candidates {
+		for _, l := range g.Lines {
+			live[l.Key] = true
+		}
+	}
+	// Incomplete reads cannot establish that a previously accepted line
+	// disappeared. In particular, a failed conversation read returns nil.
+	blocksIncomplete := blocks == nil || slices.ContainsFunc(blocks, func(b dispositionBlock) bool { return !b.settled })
+	repliesIncomplete := c.defers != nil && (c.defers.err != nil || len(c.defers.failed) != 0)
+	before := len(led.Sent)
+	led.Sent = slices.DeleteFunc(led.Sent, func(k string) bool {
+		return !live[k] && !(blocksIncomplete && strings.HasPrefix(k, "block:")) &&
+			!(repliesIncomplete && strings.HasPrefix(k, "reply:"))
+	})
 	sent := make(map[string]bool, len(led.Sent))
 	for _, k := range led.Sent {
 		sent[k] = true
 	}
+	pending := make(map[string]bool)
 	for _, g := range groups {
-		var unsent []deferNoticeLine
-		var keys []string
 		for _, l := range g.Lines {
-			if sent[l.Key] {
-				continue
+			if !sent[l.Key] {
+				pending[l.Key] = true
 			}
-			unsent = append(unsent, l)
-			keys = append(keys, l.Key)
+		}
+	}
+	capReached := !led.CapAudited && len(led.Sent)+len(pending) > maxDeferNoticeKeys
+	if capReached {
+		if err := s.audit(r.Name, "defer-notice-cap", map[string]any{"pr": pr.Number}, false); err != nil {
+			return err
+		}
+		led.CapAudited = true
+	}
+	if len(led.Sent) != before || capReached {
+		if err := fsutil.WriteJSON(path, led); err != nil {
+			return err
+		}
+	}
+	sendFailed := false
+	lane := ""
+	for _, g := range groups {
+		if state == "merged" && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		remaining := maxDeferNoticeKeys - len(led.Sent)
+		if remaining <= 0 {
+			break
+		}
+		var unsent []deferNoticeLine
+		keys := make(map[string]bool)
+		for _, l := range g.Lines {
+			if !sent[l.Key] && !keys[l.Key] {
+				unsent = append(unsent, l)
+				keys[l.Key] = true
+				if len(unsent) == remaining {
+					break
+				}
+			}
 		}
 		if len(unsent) == 0 {
 			continue
 		}
-		key := strings.Join(keys, "\n")
+		if lane == "" {
+			lane = s.designLane(ctx, r, pr)
+			if !config.PanewireLane(lane) {
+				lane = s.deskLane()
+			}
+		}
+		batch := make([]string, 0, len(unsent))
+		for _, l := range unsent {
+			batch = append(batch, l.Key)
+		}
+		key := strings.Join(batch, "\n")
 		sum := sha256.Sum256([]byte(key))
 		id := fmt.Sprintf("mergewake-defer-notice-%s-%d-%s", r.Name, pr.Number, hex.EncodeToString(sum[:12]))
-		reportCtx, cancel := reportContext(ctx)
-		err = s.Notifier.Notify(reportCtx, integrations.Event{
-			ID:   id,
-			Lane: lane,
-			Type: "findings",
+		noticeCtx := ctx
+		cancel := func() {}
+		if state == "open" {
+			noticeCtx, cancel = reportContext(ctx)
+		}
+		err = s.Notifier.Notify(noticeCtx, integrations.Event{
+			ID: id, Lane: lane, Type: "findings",
 			Text: deferNoticeText(r, pr, state, g, unsent),
 		})
 		cancel()
 		if err != nil {
 			s.deferNoticeFailed(r, pr.Number, key, err)
+			sendFailed = true
 			continue
 		}
-		if err := s.recordDeferNoticeKeys(r.Name, pr.Number, keys); err != nil {
-			s.deferNoticeFailed(r, pr.Number, key, err)
-			continue
+		led.Sent = append(led.Sent, batch...)
+		if err := fsutil.WriteJSON(path, led); err != nil {
+			return err
 		}
-		for _, k := range keys {
+		for _, k := range batch {
 			sent[k] = true
 		}
 	}
+	if state == "merged" && (blocksIncomplete || repliesIncomplete) {
+		return errors.New("defer notice dispositions could not be fully checked")
+	}
+	if sendFailed {
+		return errDeferNoticeSendFailed
+	}
+	return nil
 }
 
-func deferNoticeGroupsKey(groups []deferNoticeGroup) string {
-	var keys []string
-	for _, g := range groups {
-		for _, l := range g.Lines {
-			keys = append(keys, l.Key)
-		}
-	}
-	return strings.Join(keys, "\n")
-}
+var errDeferNoticeSendFailed = errors.New("defer notice send failed")

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/fsutil"
 	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/integrations"
 )
@@ -125,7 +126,8 @@ func TestDeferNoticeBlockEventAndVerdict(t *testing.T) {
 	if e.Type != "findings" || e.Lane != "repo-design" || e.Lane != s.ownerLane(r) {
 		t.Fatalf("event type=%q lane=%q, owner lane=%q", e.Type, e.Lane, s.ownerLane(r))
 	}
-	sum := sha256.Sum256([]byte("block:501:101:r101 defer hk 101"))
+	raw := sha256.Sum256([]byte("r101 defer hk 101"))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("block:501:101:defer:101:%x", raw[:8])))
 	wantID := fmt.Sprintf("mergewake-defer-notice-%s-7-%s", r.Name, hex.EncodeToString(sum[:12]))
 	if e.ID != wantID {
 		t.Fatalf("event id=%q, want %q", e.ID, wantID)
@@ -441,7 +443,7 @@ func TestDeferNoticeEditedBlockKeys(t *testing.T) {
 }
 
 // Editing a defer reply's task gets a new key and a new event; the old task
-// stays in the ledger.
+// is pruned from the ledger.
 func TestDeferNoticeEditedReplyTask(t *testing.T) {
 	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
 	reply := deferReplyAt("9001", "Disposition: defer hk 101", dispT0.Add(time.Minute))
@@ -515,24 +517,112 @@ func TestDeferNoticeRunsDespiteAuthorDeliveryFailure(t *testing.T) {
 	}
 }
 
-// The per-PR ledger keeps at most maxDeferNoticeKeys newest keys.
+// An oversized ledger retains its live keys and never rotates old lines back into delivery.
 func TestDeferNoticeLedgerCap(t *testing.T) {
-	s, _, _, _, r, _ := deferNoticeSetup(t, "money/**")
-	keys := make([]string, 0, 600)
-	for i := range 600 {
-		keys = append(keys, fmt.Sprintf("reply:%d:%d", i, i))
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	var keys []string
+	for i := range 521 {
+		id := strconv.Itoa(1000 + i)
+		reply := deferReplyAt(id, "Disposition: defer hk 101", dispT0.Add(time.Minute))
+		g.feedback.Threads = append(g.feedback.Threads, deferThreadAt(id, "money/order.go", "low", 3, reply))
+		if i < 520 {
+			keys = append(keys, "reply:"+id+":101")
+		}
 	}
-	if err := s.recordDeferNoticeKeys(r.Name, 7, keys); err != nil {
-		t.Fatalf("record keys: %v", err)
+	path := s.deferNoticeLedgerFile(r.Name, 7)
+	if err := fsutil.WriteJSON(path, deferNoticeLedger{Sent: keys}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		deliver(t, s, r)
+		led, err := loadDeferNoticeLedger(path)
+		if err != nil || !reflect.DeepEqual(led.Sent, keys) {
+			t.Fatalf("retained keys=%d, want %d: %v", len(led.Sent), len(keys), err)
+		}
+	}
+	if got := len(deferNoticeEvents(n)); got != 0 {
+		t.Fatalf("events above cap=%d", got)
+	}
+	if got := decisionRows(s, r, "defer-notice-cap"); got != 1 {
+		t.Fatalf("cap audits=%d, want 1", got)
+	}
+	g.feedback.Threads[0].Comments = g.feedback.Threads[0].Comments[:1]
+	deliver(t, s, r)
+	led, err := loadDeferNoticeLedger(path)
+	if err != nil || !reflect.DeepEqual(led.Sent, keys[1:]) {
+		t.Fatalf("keys after deletion=%d, want %d: %v", len(led.Sent), len(keys)-1, err)
+	}
+}
+
+func TestDeferNoticeNewLinesStopAtLedgerCap(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	var lines []string
+	for i := range 520 {
+		id := strconv.Itoa(1000 + i)
+		g.feedback.Threads = append(g.feedback.Threads, deferThreadAt(id, "money/order.go", "low", 3))
+		lines = append(lines, "r"+id+" defer hk 101")
+	}
+	g.issueComments = []github.IssueComment{deferBlock(501, lines...)}
+	for range 2 {
+		deliver(t, s, r)
 	}
 	led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
-	if err != nil {
-		t.Fatalf("load ledger: %v", err)
+	if err != nil || len(led.Sent) != 500 {
+		t.Fatalf("keys=%d, want 500: %v", len(led.Sent), err)
 	}
-	if len(led.Sent) != maxDeferNoticeKeys {
-		t.Fatalf("ledger has %d keys, want %d", len(led.Sent), maxDeferNoticeKeys)
+	if evs := deferNoticeEvents(n); len(evs) != 1 || !strings.Contains(evs[0].Text, "and 490 more") {
+		t.Fatalf("events=%+v, want one event for the first 500 lines", evs)
 	}
-	if led.Sent[0] != keys[600-maxDeferNoticeKeys] {
-		t.Fatalf("oldest kept key=%q, want %q", led.Sent[0], keys[600-maxDeferNoticeKeys])
+	if got := decisionRows(s, r, "defer-notice-cap"); got != 1 {
+		t.Fatalf("cap audits=%d, want 1", got)
+	}
+}
+
+func TestDeferNoticeSettling(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	g.pull.ChangedFiles = 2
+	g.feedback.Threads = []github.ReviewThread{deferThreadAt("101", "money/order.go", "low", 3)}
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	for range 2 {
+		deliver(t, s, r)
+	}
+	if len(deferNoticeEvents(n)) != 0 {
+		t.Fatal("sent while files were settling")
+	}
+	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
+		t.Fatalf("ledger exists while settling: %v", err)
+	}
+	if got := decisionRows(s, r, "defer-notice-settling"); got != 1 {
+		t.Fatalf("settling audits=%d, want 1", got)
+	}
+	g.pull.ChangedFiles = 1
+	deliver(t, s, r)
+	if got := len(deferNoticeEvents(n)); got != 1 {
+		t.Fatalf("settled events=%d, want 1", got)
+	}
+}
+
+func TestDeferNoticeBoundedBlockKey(t *testing.T) {
+	s, g, n, _, r, _ := deferNoticeSetup(t, "money/**")
+	raw := "r101 defer hk" + strings.Repeat(" ", 60*1024) + "101"
+	g.feedback.Threads = []github.ReviewThread{deferThreadAt("101", "money/order.go", "low", 3)}
+	g.issueComments = []github.IssueComment{deferBlock(501, raw)}
+	n.failLanes = map[string]error{"repo-design": errors.New("notify down")}
+	deliver(t, s, r)
+	for _, line := range auditLines(t, s, r.Name) {
+		if strings.Contains(line, `"command":"defer-notice-failed"`) && strings.Contains(line, "r101 defer hk") {
+			t.Fatal("raw block text in audit")
+		}
+	}
+	if got := decisionRows(s, r, "defer-notice-failed"); got != 1 {
+		t.Fatalf("failure audit rows=%d, want 1", got)
+	}
+	n.failLanes = nil
+	deliver(t, s, r)
+	led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+	digest := sha256.Sum256([]byte(raw))
+	want := fmt.Sprintf("block:501:101:defer:101:%x", digest[:8])
+	if err != nil || len(led.Sent) != 1 || len(led.Sent[0]) >= 128 || led.Sent[0] != want {
+		t.Fatalf("bounded key missing: keys=%d, error=%v", len(led.Sent), err)
 	}
 }
