@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -73,12 +74,19 @@ func (s *Service) feedBaseline(repo string) (time.Time, error) {
 // the daemon, or while it was down, still posts. It takes the PR list after
 // daemon.pr.skip_bots, so skipped bot PRs stay out of the feed too.
 func (s *Service) FeedPRs(ctx context.Context, r config.Repo, open []github.Pull, o Options) {
+	closed := sync.OnceValues(func() ([]github.Pull, error) {
+		if lister, ok := s.GH.(closedLister); ok {
+			return lister.ClosedPulls(ctx, r.Name, r.Branch)
+		}
+		return nil, nil
+	})
 	if s.feedOn(r.Name, "pr", o) {
-		s.feedError(r.Name, s.feedPRState(ctx, r, open))
+		s.feedError(r.Name, s.feedPRState(ctx, r, open, closed))
 	}
 	if s.feedOn(r.Name, "ci", o) {
 		s.feedError(r.Name, s.feedPRChecks(ctx, r, open))
 	}
+	s.sweepMergedDeferNotices(ctx, r, closed, o)
 }
 
 // feedRead drops a read skipped inside a GitHub poll window: nothing is claimed
@@ -90,7 +98,7 @@ func feedRead(e error) error {
 	return e
 }
 
-func (s *Service) feedPRState(ctx context.Context, r config.Repo, open []github.Pull) error {
+func (s *Service) feedPRState(ctx context.Context, r config.Repo, open []github.Pull, listClosed func() ([]github.Pull, error)) error {
 	baseline, e := s.feedBaseline(r.Name)
 	if e != nil {
 		return e
@@ -122,11 +130,7 @@ func (s *Service) feedPRState(ctx context.Context, r config.Repo, open []github.
 		// A force push is not a new PR, so this key has no head.
 		emit(pr, "pr.opened", "-")
 	}
-	lister, ok := s.GH.(closedLister)
-	if !ok {
-		return errors.Join(errs...)
-	}
-	closed, e := lister.ClosedPulls(ctx, r.Name, r.Branch)
+	closed, e := listClosed()
 	if e != nil {
 		return errors.Join(append(errs, feedRead(e))...)
 	}

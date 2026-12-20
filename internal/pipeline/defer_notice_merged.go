@@ -1,0 +1,175 @@
+package pipeline
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/fsutil"
+	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/policy"
+)
+
+const (
+	deferNoticeInterval = 15 * time.Minute
+	deferNoticeWindow   = 7 * 24 * time.Hour
+)
+
+type deferNoticeWatch struct {
+	Until  time.Time `json:"until"`
+	NextAt time.Time `json:"next_at"`
+}
+
+type deferNoticeClosedScan struct {
+	nextAt time.Time
+	pulls  []github.Pull
+}
+
+func (s *Service) auditDeferNoticeSettling(r config.Repo, pr github.Pull) error {
+	dir := filepath.Join(s.state(r.Name), "defer-notice-settling")
+	path := filepath.Join(dir, fmt.Sprintf("%d-%x", pr.Number, pr.Head.SHA))
+	unlock := lockPath(path)
+	defer unlock()
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := s.audit(r.Name, "defer-notice-settling", map[string]any{"pr": pr.Number, "head": pr.Head.SHA}, false); err != nil {
+		return err
+	}
+	return fsutil.Atomic(path, nil, 0600)
+}
+
+// sweepMergedDeferNotices shares the periodic PR pass's closed listing with
+// the feed. Between discoveries, due watches and failed sweeps can retry
+// without another listing.
+func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, closed func() ([]github.Pull, error), o Options) {
+	if !o.Reporting() {
+		return
+	}
+	scanKey := filepath.Join(s.state(r.Name), "defer-notices", r.Branch, "scan")
+	unlock := lockPath(scanKey)
+	defer unlock()
+	p, err := s.deferNoticePolicy(ctx, r)
+	if err != nil {
+		s.deferNoticeFailed(r, 0, "policy", err)
+		return
+	}
+	if len(p.DeferNotice.Paths) == 0 {
+		return
+	}
+	now := s.now()
+	value, _ := s.deferNoticeScans.LoadOrStore(scanKey, &deferNoticeClosedScan{})
+	scan := value.(*deferNoticeClosedScan)
+	if !now.Before(scan.nextAt) {
+		scan.nextAt = now.Add(deferNoticeInterval)
+		if pulls, err := closed(); err != nil {
+			s.deferNoticeFailed(r, 0, "closed pulls", err)
+		} else {
+			scan.pulls = pulls
+		}
+	}
+
+	dir := filepath.Dir(s.deferNoticeLedgerFile(r.Name, 1))
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		s.deferNoticeFailed(r, 0, "watch directory", err)
+	}
+	existing := make(map[int]bool)
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || entry.IsDir() {
+			continue
+		}
+		n, err := strconv.Atoi(name)
+		if err != nil {
+			continue
+		}
+		led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, n))
+		existing[n] = led.Swept || led.Watch != nil || err != nil
+		switch {
+		case err != nil:
+			s.deferNoticeFailed(r, n, "watch ledger", err)
+		case led.Watch == nil:
+		case !now.Before(led.Watch.Until):
+			s.saveDeferNoticeWatch(r, n, nil)
+		case !now.Before(led.Watch.NextAt):
+			s.sweepMergedDeferNotice(ctx, r, n, now, led.Watch.Until, p, o)
+		}
+	}
+	for _, pr := range scan.pulls {
+		if existing[pr.Number] || pr.MergedAt == nil {
+			continue
+		}
+		if merged := parsedTime(*pr.MergedAt); merged != nil && !merged.Before(now.Add(-deferNoticeWindow)) {
+			s.sweepMergedDeferNotice(ctx, r, pr.Number, now, merged.Add(deferNoticeWindow), p, o)
+		}
+	}
+}
+
+func (s *Service) sweepMergedDeferNotice(ctx context.Context, r config.Repo, n int, now, until time.Time, p policy.Policy, o Options) {
+	pr, err := s.GH.Pull(ctx, r.Name, n)
+	if err != nil {
+		s.deferNoticeFailed(r, n, "pull", err)
+		return
+	}
+	fb, err := s.GH.ReviewFeedback(ctx, r.Name, n)
+	if err != nil {
+		s.deferNoticeFailed(r, n, "review feedback", err)
+		return
+	}
+	comments, err := s.GH.IssueComments(ctx, r.Name, n)
+	if err != nil {
+		s.deferNoticeFailed(r, n, "conversation comments", err)
+		return
+	}
+	var watch *deferNoticeWatch
+	for _, t := range fb.Threads {
+		if t.IsResolved {
+			continue
+		}
+		matches, err := p.DeferNoticePath(t.Path)
+		if err != nil {
+			s.deferNoticeFailed(r, n, "policy", err)
+			return
+		}
+		if matches {
+			watch = &deferNoticeWatch{Until: until, NextAt: now.Add(deferNoticeInterval)}
+			break
+		}
+	}
+	check := dispositionCheck{
+		fixes: s.fixVerifier(ctx, r.Name, pr), defers: s.deferTaskRule(ctx, r, pr),
+		own: policy.NormalizeAuthor(s.Config.Review.Login), fleet: s.Config.Review.FleetAuthors,
+	}
+	_, blocks := foldDispositionBlocks(comments, fb, check)
+	if s.sendDeferNotices(ctx, r, pr, fb, blocks, check, "merged", o, p) {
+		s.saveDeferNoticeWatch(r, n, watch)
+	}
+}
+
+func (s *Service) saveDeferNoticeWatch(r config.Repo, n int, watch *deferNoticeWatch) {
+	err := func() error {
+		unlock, err := s.lockDeferNoticeLedger(r.Name, n)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		path := s.deferNoticeLedgerFile(r.Name, n)
+		led, err := loadDeferNoticeLedger(path)
+		if err != nil {
+			return err
+		}
+		led.Swept, led.Watch = true, watch
+		return fsutil.WriteJSON(path, led)
+	}()
+	if err != nil {
+		s.deferNoticeFailed(r, n, "watch ledger", err)
+	}
+}

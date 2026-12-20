@@ -210,7 +210,7 @@ func foldDispositionBlocks(comments []github.IssueComment, fb github.ReviewFeedb
 	ordered := slices.Clone(comments)
 	slices.SortStableFunc(ordered, func(a, b github.IssueComment) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	added := map[int][]github.ReviewComment{}
-	var blocks []dispositionBlock
+	blocks := make([]dispositionBlock, 0)
 	for _, cm := range ordered {
 		lines := parseDispositionBlocks(cm.Body)
 		if len(lines) == 0 {

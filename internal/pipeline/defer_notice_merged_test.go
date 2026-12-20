@@ -1,0 +1,189 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/config"
+	"github.com/mgh3326/mergewake/internal/github"
+)
+
+type mergedDeferNoticeGH struct {
+	*fakeGH
+	closed                                 []github.Pull
+	closedCalls, reviewCalls, commentCalls int
+}
+
+func (g *mergedDeferNoticeGH) ClosedPulls(context.Context, string, string) ([]github.Pull, error) {
+	g.closedCalls++
+	return g.closed, nil
+}
+
+func (g *mergedDeferNoticeGH) ReviewFeedback(ctx context.Context, repo string, n int) (github.ReviewFeedback, error) {
+	g.reviewCalls++
+	return g.fakeGH.ReviewFeedback(ctx, repo, n)
+}
+
+func (g *mergedDeferNoticeGH) IssueComments(ctx context.Context, repo string, n int) ([]github.IssueComment, error) {
+	g.commentCalls++
+	return g.fakeGH.IssueComments(ctx, repo, n)
+}
+
+func closeDeferNoticePull(g *mergedDeferNoticeGH, at time.Time) {
+	stamp := at.Format(time.RFC3339)
+	g.pull.State, g.pull.Merged, g.pull.MergedAt = "closed", true, &stamp
+	g.closed = []github.Pull{g.pull}
+}
+
+func mergedDeferNoticeSetup(t *testing.T) (*Service, *mergedDeferNoticeGH, *ackNotifier, config.Repo, *time.Time) {
+	t.Helper()
+	s, g, n, _, r, now := deferNoticeSetup(t, "money/**")
+	fake := &mergedDeferNoticeGH{fakeGH: g}
+	s.GH = fake
+	g.feedback.Threads = []github.ReviewThread{deferThreadAt("101", "money/order.go", "low", 3)}
+	closeDeferNoticePull(fake, now.Add(-10*time.Minute))
+	return s, fake, n, r, now
+}
+
+func TestDeferNoticeMergedFirstSweep(t *testing.T) {
+	for _, resolved := range []bool{false, true} {
+		name := "unresolved"
+		if resolved {
+			name = "resolved"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, g, n, r, now := mergedDeferNoticeSetup(t)
+			comment := deferBlock(501, "r101 defer hk 101")
+			comment.CreatedAt = now.Add(-time.Minute)
+			g.issueComments = []github.IssueComment{comment}
+			g.feedback.Threads[0].IsResolved = resolved
+			s.Config.Discord.Kinds = map[string]string{"pr": "pr"}
+			s.Feed = NewFeed(s.Config, nil)
+			s.FeedPRs(context.Background(), r, nil, Options{})
+			ev := deferNoticeEvents(n)
+			if len(ev) != 1 || !strings.Contains(ev[0].Text, "(merged)") {
+				t.Fatalf("events=%+v, want one merged notice", ev)
+			}
+			led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+			if err != nil || !led.Swept || (led.Watch == nil) != resolved {
+				t.Fatalf("ledger=%+v, error=%v", led, err)
+			}
+			if led.Watch != nil && (!led.Watch.Until.Equal(now.Add(7*24*time.Hour-10*time.Minute)) || !led.Watch.NextAt.Equal(now.Add(15*time.Minute))) {
+				t.Fatalf("watch=%+v", led.Watch)
+			}
+			if _, err := os.Stat(s.dispositionLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
+				t.Fatalf("dispositions ledger written: %v", err)
+			}
+			if g.closedCalls != 1 {
+				t.Fatalf("closed listing called %d times with the feed enabled", g.closedCalls)
+			}
+		})
+	}
+}
+
+func TestDeferNoticeMergedKeepsOpenKeys(t *testing.T) {
+	s, g, n, r, now := mergedDeferNoticeSetup(t)
+	g.pull.State = "open"
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	deliver(t, s, r)
+	closeDeferNoticePull(g, now.Add(-10*time.Minute))
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if ev := deferNoticeEvents(n); len(ev) != 1 || !strings.Contains(ev[0].Text, "(open)") {
+		t.Fatalf("events=%+v, want only the open notice", ev)
+	}
+}
+
+func TestDeferNoticeMergedWatch(t *testing.T) {
+	s, g, n, r, now := mergedDeferNoticeSetup(t)
+	merged := now.Add(-10 * time.Minute)
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	*now = merged.Add(48*time.Hour + time.Minute)
+	// The PR has fallen off the listing. Its watch is sufficient to find it.
+	g.closed = nil
+	thread := &g.feedback.Threads[0]
+	thread.Comments = append(thread.Comments, deferReplyAt("9001", "Disposition: defer hk 101", merged.Add(48*time.Hour)))
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if ev := deferNoticeEvents(n); len(ev) != 1 || !strings.Contains(ev[0].Text, "via thread reply") {
+		t.Fatalf("events=%+v, want one watch notice", ev)
+	}
+	if g.pullCalls != 2 || g.reviewCalls != 2 || g.commentCalls != 2 || g.closedCalls != 2 {
+		t.Fatalf("reads: pull=%d review=%d comments=%d closed=%d", g.pullCalls, g.reviewCalls, g.commentCalls, g.closedCalls)
+	}
+	thread.IsResolved = true
+	*now = now.Add(15 * time.Minute)
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+	if err != nil || led.Watch != nil || !led.Swept {
+		t.Fatalf("resolved ledger=%+v, error=%v", led, err)
+	}
+}
+
+func TestDeferNoticeMergedExpiryAndIneligible(t *testing.T) {
+	t.Run("expired watch", func(t *testing.T) {
+		s, g, _, r, now := mergedDeferNoticeSetup(t)
+		s.FeedPRs(context.Background(), r, nil, Options{})
+		*now = now.Add(7 * 24 * time.Hour)
+		s.FeedPRs(context.Background(), r, nil, Options{})
+		led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+		if err != nil || led.Watch != nil || !led.Swept || g.pullCalls != 1 || g.reviewCalls != 1 || g.commentCalls != 1 {
+			t.Fatalf("expired ledger=%+v, error=%v, PR reads=%d/%d/%d", led, err, g.pullCalls, g.reviewCalls, g.commentCalls)
+		}
+	})
+	for _, name := range []string{"old merge", "unmerged", "no policy key", "empty paths"} {
+		t.Run(name, func(t *testing.T) {
+			s, g, n, r, now := mergedDeferNoticeSetup(t)
+			switch name {
+			case "old merge":
+				closeDeferNoticePull(g, now.Add(-8*24*time.Hour))
+			case "unmerged":
+				g.closed[0].MergedAt = nil
+			case "no policy key":
+				g.policyExtra = gradedPolicy
+			case "empty paths":
+				g.policyExtra = deferNoticePolicy()
+			}
+			s.FeedPRs(context.Background(), r, nil, Options{})
+			assertNoMergedDeferNotice(t, s, g, n, r)
+		})
+	}
+}
+
+func TestDeferNoticeMergedDryRun(t *testing.T) {
+	s, g, n, r, _ := mergedDeferNoticeSetup(t)
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	s.FeedPRs(context.Background(), r, nil, Options{DryRun: true})
+	assertNoMergedDeferNotice(t, s, g, n, r)
+	if g.closedCalls != 0 {
+		t.Fatalf("dry run listed closed PRs %d times", g.closedCalls)
+	}
+}
+
+func TestDeferNoticeMergedRetriesWithoutRelisting(t *testing.T) {
+	s, g, n, r, _ := mergedDeferNoticeSetup(t)
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	n.failLanes = map[string]error{"repo-design": errors.New("notify down")}
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
+		t.Fatalf("ledger after failed send: %v", err)
+	}
+	n.failLanes = nil
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if len(deferNoticeEvents(n)) != 1 || g.closedCalls != 1 {
+		t.Fatalf("retry events=%d, listings=%d", len(deferNoticeEvents(n)), g.closedCalls)
+	}
+}
+
+func assertNoMergedDeferNotice(t *testing.T, s *Service, g *mergedDeferNoticeGH, n *ackNotifier, r config.Repo) {
+	t.Helper()
+	if ev := deferNoticeEvents(n); len(ev) != 0 || g.pullCalls != 0 || g.reviewCalls != 0 || g.commentCalls != 0 {
+		t.Fatalf("events=%+v, PR reads=%d/%d/%d", ev, g.pullCalls, g.reviewCalls, g.commentCalls)
+	}
+	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
+		t.Fatalf("ledger written: %v", err)
+	}
+}

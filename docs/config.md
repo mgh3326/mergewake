@@ -1788,6 +1788,8 @@ existing hk task other than the PR's own — it sends the repo's design lane one
 `findings` event naming the thread, path, line, severity and task. A per-PR
 ledger keeps a line from notifying twice, and a failed send retries on a later
 pass. The notice is recorded after the gate verdict and never holds the merge.
+After merge, the PR is swept once and watched for seven days from merge if a
+thread on a matching path is still unresolved.
 An absent key or an empty `paths` list turns it off.
 
 ### Fresh paths
