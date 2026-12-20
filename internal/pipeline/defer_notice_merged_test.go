@@ -165,17 +165,33 @@ func TestDeferNoticeMergedDryRun(t *testing.T) {
 }
 
 func TestDeferNoticeMergedRetriesWithoutRelisting(t *testing.T) {
-	s, g, n, r, _ := mergedDeferNoticeSetup(t)
+	s, g, n, r, now := mergedDeferNoticeSetup(t)
 	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
 	n.failLanes = map[string]error{"repo-design": errors.New("notify down")}
 	s.FeedPRs(context.Background(), r, nil, Options{})
-	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
-		t.Fatalf("ledger after failed send: %v", err)
+	path := s.deferNoticeLedgerFile(r.Name, 7)
+	led, err := loadDeferNoticeLedger(path)
+	if err != nil || led.Swept || !led.Merged || !led.RetryAt.Equal(now.Add(deferNoticeInterval)) {
+		t.Fatalf("after failure: ledger=%+v err=%v", led, err)
 	}
 	n.failLanes = nil
+	*now = now.Add(time.Minute)
 	s.FeedPRs(context.Background(), r, nil, Options{})
+	if g.pullCalls != 1 || len(deferNoticeEvents(n)) != 0 || g.closedCalls != 1 {
+		t.Fatal("backed-off first-sight PR was retried before its retry time")
+	}
+	*now = led.RetryAt
+	// Discovery can fail at the retry interval; the existing listing still
+	// lets this unswept PR retry.
+	s.sweepMergedDeferNotices(context.Background(), r, func(context.Context) ([]github.Pull, error) {
+		return nil, errors.New("listing unavailable")
+	}, Options{})
 	if len(deferNoticeEvents(n)) != 1 || g.closedCalls != 1 {
 		t.Fatalf("retry events=%d, listings=%d", len(deferNoticeEvents(n)), g.closedCalls)
+	}
+	led, err = loadDeferNoticeLedger(path)
+	if err != nil || !led.Swept || led.Watch == nil || !led.RetryAt.IsZero() {
+		t.Fatalf("after success: ledger=%+v err=%v", led, err)
 	}
 }
 
@@ -199,12 +215,12 @@ func (n *deferNoticeBudgetNotifier) Notify(ctx context.Context, _ integrations.E
 }
 
 func TestDeferNoticeMergedPreservesParentDeadline(t *testing.T) {
-	s, g, n, r, _ := mergedDeferNoticeSetup(t)
+	s, g, n, r, now := mergedDeferNoticeSetup(t)
 	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
 	blocked := &deferNoticeBudgetNotifier{}
 	s.Notifier = blocked
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(deferNoticeEnqueueReserve + 400*time.Millisecond)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	s.FeedPRs(ctx, r, nil, Options{})
@@ -214,8 +230,9 @@ func TestDeferNoticeMergedPreservesParentDeadline(t *testing.T) {
 	if ctx.Err() != nil || decisionRows(s, r, "defer-notice-failed") != 1 {
 		t.Fatalf("parent context error=%v, failure audits=%d", ctx.Err(), decisionRows(s, r, "defer-notice-failed"))
 	}
-	if _, err := os.Stat(s.deferNoticeLedgerFile(r.Name, 7)); !os.IsNotExist(err) {
-		t.Fatalf("failed notice advanced the merged sweep: %v", err)
+	led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+	if err != nil || led.Swept || led.RetryAt.IsZero() {
+		t.Fatalf("failed notice ledger=%+v err=%v", led, err)
 	}
 
 	nearlyDone, nearCancel := context.WithTimeout(context.Background(), time.Second)
@@ -225,8 +242,9 @@ func TestDeferNoticeMergedPreservesParentDeadline(t *testing.T) {
 	if g.pullCalls != 1 || g.closedCalls != 1 || len(deferNoticeEvents(n)) != 0 {
 		t.Fatal("started merged notice work within the enqueue reserve")
 	}
+	*now = led.RetryAt
 	s.FeedPRs(context.Background(), r, nil, Options{})
-	if g.pullCalls != 2 || g.closedCalls != 1 || len(deferNoticeEvents(n)) != 1 {
+	if g.pullCalls != 2 || g.closedCalls != 2 || len(deferNoticeEvents(n)) != 1 {
 		t.Fatal("unfinished merged notice was not retried from the existing listing")
 	}
 }
