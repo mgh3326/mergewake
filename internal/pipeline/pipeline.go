@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -63,7 +62,7 @@ type Service struct {
 	Out      io.Writer
 	// Feed posts events to Discord; nil means off. Only the daemon sets it.
 	Feed             *Feed
-	deferNoticeScans sync.Map // scan key → *deferNoticeClosedScan, guarded by lockPath
+	deferNoticeScans map[string]*deferNoticeClosedScan // guarded by deferNoticeScanMu
 	// Now is the clock for stamps and age decisions; nil means time.Now.
 	Now func() time.Time
 	// reviewRetryStateWriter persists rate-limit state; nil uses fsutil.WriteJSON.

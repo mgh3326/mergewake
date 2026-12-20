@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -28,6 +29,24 @@ type deferNoticeWatch struct {
 type deferNoticeClosedScan struct {
 	nextAt time.Time
 	pulls  []github.Pull
+}
+
+// deferNoticeScanMu protects each service's map. The per-scan path lock
+// protects the listing and schedule without blocking other repositories.
+var deferNoticeScanMu sync.Mutex
+
+func (s *Service) deferNoticeScan(key string) *deferNoticeClosedScan {
+	deferNoticeScanMu.Lock()
+	defer deferNoticeScanMu.Unlock()
+	if s.deferNoticeScans == nil {
+		s.deferNoticeScans = make(map[string]*deferNoticeClosedScan)
+	}
+	scan := s.deferNoticeScans[key]
+	if scan == nil {
+		scan = &deferNoticeClosedScan{}
+		s.deferNoticeScans[key] = scan
+	}
+	return scan
 }
 
 func (s *Service) auditDeferNoticeSettling(r config.Repo, pr github.Pull) error {
@@ -65,8 +84,7 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 		return
 	}
 	now := s.now()
-	value, _ := s.deferNoticeScans.LoadOrStore(scanKey, &deferNoticeClosedScan{})
-	scan := value.(*deferNoticeClosedScan)
+	scan := s.deferNoticeScan(scanKey)
 	if !now.Before(scan.nextAt) {
 		scan.nextAt = now.Add(deferNoticeInterval)
 		if pulls, err := closed(); err != nil {
