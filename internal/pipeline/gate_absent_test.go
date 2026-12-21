@@ -255,6 +255,12 @@ func (g unfinishedRunGH) CheckRunSnapshot(ctx context.Context, repo, sha string,
 	return states, at, g.unfinished, err
 }
 
+// HeadRunsUnfinished keeps the fake usable against the pre-snapshot baseline
+// in the regression replay; the gate's combined snapshot path does not call it.
+func (g unfinishedRunGH) HeadRunsUnfinished(context.Context, string, string) (bool, error) {
+	return g.unfinished, g.err
+}
+
 func absentWhileRunGate(t *testing.T, age time.Duration) (gateVerdict, *Service, *fakeGH) {
 	t.Helper()
 	s, g, _, _ := notifySetup(t)
