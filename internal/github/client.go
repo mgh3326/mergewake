@@ -879,9 +879,17 @@ func (c *Client) CheckEvidence(ctx context.Context, repo, sha string, required [
 // none). Both come from one read, so a run that replaces a cancelled one
 // cannot land between them.
 func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]CI, map[string]time.Time, error) {
+	states, at, _, e := c.CheckRunSnapshot(ctx, repo, sha, required)
+	return states, at, e
+}
+
+// CheckRunSnapshot is CheckSnapshot plus whether any check run on sha has not
+// completed. Required names are attached to the same read that supplies all
+// three results, including the queued change-state checks section.
+func (c *Client) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]CI, map[string]time.Time, bool, error) {
 	ev, e := c.headChecks(context.WithValue(ctx, requiredChecksKey{}, required), repo, sha)
 	if e != nil {
-		return nil, nil, e
+		return nil, nil, false, e
 	}
 	states := make(map[string]CI, len(required))
 	at := map[string]time.Time{}
@@ -891,17 +899,7 @@ func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required [
 			at[n] = t
 		}
 	}
-	return states, at, nil
-}
-
-// HeadRunsUnfinished reports whether any check run on sha has not completed.
-// It shares the head-check evidence read with CheckSnapshot and CheckStates.
-func (c *Client) HeadRunsUnfinished(ctx context.Context, repo, sha string) (bool, error) {
-	ev, e := c.headChecks(ctx, repo, sha)
-	if e != nil {
-		return false, e
-	}
-	return ev.unfinishedRun, nil
+	return states, at, ev.unfinishedRun, nil
 }
 
 func (c *Client) headChecks(ctx context.Context, repo, sha string) (checkEvidence, error) {
