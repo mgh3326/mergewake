@@ -68,6 +68,57 @@ func TestCheckEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestFoldChecksRecordsUnfinishedRuns(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		run  string
+		want bool
+	}{
+		{"in progress without app slug", `{"id":1,"name":"optional","status":"in_progress"}`, true},
+		{"queued", `{"id":2,"name":"other","status":"queued","app":{"slug":"ci"}}`, true},
+		{"completed only", `{"id":3,"name":"lint","status":"completed","conclusion":"success"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var run checkRun
+			if err := json.Unmarshal([]byte(tt.run), &run); err != nil {
+				t.Fatal(err)
+			}
+			ev, err := foldChecks([]checkRun{run}, nil, true)
+			if err != nil || ev.unfinishedRun != tt.want {
+				t.Fatalf("unfinishedRun=%v, err=%v; want %v", ev.unfinishedRun, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestHeadRunsUnfinishedSharesCheckSnapshotEvidence(t *testing.T) {
+	runs, statuses := 0, 0
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			runs++
+			fmt.Fprint(w, `{"check_runs":[{"id":1,"name":"optional","status":"queued"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/statuses"):
+			statuses++
+			fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	c.Polling = true
+	ctx := NewPass(context.Background())
+	if _, _, err := c.CheckSnapshot(ctx, "o/r", testSHA, []string{"lint"}); err != nil {
+		t.Fatal(err)
+	}
+	unfinished, err := c.HeadRunsUnfinished(ctx, "o/r", testSHA)
+	if err != nil || !unfinished {
+		t.Fatalf("unfinished=%v, err=%v", unfinished, err)
+	}
+	if runs != 1 || statuses != 1 {
+		t.Fatalf("requests: check-runs=%d statuses=%d; want one shared evidence read", runs, statuses)
+	}
+}
 func TestMergeUsesSHAAndSquash(t *testing.T) {
 	c := api(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PUT" {

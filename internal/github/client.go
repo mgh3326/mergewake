@@ -655,6 +655,7 @@ type checkEvidence struct {
 	cancelled        map[string]time.Time
 	skippedSuites    map[string]checkSuiteRef
 	unfinishedSuites map[string]int64
+	unfinishedRun    bool
 }
 
 type checkSuiteRef struct {
@@ -723,7 +724,11 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 	ran := map[string]bool{}
 	var skippedSuites map[string]checkSuiteRef
 	var unfinishedSuites map[string]int64
+	unfinishedRun := false
 	for _, r := range runs {
+		if r.Status != "completed" {
+			unfinishedRun = true
+		}
 		// A newer run can hold a skipped sibling even if this run does not
 		// decide its own name's folded state.
 		if r.Status != "completed" && r.App.Slug != "" && r.CheckSuite.ID > unfinishedSuites[r.App.Slug] {
@@ -808,7 +813,7 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		urls[name] = s.TargetURL
 		delete(cancelledAt, name)
 	}
-	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skippedSuites: skippedSuites, unfinishedSuites: unfinishedSuites}, nil
+	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skippedSuites: skippedSuites, unfinishedSuites: unfinishedSuites, unfinishedRun: unfinishedRun}, nil
 }
 
 func (c *Client) Check(ctx context.Context, repo, sha string, required []string) (CI, error) {
@@ -887,6 +892,16 @@ func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required [
 		}
 	}
 	return states, at, nil
+}
+
+// HeadRunsUnfinished reports whether any check run on sha has not completed.
+// It shares the head-check evidence read with CheckSnapshot and CheckStates.
+func (c *Client) HeadRunsUnfinished(ctx context.Context, repo, sha string) (bool, error) {
+	ev, e := c.headChecks(ctx, repo, sha)
+	if e != nil {
+		return false, e
+	}
+	return ev.unfinishedRun, nil
 }
 
 func (c *Client) headChecks(ctx context.Context, repo, sha string) (checkEvidence, error) {
