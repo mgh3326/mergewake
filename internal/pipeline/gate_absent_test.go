@@ -255,12 +255,6 @@ func (g unfinishedRunGH) CheckRunSnapshot(ctx context.Context, repo, sha string,
 	return states, at, g.unfinished, err
 }
 
-// HeadRunsUnfinished keeps the fake usable against the pre-snapshot baseline
-// in the regression replay; the gate's combined snapshot path does not call it.
-func (g unfinishedRunGH) HeadRunsUnfinished(context.Context, string, string) (bool, error) {
-	return g.unfinished, g.err
-}
-
 func absentWhileRunGate(t *testing.T, age time.Duration) (gateVerdict, *Service, *fakeGH) {
 	t.Helper()
 	s, g, _, _ := notifySetup(t)
@@ -320,20 +314,12 @@ func TestGateAbsentUnfinishedRunEvidenceError(t *testing.T) {
 type changingRunSnapshotGH struct {
 	*fakeGH
 	snapshotCalls int
-	legacyCalls   int
 }
 
 func (g *changingRunSnapshotGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error) {
 	g.snapshotCalls++
 	states, at, err := g.fakeGH.CheckSnapshot(ctx, repo, sha, required)
 	return states, at, true, err
-}
-
-// HeadRunsUnfinished models the second read seeing a completed optional run.
-// The combined snapshot path must not call it.
-func (g *changingRunSnapshotGH) HeadRunsUnfinished(context.Context, string, string) (bool, error) {
-	g.legacyCalls++
-	return false, nil
 }
 
 func TestGateUsesUnfinishedRunFromSameSnapshot(t *testing.T) {
@@ -348,8 +334,8 @@ func TestGateUsesUnfinishedRunFromSameSnapshot(t *testing.T) {
 	if v.State != "pending" || hasPrefixReason(v, "check_absent:") {
 		t.Fatalf("verdict=%+v", v)
 	}
-	if changing.snapshotCalls != 1 || changing.legacyCalls != 0 {
-		t.Fatalf("snapshot calls=%d legacy calls=%d; want one combined read", changing.snapshotCalls, changing.legacyCalls)
+	if changing.snapshotCalls != 1 {
+		t.Fatalf("snapshot calls=%d; want one combined read", changing.snapshotCalls)
 	}
 }
 

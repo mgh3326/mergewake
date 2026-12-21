@@ -107,23 +107,7 @@ func TestCheckRunSnapshotWritesRequiredChecksWithFreshEvidence(t *testing.T) {
 	c.Changes = writer
 	c.changeHeads.Store("o/r\x007", testSHA)
 	ctx := FreshEvidence(context.Background())
-	var states map[string]CI
-	var unfinished bool
-	var err error
-	if snapshotter, ok := any(c).(interface {
-		CheckRunSnapshot(context.Context, string, string, []string) (map[string]CI, map[string]time.Time, bool, error)
-	}); ok {
-		states, _, unfinished, err = snapshotter.CheckRunSnapshot(ctx, "o/r", testSHA, []string{"test", "lint"})
-	} else {
-		states, _, err = c.CheckSnapshot(ctx, "o/r", testSHA, []string{"test", "lint"})
-		if err == nil {
-			if runs, ok := any(c).(interface {
-				HeadRunsUnfinished(context.Context, string, string) (bool, error)
-			}); ok {
-				unfinished, err = runs.HeadRunsUnfinished(ctx, "o/r", testSHA)
-			}
-		}
-	}
+	states, _, unfinished, err := c.CheckRunSnapshot(ctx, "o/r", testSHA, []string{"test", "lint"})
 	if err != nil || states["test"] != Absent || states["lint"] != Green || !unfinished {
 		t.Fatalf("snapshot states=%v unfinished=%v err=%v", states, unfinished, err)
 	}
