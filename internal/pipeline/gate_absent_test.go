@@ -247,8 +247,12 @@ type unfinishedRunGH struct {
 	err        error
 }
 
-func (g unfinishedRunGH) HeadRunsUnfinished(context.Context, string, string) (bool, error) {
-	return g.unfinished, g.err
+func (g unfinishedRunGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error) {
+	if g.err != nil {
+		return nil, nil, g.unfinished, g.err
+	}
+	states, at, err := g.fakeGH.CheckSnapshot(ctx, repo, sha, required)
+	return states, at, g.unfinished, err
 }
 
 func absentWhileRunGate(t *testing.T, age time.Duration) (gateVerdict, *Service, *fakeGH) {
@@ -301,9 +305,44 @@ func TestGateAbsentUnfinishedRunEvidenceError(t *testing.T) {
 	g.checkNames = map[string]map[string]github.CI{shaA: {"lint": github.Green, "test (ubuntu-latest)": github.Absent}}
 	g.committedAt = map[string]time.Time{shaA: absentNow.Add(-time.Minute)}
 	s.GH = unfinishedRunGH{fakeGH: g, err: context.DeadlineExceeded}
-	_, e := s.absentIsDue(context.Background(), "example/project", shaA, map[string]github.CI{"lint": github.Green, "test (ubuntu-latest)": github.Absent}, g.required, false)
+	_, e := s.readChecks(context.Background(), "example/project", shaA, g.required, false)
 	if e != context.DeadlineExceeded {
 		t.Fatalf("error=%v, want unfinished-run evidence error", e)
+	}
+}
+
+type changingRunSnapshotGH struct {
+	*fakeGH
+	snapshotCalls int
+}
+
+func (g *changingRunSnapshotGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error) {
+	g.snapshotCalls++
+	states, at, err := g.fakeGH.CheckSnapshot(ctx, repo, sha, required)
+	return states, at, true, err
+}
+
+func TestGateUsesUnfinishedRunFromSameSnapshot(t *testing.T) {
+	s, g, _, _ := notifySetup(t)
+	s.Now = func() time.Time { return absentNow }
+	g.required = []string{"lint", "test"}
+	g.checkNames = map[string]map[string]github.CI{shaA: {"lint": github.Green, "test": github.Absent}}
+	g.committedAt = map[string]time.Time{shaA: absentNow.Add(-25 * time.Minute)}
+	changing := &changingRunSnapshotGH{fakeGH: g}
+	s.GH = changing
+	v := gateAt(t, s, g, shaB)
+	if v.State != "pending" || hasPrefixReason(v, "check_absent:") {
+		t.Fatalf("verdict=%+v", v)
+	}
+	if changing.snapshotCalls != 1 {
+		t.Fatalf("snapshot calls=%d; want one combined read", changing.snapshotCalls)
+	}
+}
+
+func TestGateCheckSnapshotFallbackKeepsImmediateAbsentRule(t *testing.T) {
+	v, _, _ := absentGate(t, github.Green, github.Absent, time.Minute)
+	if v.State != "blocked" || reasons(v) != "check_absent:PR gate" {
+		t.Fatalf("verdict=%+v", v)
 	}
 }
 

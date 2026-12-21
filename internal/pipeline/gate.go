@@ -179,6 +179,12 @@ type checkSnapshotter interface {
 	CheckSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, error)
 }
 
+// checkRunSnapshotter returns required check states, cancellation times and
+// unfinished-run evidence from the same read.
+type checkRunSnapshotter interface {
+	CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error)
+}
+
 // absentGrace is how long a head may go without any run or status for a
 // required check before the gate calls that check absent. It counts from the
 // head commit's committer date, so a commit pushed long after it was made
@@ -278,22 +284,12 @@ func (s *Service) judgeHead(ctx context.Context, repo, sha string, required []st
 	return s.readChecks(github.FreshEvidence(ctx), repo, sha, required, conflict)
 }
 
-// absentIsDue decides whether an absent required check is named now. It reads
-// the head commit only when a check is absent and the cheap rule (every other
-// check completed) does not already settle it.
-func (s *Service) absentIsDue(ctx context.Context, repo, sha string, states map[string]github.CI, required []string, conflict bool) (bool, error) {
+// absentIsDue decides whether an absent required check is named now using the
+// unfinished-run evidence returned with states. It reads the head commit only
+// when a check is absent and the cheap rule does not already settle it.
+func (s *Service) absentIsDue(ctx context.Context, repo, sha string, states map[string]github.CI, required []string, conflict, unfinished bool) (bool, error) {
 	if conflict || !slices.ContainsFunc(required, func(n string) bool { return states[n] == github.Absent }) {
 		return false, nil
-	}
-	unfinished := false
-	if runs, ok := s.GH.(interface {
-		HeadRunsUnfinished(ctx context.Context, repo, sha string) (bool, error)
-	}); ok {
-		var e error
-		unfinished, e = runs.HeadRunsUnfinished(ctx, repo, sha)
-		if e != nil {
-			return false, e
-		}
 	}
 	if !unfinished && absentDue(states, required, 0) {
 		return true, nil
@@ -314,11 +310,14 @@ func (s *Service) absentIsDue(ctx context.Context, repo, sha string, states map[
 
 func (s *Service) readChecks(ctx context.Context, repo, sha string, required []string, conflict bool) (checkJudgment, error) {
 	var (
-		states map[string]github.CI
-		at     map[string]time.Time
-		e      error
+		states     map[string]github.CI
+		at         map[string]time.Time
+		unfinished bool
+		e          error
 	)
-	if snap, ok := s.GH.(checkSnapshotter); ok {
+	if snap, ok := s.GH.(checkRunSnapshotter); ok {
+		states, at, unfinished, e = snap.CheckRunSnapshot(ctx, repo, sha, required)
+	} else if snap, ok := s.GH.(checkSnapshotter); ok {
 		states, at, e = snap.CheckSnapshot(ctx, repo, sha, required)
 	} else {
 		states, e = s.GH.CheckStates(ctx, repo, sha, required)
@@ -326,7 +325,7 @@ func (s *Service) readChecks(ctx context.Context, repo, sha string, required []s
 	if e != nil {
 		return checkJudgment{}, e
 	}
-	due, e := s.absentIsDue(ctx, repo, sha, states, required, conflict)
+	due, e := s.absentIsDue(ctx, repo, sha, states, required, conflict, unfinished)
 	if e != nil {
 		return checkJudgment{}, e
 	}

@@ -92,33 +92,34 @@ func TestFoldChecksRecordsUnfinishedRuns(t *testing.T) {
 	}
 }
 
-func TestHeadRunsUnfinishedSharesCheckSnapshotEvidence(t *testing.T) {
-	runs, statuses := 0, 0
+func TestCheckRunSnapshotWritesRequiredChecksWithFreshEvidence(t *testing.T) {
+	writer := &queuedWriter{}
 	c := api(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/check-runs"):
-			runs++
-			fmt.Fprint(w, `{"check_runs":[{"id":1,"name":"optional","status":"queued"}]}`)
+			fmt.Fprint(w, `{"check_runs":[{"id":1,"name":"optional","status":"in_progress"},{"id":2,"name":"lint","status":"completed","conclusion":"success"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/statuses"):
-			statuses++
 			fmt.Fprint(w, `[]`)
 		default:
 			http.NotFound(w, r)
 		}
 	})
-	c.Polling = true
-	ctx := NewPass(context.Background())
-	if _, _, err := c.CheckSnapshot(ctx, "o/r", testSHA, []string{"lint"}); err != nil {
-		t.Fatal(err)
+	c.Changes = writer
+	c.changeHeads.Store("o/r\x007", testSHA)
+	ctx := FreshEvidence(context.Background())
+	states, _, unfinished, err := c.CheckRunSnapshot(ctx, "o/r", testSHA, []string{"test", "lint"})
+	if err != nil || states["test"] != Absent || states["lint"] != Green || !unfinished {
+		t.Fatalf("snapshot states=%v unfinished=%v err=%v", states, unfinished, err)
 	}
-	unfinished, err := c.HeadRunsUnfinished(ctx, "o/r", testSHA)
-	if err != nil || !unfinished {
-		t.Fatalf("unfinished=%v, err=%v", unfinished, err)
+	if len(writer.sections) == 0 {
+		t.Fatal("no checks section queued")
 	}
-	if runs != 1 || statuses != 1 {
-		t.Fatalf("requests: check-runs=%d statuses=%d; want one shared evidence read", runs, statuses)
+	checks := writer.sections[len(writer.sections)-1].Value.(map[string]any)["checks"].([]map[string]any)
+	if len(checks) != 2 || checks[0]["name"] != "lint" || checks[0]["required"] != true || checks[1]["name"] != "optional" || checks[1]["required"] != false {
+		t.Fatalf("last checks section=%v", checks)
 	}
 }
+
 func TestMergeUsesSHAAndSquash(t *testing.T) {
 	c := api(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PUT" {
