@@ -341,7 +341,12 @@ func TestDeferNoticeMergedDiscoveryLeavesTimeForDueWatch(t *testing.T) {
 	s, g, n, r, now := mergedDeferNoticeSetup(t)
 	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
 	var discoveryErr error
+	var discoveryStart time.Time
+	var discoveryDeadline time.Time
+	var hasDiscoveryDeadline bool
 	s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
+		discoveryStart = time.Now()
+		discoveryDeadline, hasDiscoveryDeadline = ctx.Deadline()
 		if events := deferNoticeEvents(n); len(events) != 1 {
 			t.Errorf("events=%d at discovery start, want the due watch notice already sent", len(events))
 		}
@@ -354,11 +359,16 @@ func TestDeferNoticeMergedDiscoveryLeavesTimeForDueWatch(t *testing.T) {
 	if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+1200*time.Millisecond)
 	defer cancel()
 	s.FeedPRs(ctx, r, nil, Options{})
 
 	parentDeadline, _ := ctx.Deadline()
+	sweepDeadline := parentDeadline.Add(-deferNoticeEnqueueReserve)
+	minimumDiscoveryReserve := (sweepDeadline.Sub(discoveryStart) / 4) - 20*time.Millisecond
+	if !hasDiscoveryDeadline || !discoveryDeadline.Before(sweepDeadline) || sweepDeadline.Sub(discoveryDeadline) < minimumDiscoveryReserve {
+		t.Fatalf("discovery deadline %v leaves %v before sweep deadline %v; want at least %v", discoveryDeadline, sweepDeadline.Sub(discoveryDeadline), sweepDeadline, minimumDiscoveryReserve)
+	}
 	if !time.Now().Before(parentDeadline.Add(-deferNoticeEnqueueReserve)) {
 		t.Fatal("sweep consumed the enqueue reserve")
 	}
