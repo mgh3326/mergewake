@@ -263,13 +263,20 @@ func absentWhileRunGate(t *testing.T, age time.Duration) (gateVerdict, *Service,
 }
 
 // An unfinished, optional check run keeps an absent required check pending
-// while the head is younger than absentRunCeiling, including past absentGrace.
-func TestGateAbsentWithUnfinishedHeadRunStaysPending(t *testing.T) {
-	for _, age := range []time.Duration{time.Minute, absentGrace + 5*time.Minute} {
-		v, _, _ := absentWhileRunGate(t, age)
-		if v.State != "pending" || hasPrefixReason(v, "check_absent:") {
-			t.Fatalf("age %s: %+v", age, v)
-		}
+// before absentGrace even when every other required check is green.
+func TestGateAbsentWithUnfinishedHeadRunCheapRuleStaysPending(t *testing.T) {
+	v, _, _ := absentWhileRunGate(t, time.Minute)
+	if v.State != "pending" || hasPrefixReason(v, "check_absent:") {
+		t.Fatalf("verdict=%+v", v)
+	}
+}
+
+// An unfinished, optional check run keeps an absent required check pending
+// past absentGrace, until absentRunCeiling.
+func TestGateAbsentWithUnfinishedHeadRunPastGraceStaysPending(t *testing.T) {
+	v, _, _ := absentWhileRunGate(t, absentGrace+5*time.Minute)
+	if v.State != "pending" || hasPrefixReason(v, "check_absent:") {
+		t.Fatalf("verdict=%+v", v)
 	}
 }
 
