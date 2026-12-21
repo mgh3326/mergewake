@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -341,6 +342,9 @@ func TestDeferNoticeMergedDiscoveryLeavesTimeForDueWatch(t *testing.T) {
 	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
 	var discoveryErr error
 	s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
+		if events := deferNoticeEvents(n); len(events) != 1 {
+			t.Errorf("events=%d at discovery start, want the due watch notice already sent", len(events))
+		}
 		<-ctx.Done()
 		discoveryErr = ctx.Err()
 		return nil, discoveryErr
@@ -354,10 +358,103 @@ func TestDeferNoticeMergedDiscoveryLeavesTimeForDueWatch(t *testing.T) {
 	defer cancel()
 	s.FeedPRs(ctx, r, nil, Options{})
 
+	parentDeadline, _ := ctx.Deadline()
+	if !time.Now().Before(parentDeadline.Add(-deferNoticeEnqueueReserve)) {
+		t.Fatal("sweep consumed the enqueue reserve")
+	}
 	if !errors.Is(discoveryErr, context.DeadlineExceeded) {
 		t.Fatalf("discovery error=%v, want deadline exceeded", discoveryErr)
 	}
 	if events := deferNoticeEvents(n); len(events) != 1 {
 		t.Fatalf("events=%d after discovery timed out, want one notice from the due watch", len(events))
+	}
+}
+
+func TestDeferNoticeMergedDiscoveryUsesRemainingBudget(t *testing.T) {
+	s, g, n, r, _ := mergedDeferNoticeSetup(t)
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return g.closed, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+800*time.Millisecond)
+	defer cancel()
+	s.FeedPRs(ctx, r, nil, Options{})
+
+	if events := deferNoticeEvents(n); len(events) != 1 {
+		t.Fatalf("events=%d, want one first-sight notice in the same sweep", len(events))
+	}
+}
+
+func TestDeferNoticeMergedPartialListingKeepsUnattemptedPull(t *testing.T) {
+	s, g, n, r, now := mergedDeferNoticeSetup(t)
+	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var listings int
+	s.GH = &mergedDeferNoticeLister{g, func(context.Context) ([]github.Pull, error) {
+		listings++
+		if listings == 1 {
+			// Finish discovery, but leave no sweep budget for the first attempt.
+			cancel()
+			return g.closed, nil
+		}
+		other := github.Pull{Number: g.pull.Number + 1}
+		return []github.Pull{other}, errors.New("page two unavailable")
+	}}
+	s.FeedPRs(ctx, r, nil, Options{})
+	scan := s.deferNoticeScan(filepath.Join(s.state(r.Name), r.Branch))
+	if listings != 1 || !reflect.DeepEqual(scan.pulls, g.closed) {
+		t.Fatalf("first listing calls=%d, cached=%+v", listings, scan.pulls)
+	}
+	assertNoMergedDeferNotice(t, s, g, n, r)
+
+	*now = now.Add(deferNoticeInterval + time.Millisecond)
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if events := deferNoticeEvents(n); listings != 2 || g.pullCalls != 1 || len(events) != 1 {
+		t.Fatalf("after partial refresh: listings=%d, pull reads=%d, events=%d, want one notice for the cached PR", listings, g.pullCalls, len(events))
+	}
+}
+
+func TestDeferNoticeMergedPartialListingPrunesCache(t *testing.T) {
+	s, g, _, r, now := mergedDeferNoticeSetup(t)
+	scan := s.deferNoticeScan(filepath.Join(s.state(r.Name), r.Branch))
+	pr := g.closed[0]
+	old := now.Add(-deferNoticeWindow - time.Hour).Format(time.RFC3339)
+	stale := github.Pull{Number: pr.Number + 1, MergedAt: &old}
+	unmerged := github.Pull{Number: pr.Number + 2}
+	scan.pulls = []github.Pull{pr, stale, unmerged}
+	wantUnchanged := append([]github.Pull(nil), scan.pulls...)
+
+	var partial []github.Pull
+	s.GH = &mergedDeferNoticeLister{g, func(context.Context) ([]github.Pull, error) {
+		return partial, errors.New("listing unavailable")
+	}}
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	if !reflect.DeepEqual(scan.pulls, wantUnchanged) {
+		t.Fatalf("empty failed refresh changed cache: %+v", scan.pulls)
+	}
+
+	*now = now.Add(deferNoticeInterval + time.Millisecond)
+	fresh := pr
+	fresh.Title = "fresh listing title"
+	added := github.Pull{Number: pr.Number + 3, MergedAt: pr.MergedAt}
+	partial = []github.Pull{fresh, added}
+	s.FeedPRs(context.Background(), r, nil, Options{})
+	want := map[int]github.Pull{fresh.Number: fresh, added.Number: added}
+	if len(scan.pulls) != len(want) {
+		t.Fatalf("cache size=%d, want %d after dropping stale and unmerged PRs", len(scan.pulls), len(want))
+	}
+	for _, cached := range scan.pulls {
+		if !reflect.DeepEqual(cached, want[cached.Number]) {
+			t.Fatalf("unexpected cached row: %+v", cached)
+		}
+		delete(want, cached.Number)
 	}
 }

@@ -111,32 +111,6 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 		return
 	}
 	now := s.now()
-	if !now.Before(scan.nextAt) {
-		scan.nextAt = now.Add(deferNoticeInterval)
-		// Reserve time for due watches even if discovery stalls.
-		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, min(deferNoticeAttemptBudget, time.Until(deadline)/2))
-		var pulls []github.Pull
-		var err error
-		if lister, ok := s.GH.(deferNoticeClosedLister); ok {
-			pulls, err = lister.ClosedPullsSince(discoveryCtx, r.Name, r.Branch, now.Add(-deferNoticeWindow))
-		} else {
-			pulls, err = closed(discoveryCtx)
-		}
-		cancelDiscovery()
-		if errors.Is(err, github.ErrClosedListingTruncated) {
-			if auditErr := s.audit(r.Name, "defer-notice-listing-truncated", map[string]any{"branch": r.Branch}, false); auditErr != nil {
-				s.deferNoticeFailed(r, 0, "listing audit", auditErr)
-			}
-			err = nil
-		}
-		if err != nil {
-			s.deferNoticeFailed(r, 0, "closed pulls", err)
-		}
-		if err == nil || len(pulls) > 0 {
-			scan.pulls = pulls
-		}
-	}
-
 	dir := filepath.Dir(s.deferNoticeLedgerFile(r.Name, 1))
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
@@ -167,6 +141,39 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 			s.sweepMergedDeferNotice(ctx, r, n, now, led.Watch.Until, p, o)
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	now = s.now()
+	if !now.Before(scan.nextAt) {
+		scan.nextAt = now.Add(deferNoticeInterval)
+		// Reserve part of the post-watch budget for first-sight attempts.
+		reserve := min(deferNoticeAttemptBudget, time.Until(deadline)/4)
+		discoveryCtx, cancelDiscovery := context.WithDeadline(ctx, deadline.Add(-reserve))
+		var pulls []github.Pull
+		var err error
+		if lister, ok := s.GH.(deferNoticeClosedLister); ok {
+			pulls, err = lister.ClosedPullsSince(discoveryCtx, r.Name, r.Branch, now.Add(-deferNoticeWindow))
+		} else {
+			pulls, err = closed(discoveryCtx)
+		}
+		cancelDiscovery()
+		if errors.Is(err, github.ErrClosedListingTruncated) {
+			if auditErr := s.audit(r.Name, "defer-notice-listing-truncated", map[string]any{"branch": r.Branch}, false); auditErr != nil {
+				s.deferNoticeFailed(r, 0, "listing audit", auditErr)
+			}
+			err = nil
+		}
+		if err != nil {
+			s.deferNoticeFailed(r, 0, "closed pulls", err)
+		}
+		switch {
+		case err == nil:
+			scan.pulls = pulls
+		case len(pulls) > 0:
+			scan.pulls = mergeDeferNoticePulls(pulls, scan.pulls, now.Add(-deferNoticeWindow))
+		}
+	}
 	for _, pr := range scan.pulls {
 		if ctx.Err() != nil {
 			return
@@ -179,6 +186,28 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 			s.sweepMergedDeferNotice(ctx, r, pr.Number, now, merged.Add(deferNoticeWindow), p, o)
 		}
 	}
+}
+
+// mergeDeferNoticePulls keeps fresh rows ahead of cached rows and lets a
+// fresh row supersede its cached duplicate even if the fresh row is ineligible.
+func mergeDeferNoticePulls(fresh, cached []github.Pull, since time.Time) []github.Pull {
+	seen := make(map[int]bool, len(fresh)+len(cached))
+	pulls := make([]github.Pull, 0, len(fresh)+len(cached))
+	for _, listing := range [][]github.Pull{fresh, cached} {
+		for _, pr := range listing {
+			if seen[pr.Number] {
+				continue
+			}
+			seen[pr.Number] = true
+			if pr.MergedAt == nil {
+				continue
+			}
+			if merged := parsedTime(*pr.MergedAt); merged != nil && !merged.Before(since) {
+				pulls = append(pulls, pr)
+			}
+		}
+	}
+	return pulls
 }
 
 func (s *Service) sweepMergedDeferNotice(ctx context.Context, r config.Repo, n int, now, until time.Time, p policy.Policy, o Options) {
