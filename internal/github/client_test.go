@@ -91,6 +91,34 @@ func TestFoldChecksRecordsUnfinishedRuns(t *testing.T) {
 		})
 	}
 }
+
+func TestHeadRunsUnfinishedSharesCheckSnapshotEvidence(t *testing.T) {
+	runs, statuses := 0, 0
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			runs++
+			fmt.Fprint(w, `{"check_runs":[{"id":1,"name":"optional","status":"queued"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/statuses"):
+			statuses++
+			fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	c.Polling = true
+	ctx := NewPass(context.Background())
+	if _, _, err := c.CheckSnapshot(ctx, "o/r", testSHA, []string{"lint"}); err != nil {
+		t.Fatal(err)
+	}
+	unfinished, err := c.HeadRunsUnfinished(ctx, "o/r", testSHA)
+	if err != nil || !unfinished {
+		t.Fatalf("unfinished=%v, err=%v", unfinished, err)
+	}
+	if runs != 1 || statuses != 1 {
+		t.Fatalf("requests: check-runs=%d statuses=%d; want one shared evidence read", runs, statuses)
+	}
+}
 func TestMergeUsesSHAAndSquash(t *testing.T) {
 	c := api(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PUT" {
