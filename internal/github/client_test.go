@@ -68,6 +68,29 @@ func TestCheckEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestFoldChecksRecordsUnfinishedRuns(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		run  string
+		want bool
+	}{
+		{"in progress without app slug", `{"id":1,"name":"optional","status":"in_progress"}`, true},
+		{"queued", `{"id":2,"name":"other","status":"queued","app":{"slug":"ci"}}`, true},
+		{"completed only", `{"id":3,"name":"lint","status":"completed","conclusion":"success"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var run checkRun
+			if err := json.Unmarshal([]byte(tt.run), &run); err != nil {
+				t.Fatal(err)
+			}
+			ev, err := foldChecks([]checkRun{run}, nil, true)
+			if err != nil || ev.unfinishedRun != tt.want {
+				t.Fatalf("unfinishedRun=%v, err=%v; want %v", ev.unfinishedRun, err, tt.want)
+			}
+		})
+	}
+}
 func TestMergeUsesSHAAndSquash(t *testing.T) {
 	c := api(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PUT" {

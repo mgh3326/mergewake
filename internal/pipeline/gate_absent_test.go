@@ -241,6 +241,65 @@ func TestGateAbsentNotNamedWhileSiblingCancelled(t *testing.T) {
 	}
 }
 
+type unfinishedRunGH struct {
+	*fakeGH
+	unfinished bool
+	err        error
+}
+
+func (g unfinishedRunGH) HeadRunsUnfinished(context.Context, string, string) (bool, error) {
+	return g.unfinished, g.err
+}
+
+func absentWhileRunGate(t *testing.T, age time.Duration) (gateVerdict, *Service, *fakeGH) {
+	t.Helper()
+	s, g, _, _ := notifySetup(t)
+	s.Now = func() time.Time { return absentNow }
+	g.required = []string{"lint", "test (ubuntu-latest)"}
+	g.checkNames = map[string]map[string]github.CI{shaA: {"lint": github.Green, "test (ubuntu-latest)": github.Absent}}
+	g.committedAt = map[string]time.Time{shaA: absentNow.Add(-age)}
+	s.GH = unfinishedRunGH{fakeGH: g, unfinished: true}
+	return gateAt(t, s, g, shaB), s, g
+}
+
+// An unfinished, optional check run keeps an absent required check pending
+// while the head is younger than absentRunCeiling, including past absentGrace.
+func TestGateAbsentWithUnfinishedHeadRunStaysPending(t *testing.T) {
+	for _, age := range []time.Duration{time.Minute, absentGrace + 5*time.Minute} {
+		v, _, _ := absentWhileRunGate(t, age)
+		if v.State != "pending" || hasPrefixReason(v, "check_absent:") {
+			t.Fatalf("age %s: %+v", age, v)
+		}
+	}
+}
+
+func TestGateAbsentWithUnfinishedHeadRunAtCeilingBlocks(t *testing.T) {
+	v, _, _ := absentWhileRunGate(t, absentRunCeiling)
+	if v.State != "blocked" || reasons(v) != "check_absent:test (ubuntu-latest)" {
+		t.Fatalf("verdict=%+v", v)
+	}
+}
+
+func TestGateAbsentWithoutOptionalRunEvidenceKeepsCheapRule(t *testing.T) {
+	v, _, _ := absentGate(t, github.Green, github.Absent, time.Minute)
+	if v.State != "blocked" || reasons(v) != "check_absent:PR gate" {
+		t.Fatalf("verdict=%+v", v)
+	}
+}
+
+func TestGateAbsentUnfinishedRunEvidenceError(t *testing.T) {
+	s, g, _, _ := notifySetup(t)
+	s.Now = func() time.Time { return absentNow }
+	g.required = []string{"lint", "test (ubuntu-latest)"}
+	g.checkNames = map[string]map[string]github.CI{shaA: {"lint": github.Green, "test (ubuntu-latest)": github.Absent}}
+	g.committedAt = map[string]time.Time{shaA: absentNow.Add(-time.Minute)}
+	s.GH = unfinishedRunGH{fakeGH: g, err: context.DeadlineExceeded}
+	_, e := s.absentIsDue(context.Background(), "example/project", shaA, map[string]github.CI{"lint": github.Green, "test (ubuntu-latest)": github.Absent}, g.required, false)
+	if e != context.DeadlineExceeded {
+		t.Fatalf("error=%v, want unfinished-run evidence error", e)
+	}
+}
+
 // The rule itself, table-driven: absentDue names an absent check at once only
 // when it is the sole absent check and every other one has completed.
 func TestAbsentDueRule(t *testing.T) {

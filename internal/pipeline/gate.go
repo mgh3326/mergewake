@@ -185,6 +185,10 @@ type checkSnapshotter interface {
 // reaches the grace sooner than the push time alone would.
 const absentGrace = 20 * time.Minute
 
+// absentRunCeiling caps how long an unfinished check run may defer naming an
+// absent required check.
+const absentRunCeiling = 2 * time.Hour
+
 // checkJudgment is what the required checks say about a head. Failed,
 // Expired and Absent hold check_failed:<name>, check_cancelled:<name> and
 // check_absent:<name> reasons that block; Waiting holds the check_cancelled:<name>
@@ -281,7 +285,17 @@ func (s *Service) absentIsDue(ctx context.Context, repo, sha string, states map[
 	if conflict || !slices.ContainsFunc(required, func(n string) bool { return states[n] == github.Absent }) {
 		return false, nil
 	}
-	if absentDue(states, required, 0) {
+	unfinished := false
+	if runs, ok := s.GH.(interface {
+		HeadRunsUnfinished(ctx context.Context, repo, sha string) (bool, error)
+	}); ok {
+		var e error
+		unfinished, e = runs.HeadRunsUnfinished(ctx, repo, sha)
+		if e != nil {
+			return false, e
+		}
+	}
+	if !unfinished && absentDue(states, required, 0) {
 		return true, nil
 	}
 	c, e := s.GH.Commit(ctx, repo, sha)
@@ -291,7 +305,11 @@ func (s *Service) absentIsDue(ctx context.Context, repo, sha string, states map[
 	if c.Commit.Committer.Date.IsZero() {
 		return false, nil
 	}
-	return absentDue(states, required, s.now().Sub(c.Commit.Committer.Date)), nil
+	age := s.now().Sub(c.Commit.Committer.Date)
+	if unfinished {
+		return age >= absentRunCeiling, nil
+	}
+	return absentDue(states, required, age), nil
 }
 
 func (s *Service) readChecks(ctx context.Context, repo, sha string, required []string, conflict bool) (checkJudgment, error) {
