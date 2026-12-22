@@ -66,6 +66,8 @@ type reviewerJob struct {
 	NudgedAt *time.Time `json:"nudged_at,omitempty"`
 	// FinishedSeenAt is when a finished pane first had no result and an open job.
 	FinishedSeenAt *time.Time `json:"finished_seen_at,omitempty"`
+	// GoneSeenAt is when the finished pane was first observed missing.
+	GoneSeenAt *time.Time `json:"gone_seen_at,omitempty"`
 	// Replaced lists the reviewers this pass replaced for a lost result.
 	// A replaced reviewer may still finish validly while its
 	// replacement runs; the pass collects such a late result (lateReviewerResult).

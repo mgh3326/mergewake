@@ -287,3 +287,155 @@ func setFinishGraceAgentStatus(t *testing.T, f finishGraceFixture, status string
 		}
 	}
 }
+
+func TestReviewerFinishGraceGoneAfterNudgeFollowsHandover(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.c.t = f.old.budgetStart().Add(time.Second)
+	f.pendingGrace(t, f.ctx)
+	nudged := readReviewerJob(t, f.s, f.r, 1).NudgedAt
+	if nudged == nil {
+		t.Fatal("idle reviewer was not nudged")
+	}
+
+	f.c.t = nudged.Add(nudgeWait + 3*time.Second)
+	hideFinishGracePane(f)
+	err := f.evaluate(t, f.ctx)
+	if rows := auditRows(t, f.s, f.r, "review-result-lost"); len(rows) != 0 {
+		t.Fatalf("pane disappearance after nudge emitted lost audit: %v", rows)
+	}
+	f.noReplacement(t)
+	if !errors.Is(err, errPassPending) {
+		t.Fatalf("err=%v, want errPassPending", err)
+	}
+
+	next := f.quotaHandover(t)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.Label != next {
+		t.Fatalf("label=%s, want quota successor %s", got.Label, next)
+	}
+	checkFinishGraceGoneStamp(t, f, nil)
+}
+
+func hideFinishGracePane(f finishGraceFixture) {
+	f.hub.mu.Lock()
+	defer f.hub.mu.Unlock()
+	f.hub.agents["panes"] = []any{}
+	f.hub.agents["agents"] = []any{}
+}
+
+func TestReviewerFinishGraceGoneDuringNudge(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.c.t = f.old.budgetStart().Add(time.Second)
+	f.pendingGrace(t, f.ctx)
+	f.c.t = f.c.t.Add(time.Minute)
+	goneAt := f.c.t
+	hideFinishGracePane(f)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceGoneStamp(t, f, &goneAt)
+	checkFinishGraceRevisit(t, f, goneAt.Add(finishGrace))
+
+	f.c.t = goneAt.Add(finishGrace - time.Second)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceGoneStamp(t, f, &goneAt)
+	checkFinishGraceRevisit(t, f, goneAt.Add(finishGrace))
+	rows := auditRows(t, f.s, f.r, "reviewer-finish-grace")
+	if len(rows) != 1 || rows[0]["pane_gone"] != true || rows[0]["until"] != goneAt.Add(finishGrace).Format(time.RFC3339Nano) {
+		t.Fatalf("finish grace audits=%v, want one extension audit", rows)
+	}
+}
+
+func TestReviewerFinishGraceGoneExtensionExpires(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.pendingGrace(t, f.ctx)
+	finishedAt := f.c.t
+	hideFinishGracePane(f)
+	f.c.t = finishedAt.Add(finishGrace + time.Second)
+	goneAt := f.c.t
+	f.pendingGrace(t, f.ctx)
+	f.c.t = goneAt.Add(finishGrace)
+	f.runner.sink.missing = &integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p2"}
+	if err := f.evaluate(t, f.ctx); !errors.Is(err, errPassPending) {
+		t.Fatalf("replacement err=%v, want errPassPending", err)
+	}
+	got := readReviewerJob(t, f.s, f.r, 1)
+	if got.Label == f.old.Label || got.Replacements != 1 {
+		t.Fatalf("label=%s replacements=%d, want one replacement", got.Label, got.Replacements)
+	}
+	closedOnce(t, f.runner.panewireRunner, f.old.Label)
+	rows := auditRows(t, f.s, f.r, "review-result-lost")
+	if len(f.runner.spawns) != 2 || len(rows) != 1 || rows[0]["collect_error"] != lostPaneFinished {
+		t.Fatalf("spawns=%d lost=%v", len(f.runner.spawns), rows)
+	}
+}
+
+func TestReviewerFinishGraceGoneFlapKeepsFirstSight(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.pendingGrace(t, f.ctx)
+	finishedAt := f.c.t
+	f.hub.mu.Lock()
+	panes, agents := f.hub.agents["panes"], f.hub.agents["agents"]
+	f.hub.mu.Unlock()
+
+	f.c.t = finishedAt.Add(time.Second)
+	goneAt := f.c.t
+	hideFinishGracePane(f)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceGoneStamp(t, f, &goneAt)
+	checkFinishGraceRevisit(t, f, goneAt.Add(finishGrace))
+
+	f.c.t = goneAt.Add(time.Second)
+	f.hub.mu.Lock()
+	f.hub.agents["panes"], f.hub.agents["agents"] = panes, agents
+	f.hub.mu.Unlock()
+	f.pendingGrace(t, f.ctx)
+	hideFinishGracePane(f)
+	f.c.t = f.c.t.Add(time.Second)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceGoneStamp(t, f, &goneAt)
+	checkFinishGraceRevisit(t, f, goneAt.Add(finishGrace))
+
+	rows := auditRows(t, f.s, f.r, "reviewer-finish-grace")
+	if len(rows) != 2 || rows[0]["pane_gone"] != nil || rows[0]["until"] != finishedAt.Add(finishGrace).Format(time.RFC3339Nano) ||
+		rows[1]["pane_gone"] != true || rows[1]["until"] != goneAt.Add(finishGrace).Format(time.RFC3339Nano) {
+		t.Fatalf("finish grace audits=%v, want original and extension audits", rows)
+	}
+
+	f.hub.mu.Lock()
+	f.hub.agents["panes"], f.hub.agents["agents"] = panes, agents
+	f.hub.mu.Unlock()
+	setFinishGraceAgentStatus(t, f, "working")
+	f.pendingGrace(t, f.ctx)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt != nil {
+		t.Fatalf("running reviewer retained finished_seen_at=%v", got.FinishedSeenAt)
+	}
+	checkFinishGraceGoneStamp(t, f, nil)
+}
+
+func checkFinishGraceGoneStamp(t *testing.T, f finishGraceFixture, want *time.Time) {
+	t.Helper()
+	// Read the JSON field so the regression file also compiles on the base.
+	raw, err := os.ReadFile(f.s.reviewerJobPath(f.r.Name, 7, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved struct {
+		GoneSeenAt *time.Time `json:"gone_seen_at"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	got := saved.GoneSeenAt
+	if (got == nil) != (want == nil) || (got != nil && !got.Equal(*want)) {
+		t.Fatalf("gone_seen_at=%v, want %v", got, want)
+	}
+}
+
+func checkFinishGraceRevisit(t *testing.T, f finishGraceFixture, until time.Time) {
+	t.Helper()
+	if len(f.v.got) != 1 || f.v.got[0].pr != 7 || f.v.got[0].label != f.old.Label || !f.v.got[0].at.Equal(until.Add(revisitMargin)) {
+		t.Fatalf("revisits=%v, want %s + revisitMargin", f.v.got, until)
+	}
+}

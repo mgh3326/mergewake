@@ -870,34 +870,53 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 						cause = lostOverdue
 					}
 					firstFinished := finished && rj.FinishedSeenAt == nil
+					firstGone := finished && gone && rj.GoneSeenAt == nil
+					now := s.now()
 					if firstFinished {
-						now := s.now()
 						rj.FinishedSeenAt = &now
+					}
+					if firstGone {
+						rj.GoneSeenAt = &now
+						if err := x.saveReviewerJob(rj); err != nil {
+							return out, err
+						}
+					}
+					var until, goneGraceUntil time.Time
+					if finished {
+						until = rj.FinishedSeenAt.Add(finishGrace)
+						if rj.GoneSeenAt != nil && rj.GoneSeenAt.After(*rj.FinishedSeenAt) {
+							until = rj.GoneSeenAt.Add(finishGrace)
+							goneGraceUntil = until
+							if firstGone {
+								if err := s.audit(x.repo.Name, "reviewer-finish-grace", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until, "pane_gone": true}, false); err != nil {
+									return out, err
+								}
+							}
+						}
 					}
 					// A reviewer whose pane is idle or done may only have
 					// its output left to write. Give an already nudged
 					// reviewer its full wait even if its pane vanished.
 					if finished && (!gone || rj.NudgedAt != nil) {
-						if err := x.nudgeIdleReviewer(ctx, plan, rj, timeout, revisit); err != nil {
+						if err := x.nudgeIdleReviewer(ctx, plan, rj, timeout, goneGraceUntil, revisit); err != nil {
 							return out, err
 						}
 					}
-					if finished {
-						until := rj.FinishedSeenAt.Add(finishGrace)
-						if s.now().Before(until) {
+					if finished && s.now().Before(until) {
+						if !firstGone {
 							if err := x.saveReviewerJob(rj); err != nil {
 								return out, err
 							}
-							if firstFinished {
-								if err := s.audit(x.repo.Name, "reviewer-finish-grace", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until}, false); err != nil {
-									return out, err
-								}
-							}
-							if revisit != nil {
-								revisit(x.repo.Name, x.pr.Number, label, until.Add(revisitMargin))
-							}
-							return out, errPassPending
 						}
+						if firstFinished {
+							if err := s.audit(x.repo.Name, "reviewer-finish-grace", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until}, false); err != nil {
+								return out, err
+							}
+						}
+						if revisit != nil {
+							revisit(x.repo.Name, x.pr.Number, label, until.Add(revisitMargin))
+						}
+						return out, errPassPending
 					}
 					if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
 						return out, herr
@@ -1497,7 +1516,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		}
 		rj.Spawned = ""
 		// The replacement gets its own finish grace and nudge.
-		rj.NudgedAt, rj.FinishedSeenAt = nil, nil
+		rj.NudgedAt, rj.FinishedSeenAt, rj.GoneSeenAt = nil, nil, nil
 		if next.Host != "" || next.PaneID != "" {
 			rj.Spawned = fmt.Sprintf("OK pane=%s host=%s cwd=%s", next.PaneID, next.Host, next.Cwd)
 		}
@@ -2263,12 +2282,17 @@ const finishGrace = 90 * time.Second
 // It returns an error that holds the pass while the reviewer may still write,
 // and nil when there is no nudge wait left: the budget cannot hold a nudge, the
 // nudge was refused, or the nudged reviewer had its nudgeWait and wrote nothing.
-func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan, rj reviewerJob, timeout time.Duration, revisit Revisit) error {
+func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan, rj reviewerJob, timeout time.Duration, goneGraceUntil time.Time, revisit Revisit) error {
 	s, cfg, pr := x.s, x.s.Config.Review.Panewire, x.pr
 	now := s.now()
 	if rj.NudgedAt != nil {
 		due := rj.NudgedAt.Add(nudgeWait)
 		if now.Before(due) {
+			// A revisit can come before the nudge wait ends. Check the
+			// original nudge deadline again on that evaluation.
+			if now.Before(goneGraceUntil) {
+				due = goneGraceUntil
+			}
 			return x.awaitNudge(revisit, rj, due)
 		}
 		return nil
@@ -3065,9 +3089,9 @@ func (x *panewireExecutor) reviewerFinished(ctx context.Context, rec integration
 }
 
 func clearFinishedSeenAt(rj *reviewerJob, running bool) bool {
-	if !running || rj.FinishedSeenAt == nil {
+	if !running || (rj.FinishedSeenAt == nil && rj.GoneSeenAt == nil) {
 		return false
 	}
-	rj.FinishedSeenAt = nil
+	rj.FinishedSeenAt, rj.GoneSeenAt = nil, nil
 	return true
 }
