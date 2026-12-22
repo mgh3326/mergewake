@@ -266,7 +266,10 @@ func TestReviewerNotNudgedWhenOverdueOrGone(t *testing.T) {
 		s, _, r, runner, c, old, hub, n := nudgeSetup(t, "done")
 		hub.agents["panes"] = []any{}
 		hub.agents["agents"] = []any{}
-		pastFinishGrace(t, s, r, c)
+		if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
+			t.Fatal(err)
+		}
+		c.t = c.t.Add(finishGrace)
 		runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 		if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 			t.Fatal(err)
