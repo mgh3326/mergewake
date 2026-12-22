@@ -311,11 +311,11 @@ func (rp roundPlan) notes() string {
 	var b strings.Builder
 	switch {
 	case rp.empty:
-		fmt.Fprintf(&b, "REVIEW ROUND %d. No hunk changed since the last reviewed head %s (a base merge or rebase). The diff below is the whole PR, for reference only.\n", rp.round, short7(rp.base))
+		fmt.Fprintf(&b, "REVIEW ROUND %d. No hunk changed since the last reviewed head %s (a base merge or rebase). The `git diff` range at the top of this brief is the whole PR, for reference only.\n", rp.round, short7(rp.base))
 	case rp.base != "":
-		fmt.Fprintf(&b, "REVIEW ROUND %d (delta). The diff below is NOT the whole PR: it holds only the hunks changed since the last reviewed head %s. Review these changed lines and their impact paths (the callers, config and data they feed); this is not a fresh full review. Report a defect outside the shown hunks only when a changed line causes it, anchor it on that changed line and say so; do not hunt for anything else.\n", rp.round, short7(rp.base))
+		fmt.Fprintf(&b, "REVIEW ROUND %d (delta). The diff below is NOT the whole PR: it holds only the hunks changed since the last reviewed head %s. Review these changed lines and their impact paths (the callers, config and data they feed); this is not a fresh full review. Report a defect outside the shown hunks only when a changed line causes it, report it at its real path and line, and name the changed line that causes it in the body; do not hunt for anything else.\n", rp.round, short7(rp.base))
 	case rp.round > 1:
-		fmt.Fprintf(&b, "REVIEW ROUND %d. The diff below is the whole PR (the interdiff could not be built: %s).\n", rp.round, clip(rp.note, roundNoteLimit))
+		fmt.Fprintf(&b, "REVIEW ROUND %d. Review the whole PR, the `git diff` range at the top of this brief (the interdiff could not be built: %s).\n", rp.round, clip(rp.note, roundNoteLimit))
 	}
 	if rp.quiet {
 		if rp.empty {
