@@ -164,8 +164,7 @@ func TestLateResultCollectsFinishedPaneLoss(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	old := readReviewerJob(t, s, r, 1)
 	hub := budgetPane(t, s, runner, old, "done")
-	// The pane is gone, so the pass loses the reviewer at once instead of
-	// nudging it to write its output.
+	// The pane is gone, so it gets a finish grace without a nudge.
 	hub.mu.Lock()
 	hub.agents["panes"] = []any{}
 	hub.agents["agents"] = []any{}
@@ -175,7 +174,10 @@ func TestLateResultCollectsFinishedPaneLoss(t *testing.T) {
 	// has not finished; the first reviewer's pane is the one that vanished.
 	runner.exits = []int{runningReviewer}
 	pastBudget(g, c)
-	pastFinishGrace(t, s, r, c)
+	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(finishGrace)
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
