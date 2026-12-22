@@ -479,11 +479,124 @@ func TestUnreadablePreviousPatchFallsBackToTheWholeDiff(t *testing.T) {
 	if e := s.Review(context.Background(), r, 7, "openai", Options{}); e != nil {
 		t.Fatal(e)
 	}
-	if !strings.Contains(run.prompt, "git diff "+shaB+"..."+shaA) || !strings.Contains(run.prompt, "REVIEW ROUND 2. The diff below is the whole PR") {
+	if !strings.Contains(run.prompt, "git diff "+shaB+"..."+shaA) || !strings.Contains(run.prompt, "REVIEW ROUND 2. Review the whole PR, the `git diff` range at the top of this brief (the interdiff could not be built: ") {
 		t.Fatal(run.prompt)
 	}
 	if got := g.passes[g.pull.Head.SHA]; got[0].Round != 2 || got[0].Delta != "" {
 		t.Fatal(got)
+	}
+}
+
+// relistSentence is the outside-diff list's own licence to re-list a finding
+// that no changed line causes: it sits in that list only.
+const relistSentence = "The round scope and the review budget stated above do not limit this list: re-list an open finding whose defect still stands even when it is not new and no changed line causes it."
+
+// (a) A no-change round lists an open high outside-diff finding after its
+// budget line, and a re-listing of it is posted and keeps the hold open.
+func TestNoChangeRoundRelistsOpenOutsideFinding(t *testing.T) {
+	f := holdFinding("docs/x.md", 3, "high", "the stale claim about the config")
+	relist := `{"path":"docs/x.md","line":3,"body":"the stale claim about the config","severity":"high"}`
+	// Two prior heads make this round 2: the outside list is shown from round 2.
+	heads := []github.ReviewedHead{{SHA: shaC, Round: 1}, {SHA: shaB, Round: 2}}
+	s, rg, run, r := roundSetup(t, heads, patchOne, patchOne, fsjson(relist))
+	s.GH = &holdRoundGH{roundGH: rg, history: []github.ReviewedPass{outsidePass(shaC, "p-1", 1, 1, f)}}
+	if e := s.Review(context.Background(), r, 7, "openai", Options{}); e != nil {
+		t.Fatal(e)
+	}
+	budget := strings.Index(run.prompt, "REVIEW BUDGET: report only a new critical or high finding")
+	licence := strings.Index(run.prompt, relistSentence)
+	if budget < 0 || licence < 0 || licence < budget {
+		t.Fatalf("budget at %d, licence at %d:\n%s", budget, licence, run.prompt)
+	}
+	for _, want := range []string{"No hunk changed since the last reviewed head", "OUTSIDE-DIFF FINDINGS", "docs/x.md:3", "the stale claim about the config"} {
+		if !strings.Contains(run.prompt, want) {
+			t.Fatalf("missing %q in:\n%s", want, run.prompt)
+		}
+	}
+	if len(rg.posted) != 1 || len(rg.posted[0]) != 1 {
+		t.Fatalf("posted %+v", rg.posted)
+	}
+	got := rg.posted[0][0]
+	if got.Path != "docs/x.md" || got.Line != 3 || got.Severity != "high" || got.Anchor != github.AnchorOutside {
+		t.Fatalf("re-listed finding: %+v", got)
+	}
+	// The review body's marker is what the gate reads: one blocking outside
+	// finding keeps the hold open.
+	if n := github.OutsideBlockingCount(rg.posted[0]); n != 1 {
+		t.Fatalf("blocking outside count = %d, want 1", n)
+	}
+}
+
+// (b) A delta round asks for a defect outside the shown hunks at its real
+// path and line, never at a changed-line anchor.
+func TestDeltaRoundReportsAtItsRealPathAndLine(t *testing.T) {
+	s, _, run, r := roundSetup(t, priorHeads, patchOne, patchTwo, fsjson())
+	if e := s.Review(context.Background(), r, 7, "openai", Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(run.prompt, "REVIEW ROUND 2 (delta)") {
+		t.Fatal(run.prompt)
+	}
+	if !strings.Contains(run.prompt, "report it at its real path and line, and name the changed line that causes it in the body; do not hunt for anything else.") {
+		t.Fatalf("delta note lacks the real-path wording:\n%s", run.prompt)
+	}
+	if strings.Contains(run.prompt, "anchor it on that changed line") {
+		t.Fatal(run.prompt)
+	}
+}
+
+// (c) A no-change round and a whole-PR fallback round name the git diff range
+// and never refer to a diff below the brief.
+func TestNoChangeAndWholeDiffRoundsNameTheGitDiffRange(t *testing.T) {
+	// Each round carries a prior finding, so the PRIOR FINDINGS heading that
+	// once said "in the diff below" is in the prompt.
+	prior := thread("tool", 1, false,
+		say("review-bot", "<!-- mergewake-severity:medium -->\nThe old line is wrong"),
+		say("pr-author", "won't fix: intended"))
+	check := func(t *testing.T, run *roundRunner, want string) {
+		t.Helper()
+		for _, bad := range []string{"The diff below", "in the diff below"} {
+			if strings.Contains(run.prompt, bad) {
+				t.Fatalf("prompt still says %q:\n%s", bad, run.prompt)
+			}
+		}
+		if !strings.Contains(run.prompt, "PRIOR FINDINGS") || !strings.Contains(run.prompt, "in the diff under review") {
+			t.Fatalf("prior findings heading missing:\n%s", run.prompt)
+		}
+		if !strings.Contains(run.prompt, want) {
+			t.Fatalf("missing %q in:\n%s", want, run.prompt)
+		}
+	}
+	t.Run("no change", func(t *testing.T) {
+		s, g, run, r := roundSetup(t, []github.ReviewedHead{{SHA: shaB, Round: 3}}, patchTwo, patchTwo, fsjson())
+		g.feedback.Threads = []github.ReviewThread{prior}
+		if e := s.Review(context.Background(), r, 7, "openai", Options{}); e != nil {
+			t.Fatal(e)
+		}
+		check(t, run, "No hunk changed since the last reviewed head")
+		check(t, run, "git diff "+shaB+"..."+shaA)
+		check(t, run, "The `git diff` range at the top of this brief is the whole PR, for reference only.")
+	})
+	t.Run("whole PR fallback", func(t *testing.T) {
+		s, g, run, r := roundSetup(t, priorHeads, "", patchTwo, fsjson())
+		s.GH = badRangeGH{g}
+		g.feedback.Threads = []github.ReviewThread{prior}
+		if e := s.Review(context.Background(), r, 7, "openai", Options{}); e != nil {
+			t.Fatal(e)
+		}
+		check(t, run, "git diff "+shaB+"..."+shaA)
+		check(t, run, "REVIEW ROUND 2. Review the whole PR, the `git diff` range at the top of this brief (the interdiff could not be built: ")
+	})
+}
+
+// (d) A round with no open outside-diff finding omits the re-listing sentence.
+func TestRoundWithoutOpenOutsideFindingOmitsRelistSentence(t *testing.T) {
+	s, _, run, r := roundSetup(t, priorHeads, patchOne, patchTwo, fsjson())
+	if e := s.Review(context.Background(), r, 7, "openai", Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if strings.Contains(run.prompt, "OUTSIDE-DIFF FINDINGS") || strings.Contains(run.prompt, relistSentence) {
+		t.Fatal(run.prompt)
 	}
 }
 

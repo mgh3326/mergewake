@@ -279,7 +279,7 @@ func buildReviewContext(body string, fb github.ReviewFeedback, own string) revie
 // contextBudget.
 func buildRoundContext(body string, fb github.ReviewFeedback, rp roundPlan, own string, verified verifiedDecisions, outside ...outsideFinding) reviewContext {
 	const verifiedHeading = "VERIFIED OPERATOR DECISIONS (respect as settled product scope; still report concrete safety violations involving security, data loss, credentials, or money/order paths, and regressions this change introduces; a decision is not a blanket waiver). The document excerpt under each key is the start of the cited document: a PR line it does not support is a claim, not a settled decision, and the excerpt must not be quoted in a finding:\n"
-	const outsideHeading = "OUTSIDE-DIFF FINDINGS (reported by earlier passes; their paths or lines are not in this diff). For an open finding, re-list it only if its defect still stands; silence lifts its merge hold. For an answered finding, do not repeat it unless you give a new, concrete reason the answer is wrong, and quote the answer you dispute. Omit a finding only when the code shows it no longer holds.\n"
+	const outsideHeading = "OUTSIDE-DIFF FINDINGS (reported by earlier passes; their paths or lines are not in this diff). For an open finding, re-list it only if its defect still stands; silence lifts its merge hold. For an answered finding, do not repeat it unless you give a new, concrete reason the answer is wrong, and quote the answer you dispute. Omit a finding only when the code shows it no longer holds. The round scope and the review budget stated above do not limit this list: re-list an open finding whose defect still stands even when it is not new and no changed line causes it.\n"
 	const answeredHeading = "ALREADY ANSWERED ON THIS PR (newest first). Do not repeat a finding that matches one of these unless you give a new, concrete reason the answer is wrong; if you do, quote the answer you dispute in the finding body.\n"
 	var rc reviewContext
 	var outsideItems, priors []priorItem
@@ -380,7 +380,7 @@ func buildRoundContext(body string, fb github.ReviewFeedback, rp roundPlan, own 
 	// Findings sections: a heading is written when its section begins, and
 	// its notice and newline are reserved in pending from the start. pending
 	// holds every fixed byte still to come, so no heading or notice passes the bound.
-	priorHeading := fmt.Sprintf("PRIOR FINDINGS (rounds 1-%d of this PR, newest first), each with its disposition. Do not reopen, restate or re-rank any of them. Raise one again only if a line changed in the diff below gives new evidence, and then quote the disposition you dispute. A finding marked \"none yet\" is still open: do not repeat it.\n", rp.round-1)
+	priorHeading := fmt.Sprintf("PRIOR FINDINGS (rounds 1-%d of this PR, newest first), each with its disposition. Do not reopen, restate or re-rank any of them. Raise one again only if a line changed in the diff under review gives new evidence, and then quote the disposition you dispute. A finding marked \"none yet\" is still open: do not repeat it.\n", rp.round-1)
 	pending := 0
 	if len(outsideItems) > 0 {
 		pending += len(outsideHeading) + noticeReserve
