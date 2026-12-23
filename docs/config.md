@@ -87,7 +87,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | `enabled` | `false` | Gates the `reap` command and daemon role. |
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
-| `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; a worker stage the budget cuts resumes after its last candidate on the next pass. Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
+| `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on an equal share of the time the stage has left, so a host it cuts resumes after its last judged candidate on the next pass and never takes another host's time (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
 | Reap pass log fields | — | The daemon emits one `repository reap completed`, `repository reap failed` or `repository reap stopped on budget` JSON line per repository. `repo` identifies the repository; `total_ms` is wall time; `git_ms`, `github_ms`, `hosts_ms`, `panewire_ms` and `hk_ms` are accumulated call times; matching `*_calls` fields count calls. GitHub time is HTTP request time, `git_ms` is local git command time, `panewire_ms` counts Panewire CLI calls, `hosts_ms` counts SSH/host commands and remote hub operations, and `hk_ms` counts task/job lookup calls. A failure line includes `error`; a budget line has one `left` field identifying either the next stage or the bounded in-flight operation, and includes `error` when independent failures occurred. |
 | `scan_after` | `720h` | Merged-PR listing window: only PRs merged within this span are discovered each pass. Older work still arrives via prior `reap.jsonl` rows. |
 | `legacy_every` | `24h` | How often the daemon's reap role runs the legacy sweep for a repo; `0` or `off` disables it. The last attempt per repo is kept in the state dir, so a restart inside the interval waits. |
@@ -346,6 +346,26 @@ removal never falls back to ssh or local commands: a `wk/` checkout a pane
 already named stays, with one `hub-required` row. The main checkout and
 `mwr-*` reviewer checkouts are never candidates.
 
+Hosts are handled one at a time, in `worktree_drain` order: the pass lists a
+host, judges its candidates and moves to the next. Each host's share of the repo
+budget is the time the stage has left divided by the hosts left to list, so time
+a host does not use passes to the later ones and a slow host never uses another's
+share; with no budget there is no share. Listing may use at most half of a
+host's share. A listing cut there is partial: the rows read by then are judged
+by the same rules and the rest wait for a later pass, and the cut counts as a
+share cut, not a failure of the host. The closed and open PR inventories are
+read once per pass, when the first host with a candidate is reached, on the
+stage's deadline rather than that host's share; if a read fails, no candidate is
+judged.
+
+The resume cursor is kept per host in the repository's state. A host cut while
+its candidates are judged resumes at the one it stopped before and wraps round;
+a host judged through, a partly listed one included, clears its entry; a host
+that was skipped or not reached, or whose listing failed (or was cut before any
+row), keeps it. Every host the pass reaches prints one `worker-worktrees` line
+with `listed` (the `worktree.list` rows read), `candidates`, `removed`, `kept`
+and, when the listing was cut, `listing: "partial"`.
+
 A candidate goes when its work is on GitHub:
 
 - A merged PR's worktree goes once the watch verdict for its merge commit on
@@ -375,6 +395,10 @@ refused stays and gets one `remove-worktree` row with its precise reason —
 `unpushed`, `dirty`, `pane-in-use`, `locked`, `ignored-files:<count>-<hash>`, a
 guarded-removal refusal, or a rule keeping it (`watch-pending`,
 `recovery-open`, `reverted`, `job-active:<state>`, `job-conflict`, `open-pr`).
+A watch-verdict or ancestry read that fails never becomes `watch-pending` or
+`unpushed`: the row's reason is `verdict-unread` or `ancestry-unread`. When the
+budget cuts such a read there is no row, and the host's cursor stays at that
+candidate.
 A checkout whose only extra file is a disposable entry stays `skipped | dirty`
 until the node accepts `reap.disposable` (see the `disposable` key above). The
 row's `source` is `worktree-list` for a candidate only the listing reached.
