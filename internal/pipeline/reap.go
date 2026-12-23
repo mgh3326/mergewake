@@ -1101,8 +1101,9 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		// appends too: its reason can stay identical for days while the
 		// sweep stays blocked, and the day gate already limits it to one a
 		// day (hk 4792). A clone's stale-only skip is the same kind of day
-		// row (hk 7123).
-		repeat := h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v) && !inconclusiveCloneRow(v) && !(v.Action == "archive-job" && (v.Result == "error" || v.Result == "archived" || v.Result == "archived-retained"))
+		// row (hk 7123). An acting prune row always appends too: a path that
+		// is registered, deleted and pruned again is a new prune (reap_prune.go).
+		repeat := h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v) && !inconclusiveCloneRow(v) && !pruneActingRow(v) && !(v.Action == "archive-job" && (v.Result == "error" || v.Result == "archived" || v.Result == "archived-retained"))
 		h.lastRow[reapRowKey(v)] = reapRowSig(v)
 		return s.reapNote(v, o.DryRun || repeat)
 	}
