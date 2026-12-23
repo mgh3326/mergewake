@@ -7,13 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/reap"
 )
 
@@ -155,8 +155,7 @@ func TestRemoveKeepsSourceWhenSecondComparisonCannotRead(t *testing.T) {
 		{"oversized hashes", 1, hashing("large.bin")},
 		{"copied file hashes", 1, hashing("brief.md")},
 		{"listing", 1, reading(listScript)},
-		{"metadata before the comparison", 1, reading(stateScript)},
-		{"metadata before the delete", 2, reading(stateScript)},
+		{"last listing", 2, reading(listScript)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := setup(t)
@@ -228,15 +227,15 @@ func TestRemoveAsksBeforeRemoveAgainAfterComparing(t *testing.T) {
 	}
 }
 
-// A write after a file was compared keeps size and mtime here, so only the
-// metadata reading directly before the delete can see it.
+// A write after a file was hashed is seen by the last listing when it changes
+// the size or mtime.
 func TestRemoveKeepsSourceWrittenAfterItsComparison(t *testing.T) {
-	for _, when := range []string{"during the comparison", "during the second BeforeRemove"} {
+	for _, when := range []string{"after the hashes", "during the second BeforeRemove"} {
 		t.Run(when, func(t *testing.T) {
 			e := setup(t)
 			a, p, dir := recheckPlan(t, e, false)
 			data := filepath.Join(dir, "data.bin")
-			change := func() { rewriteSameMetadata(t, data, "DATA\n") }
+			change := func() { write(t, data, "data\nmore\n") }
 			// The hashes of the copied files are the last read of the comparison.
 			runner := &afterSourceRead{Runner: e.run, match: hashing("data.bin"), hook: change}
 			a.Runner = runner
@@ -244,7 +243,7 @@ func TestRemoveKeepsSourceWrittenAfterItsComparison(t *testing.T) {
 			a.BeforeRemove = func(context.Context) error {
 				asked++
 				switch {
-				case asked == 1 && when == "during the comparison":
+				case asked == 1 && when == "after the hashes":
 					runner.armed = true
 				case asked == 2 && when == "during the second BeforeRemove":
 					change()
@@ -256,7 +255,7 @@ func TestRemoveKeepsSourceWrittenAfterItsComparison(t *testing.T) {
 			if !errors.As(err, &s) || s.Reason != "job-changed" || res == nil || res.Deleted {
 				t.Fatalf("res=%+v err=%v", res, err)
 			}
-			if got, err := os.ReadFile(data); err != nil || string(got) != "DATA\n" {
+			if got, err := os.ReadFile(data); err != nil || string(got) != "data\nmore\n" {
 				t.Fatalf("changed file lost: %q %v", got, err)
 			}
 		})
@@ -417,38 +416,9 @@ func TestRemoveDoesNotOpenFileReplacedByPipe(t *testing.T) {
 	}
 }
 
-// capStateOutput fails the metadata reading as the production runner does when
-// a command prints more than its limit, here a small one.
-type capStateOutput struct{ reap.Runner }
-
-func (r capStateOutput) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
-	out, err := r.Runner.Run(ctx, name, args, input, dir)
-	if err == nil && name == "sh" && len(args) > 1 && args[1] == stateScript && len(out) > 1024 {
-		return nil, integrations.ErrOutputLimit
-	}
-	return out, err
-}
-
-func TestRemoveMetadataReadingDoesNotGrowWithTheJob(t *testing.T) {
-	e := setup(t)
-	a, p, dir := recheckPlan(t, e, false)
-	for i := range 100 {
-		write(t, filepath.Join(dir, ".gocache", fmt.Sprintf("entry-%03d", i)), "cached\n")
-	}
-	p, err := a.Plan(context.Background(), p.host, p.Job)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.Runner = capStateOutput{e.run}
-	res, err := a.Apply(context.Background(), p, time.Now())
-	if err != nil || res == nil || !res.Deleted {
-		t.Fatalf("res=%+v err=%v", res, err)
-	}
-}
-
-// A metadata reading that could not stat every entry is an error, not a digest
-// of the rest.
-func TestStateScriptFailsOnPartialReading(t *testing.T) {
+// A stat that fails on a checkout that is there fails the probe, also through
+// xargs: a partial reading must not look like an identity.
+func TestCheckoutRootsScriptFailsOnPartialReading(t *testing.T) {
 	realStat, err := exec.LookPath("stat")
 	if err != nil {
 		t.Skip("stat not available")
@@ -461,13 +431,146 @@ func TestStateScriptFailsOnPartialReading(t *testing.T) {
 	t.Setenv("ARCHIVE_TEST_REAL_STAT", realStat)
 	t.Setenv("ARCHIVE_TEST_VANISH", "")
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "bad.txt"), "bad\n")
-	t.Setenv("ARCHIVE_TEST_FAIL", "")
-	if out, err := exec.Command("sh", "-c", stateScript, "sh", dir).Output(); err != nil || len(strings.Fields(string(out))) != 2 {
-		t.Fatalf("digest = %q, %v", out, err)
+	write(t, filepath.Join(dir, "wt", ".git", "HEAD"), "ref: refs/heads/main\n")
+	probe := func() ([]byte, error) {
+		cmd := exec.Command("sh", "-c", checkoutRootsScript, "sh", dir)
+		cmd.Stdin = strings.NewReader(listInput([]string{"wt"}))
+		return cmd.Output()
 	}
-	t.Setenv("ARCHIVE_TEST_FAIL", "./bad.txt")
-	if out, err := exec.Command("sh", "-c", stateScript, "sh", dir).Output(); err == nil {
-		t.Fatalf("partial reading gave a digest: %q", out)
+	t.Setenv("ARCHIVE_TEST_FAIL", "")
+	if out, err := probe(); err != nil || strings.Count(string(out), "\n") != 2 {
+		t.Fatalf("probe = %q, %v", out, err)
+	}
+	t.Setenv("ARCHIVE_TEST_FAIL", "./wt/.git")
+	if out, err := probe(); err == nil {
+		t.Fatalf("partial reading gave an identity: %q", out)
+	}
+}
+
+// checkoutJob plans a finished job holding one checkout at wt.
+func checkoutJob(t *testing.T, e env) (*Archiver, *Plan, string) {
+	t.Helper()
+	dir := filepath.Join(e.jobs, "wk-recheck-marker")
+	wt := filepath.Join(dir, "wt")
+	write(t, filepath.Join(wt, ".git", "HEAD"), "ref: refs/heads/main\n")
+	write(t, filepath.Join(dir, "brief.md"), "# brief\n")
+	write(t, filepath.Join(dir, "events", "00001-job.task_link.json"), `{"payload":{"task_id":2402}}`)
+	finishJob(t, dir)
+	a := archiver(e, "")
+	p, err := a.Plan(context.Background(), reap.Host{Name: "h1", Jobs: e.jobs}, "wk-recheck-marker")
+	if err != nil || len(p.checkouts) != 1 {
+		t.Fatalf("plan=%+v err=%v", p, err)
+	}
+	return a, p, wt
+}
+
+// The directory stays the same, so only its .git says that it is no longer the
+// checkout that was left out of the archive.
+func TestRemoveKeepsSourceWhenCheckoutMarkerChanges(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, marker string){
+		"gone": func(t *testing.T, marker string) {
+			if err := os.RemoveAll(marker); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"replaced": func(t *testing.T, marker string) {
+			// Moved away, not removed: the old inode stays taken.
+			if err := os.Rename(marker, filepath.Join(t.TempDir(), "old-git")); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(marker, "HEAD"), "ref: refs/heads/main\n")
+		},
+		"a file in its place": func(t *testing.T, marker string) {
+			if err := os.RemoveAll(marker); err != nil {
+				t.Fatal(err)
+			}
+			write(t, marker, "gitdir: elsewhere\n")
+		},
+	} {
+		for _, during := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s during call %d", name, during), func(t *testing.T) {
+				e := setup(t)
+				a, p, wt := checkoutJob(t, e)
+				output := filepath.Join(wt, "output.txt")
+				asked := 0
+				a.BeforeRemove = func(context.Context) error {
+					if asked++; asked == during {
+						change(t, filepath.Join(wt, ".git"))
+						write(t, output, "output\n")
+					}
+					return nil
+				}
+				res, err := a.Apply(context.Background(), p, time.Now())
+				var s *Skip
+				if !errors.As(err, &s) || s.Reason != "job-changed" || res == nil || res.Deleted {
+					t.Fatalf("res=%+v err=%v", res, err)
+				}
+				if got, err := os.ReadFile(output); err != nil || string(got) != "output\n" {
+					t.Fatalf("new output lost: %q %v", got, err)
+				}
+			})
+		}
+	}
+}
+
+// A checkout probe that cannot read, in the comparison or in the last check,
+// keeps the job.
+func TestRemoveKeepsSourceWhenCheckoutProbeCannotRead(t *testing.T) {
+	for name, after := range map[string]int{"in the comparison": 1, "in the last check": 2} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			a, p, wt := checkoutJob(t, e)
+			failed := errors.New("injected read failure")
+			runner := &failSourceRead{Runner: e.run, match: func(script, _ string) bool { return script == checkoutRootsScript }, err: failed}
+			a.Runner = runner
+			asked := 0
+			a.BeforeRemove = func(context.Context) error {
+				asked++
+				runner.armed = asked >= after
+				return nil
+			}
+			res, err := a.Apply(context.Background(), p, time.Now())
+			if !errors.Is(err, failed) || res == nil || res.Deleted {
+				t.Fatalf("res=%+v err=%v", res, err)
+			}
+			if _, err := os.Stat(wt); err != nil {
+				t.Fatalf("job dir lost: %v", err)
+			}
+		})
+	}
+}
+
+// The checkout paths of one job can be longer together than one argument of a
+// command may be (128 KiB on Linux), which is what a remote command line is.
+func TestCheckoutPathsLongerThanOneArgument(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the one-argument limit is Linux's; macOS cannot create paths this long")
+	}
+	e := setup(t)
+	dir := filepath.Join(e.jobs, "wk-long-checkouts")
+	deep := dir
+	for range 14 {
+		deep = filepath.Join(deep, strings.Repeat("d", 250))
+	}
+	total := 0
+	for i := range 40 {
+		wt := filepath.Join(deep, fmt.Sprintf("wt%02d", i))
+		write(t, filepath.Join(wt, ".git", "HEAD"), "ref: refs/heads/main\n")
+		total += len(wt) - len(dir)
+	}
+	if total <= 128<<10 {
+		t.Fatalf("checkout paths are only %d bytes", total)
+	}
+	write(t, filepath.Join(dir, "brief.md"), "# brief\n")
+	write(t, filepath.Join(dir, "events", "00001-job.task_link.json"), `{"payload":{"task_id":2402}}`)
+	finishJob(t, dir)
+	a := archiver(e, "")
+	p, err := a.Plan(context.Background(), reap.Host{Name: "h1", SSH: "far", Jobs: e.jobs}, "wk-long-checkouts")
+	if err != nil || len(p.checkouts) != 40 {
+		t.Fatalf("plan err=%v", err)
+	}
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if err != nil || res == nil || !res.Deleted {
+		t.Fatalf("apply err=%v", err)
 	}
 }

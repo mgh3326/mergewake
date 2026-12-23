@@ -1791,47 +1791,45 @@ func (a *Archiver) instance(ctx context.Context, ssh, dir string) (string, error
 	return fmt.Sprintf("%d:%d", ino, birth), nil
 }
 
-// checkoutRootsScript prints the inode and birth time of each checkout and of
-// its .git, or "gone" for one that is not there.
+// checkoutRootsScript prints the inode, birth time and mode (which holds the
+// type) of each checkout and of its .git, or "gone" for one that is not there.
+// The checkouts come NUL-separated on stdin: as arguments they would reach ssh
+// as one command line, which has a length limit.
 const checkoutRootsScript = `cd "$1" || exit 1
-shift
 if stat -c %Y . >/dev/null 2>&1; then
-	flag=-c format='%i %.9W %n'
+	flag=-c format='%i %.9W %f %n'
 else
-	flag=-f format='%i %B %N'
+	flag=-f format='%i %B %p %N'
 fi
+xargs -0 sh -c '
+flag=$1 format=$2
+shift 2
 for c do
 	for e in "$c" "$c/.git"; do
 		stat "$flag" "$format" "$e" 2>/dev/null && continue
 		if [ -e "$e" ] || [ -L "$e" ]; then exit 1; fi
-		printf 'gone %s\n' "$e"
+		printf "gone %s\n" "$e"
 	done
-done`
+done' sh "$flag" "$format"`
 
-// checkoutRoots identifies the checkout directories of a job: everything inside
-// one is left out of the archive, so it must still be the same directory when
-// the job is deleted.
+// checkoutRoots identifies the checkout directories of a job and their .git:
+// everything inside a checkout is left out of the archive, so it must still be
+// the same checkout when the job is deleted.
 func (a *Archiver) checkoutRoots(ctx context.Context, ssh, dir string, checkouts []string) (string, error) {
 	if len(checkouts) == 0 {
 		return "", nil
 	}
-	argv := []string{"sh", "-c", checkoutRootsScript, "sh", dir}
-	for _, checkout := range checkouts {
-		argv = append(argv, "./"+checkout)
-	}
-	b, err := a.on(ctx, ssh, "", argv...)
+	b, err := a.on(ctx, ssh, listInput(checkouts), "sh", "-c", checkoutRootsScript, "sh", dir)
 	if err != nil {
 		return "", fmt.Errorf("stat checkouts %s: %w", dir, err)
 	}
 	return string(b), nil
 }
 
-// sourceUnchanged compares the job dir with what m archived: the listing outside
-// checkouts and the checkout directories against the plan, then the content of the oversized files and of
-// every file copied to Drive. The listing comes first so that a path that is no
-// longer a regular file (a pipe would block its reader) is not opened. A
-// difference is *Skip{"job-changed"}.
-func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) error {
+// outsideUnchanged compares what needs no content read with the plan: the
+// listing outside checkouts, then the checkouts themselves. A difference is
+// *Skip{"job-changed"}.
+func (a *Archiver) outsideUnchanged(ctx context.Context, p *Plan) error {
 	again, err := a.list(ctx, p.host, p.Dir)
 	if err != nil {
 		return err
@@ -1845,6 +1843,17 @@ func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) er
 	}
 	if roots != p.checkoutRoots {
 		return &Skip{"job-changed"}
+	}
+	return nil
+}
+
+// sourceUnchanged is outsideUnchanged followed by the content of the oversized
+// files and of every file copied to Drive, compared with what m archived. The
+// listing comes first so that a path that is no longer a regular file (a pipe
+// would block its reader) is not opened.
+func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) error {
+	if err := a.outsideUnchanged(ctx, p); err != nil {
+		return err
 	}
 	if len(p.Oversized) > 0 {
 		current, err := a.hashes(ctx, p.host.SSH, p.Dir, filePaths(p.Oversized))
@@ -1875,54 +1884,11 @@ func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) er
 	return nil
 }
 
-// stateScript prints one digest of the metadata of a job dir's entries, so its
-// output does not grow with the job. ctime moves on every write, also one that
-// keeps size and mtime. The arguments after the dir are the checkouts as find
-// -path patterns: a directory there is not descended into and counts as its
-// inode and birth time, so another directory or a file in its place shows.
-const stateScript = `cd "$1" || exit 1
-shift
-if stat -c %Y . >/dev/null 2>&1; then
-	flag=-c root='%i %.9W %f %n' entry='%i %f %s %.9Y %.9Z %n'
-else
-	flag=-f root='%i %B %p %N' entry='%i %p %z %.9Fm %.9Fc %N'
-fi
-n=$#
-for c do set -- "$@" -path "$c" -type d -prune -exec stat "$flag" "$root" {} + -o; done
-shift "$n"
-out=$(find . "$@" ! -type d -exec stat "$flag" "$entry" {} +) || exit 1
-sorted=$(printf '%s\n' "$out" | LC_ALL=C sort) || exit 1
-if command -v sha256sum >/dev/null 2>&1; then
-	printf '%s\n' "$sorted" | sha256sum
-else
-	printf '%s\n' "$sorted" | shasum -a 256
-fi`
-
-// findLiteral makes a path match only itself as a find -path pattern.
-var findLiteral = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
-
-// sourceState reads a digest of the job's metadata with one host command and no
-// content. Two equal readings mean that no entry outside checkouts was written,
-// added or removed between them and that each checkout is the same directory.
-func (a *Archiver) sourceState(ctx context.Context, p *Plan) (string, error) {
-	argv := []string{"sh", "-c", stateScript, "sh", p.Dir}
-	for _, checkout := range p.checkouts {
-		argv = append(argv, "./"+findLiteral.Replace(checkout))
-	}
-	b, err := a.on(ctx, p.host.SSH, "", argv...)
-	if err != nil {
-		return "", fmt.Errorf("stat %s: %w", p.Dir, err)
-	}
-	state := strings.TrimSpace(string(b))
-	if state == "" {
-		return "", fmt.Errorf("stat %s: no digest", p.Dir)
-	}
-	return state, nil
-}
-
 // remove deletes the job dir only when it still matches what was archived and
 // BeforeRemove still allows it: a file written after the plan was never
-// archived.
+// archived. The last check reads no content, so a write between it and the rm,
+// or one after a file was hashed that keeps its size and mtime, is not seen,
+// and neither is a pane opened after the last BeforeRemove.
 func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest) (*Result, error) {
 	if _, err := a.jobDir(ctx, p.host.SSH, p.Dir); err != nil {
 		return res, err
@@ -1967,11 +1933,8 @@ func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest
 	// BeforeRemove takes time (it can read every running session of the host)
 	// and the job can change meanwhile, so compare the content again. That
 	// takes time too, in which a pane can open in the job: ask once more, and
-	// leave only a metadata reading between that answer and the delete.
-	compared, err := a.sourceState(ctx, p)
-	if err != nil {
-		return res, err
-	}
+	// leave only the comparison without content between that answer and the
+	// delete.
 	if err := a.sourceUnchanged(ctx, p, m); err != nil {
 		return res, err
 	}
@@ -1980,12 +1943,8 @@ func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest
 			return res, err
 		}
 	}
-	current, err := a.sourceState(ctx, p)
-	if err != nil {
+	if err := a.outsideUnchanged(ctx, p); err != nil {
 		return res, err
-	}
-	if current != compared {
-		return res, &Skip{"job-changed"}
 	}
 	if _, err := a.on(ctx, p.host.SSH, "", "sh", "-c", `
 rm -rf "$1" || {

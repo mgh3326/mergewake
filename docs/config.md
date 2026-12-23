@@ -688,8 +688,8 @@ whose directory contains a pane's cwd, in any running herdr session on that
 host. An unreadable session list, no running sessions, or an unreadable agent,
 pane, or tab list in any running session skips the whole host at the host's
 first scan; at a later re-read it keeps only that job. Before the delete the
-sessions are read, the job folder is compared with the plan again, and the
-sessions are read once more; a job written to since that comparison is kept.
+sessions are read, the job folder is compared with the plan again, the sessions
+are read once more, and the file listing and checkouts are compared a last time.
 Without `--apply` it only plans. Rows go to `<state_dir>/archive-jobs.jsonl`
 unless `--dry-run`. It needs no GitHub token.
 When `max_jobs_per_run` is positive, the oldest eligible jobs are processed up
