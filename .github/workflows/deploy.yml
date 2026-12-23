@@ -47,11 +47,12 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     # GitHub often leaves arm64 macOS jobs without a runner and cancels them, which fails deploy-ok (hk 10223).
     runs-on: ${{ (github.event_name == 'workflow_run' && vars.PANEWIRE_POST_MAC_RUNNER) || 'macos-26-intel' }}
-    # internal/pipeline has its own runner: next to the other packages it took 571 s on an Intel runner, and go test stops a package at 600 s.
+    # internal/pipeline runs in three shards: on one Intel runner its tests pass
+    # the 600 s at which go test stops a package. Each listed test is in one shard.
     strategy:
       fail-fast: false
       matrix:
-        part: [pipeline, rest]
+        part: [pipeline-0, pipeline-1, pipeline-2, rest]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -75,16 +76,23 @@ jobs:
           fi
           listed=$(go list "${packages[@]}")
           pipeline="$(go list -m)/internal/pipeline"
-          if [ "$PART" = pipeline ]; then
-            selected=$(grep -x -F "$pipeline" <<< "$listed" || true)
-          else
+          if [ "$PART" = rest ]; then
             selected=$(grep -v -x -F "$pipeline" <<< "$listed" || true)
+          else
+            selected=$(grep -x -F "$pipeline" <<< "$listed" || true)
           fi
           if [ -z "$selected" ]; then
             echo "no package of this part was asked for"
             exit 0
           fi
-          xargs go test <<< "$selected"
+          if [ "$PART" = rest ]; then
+            xargs go test <<< "$selected"
+            exit 0
+          fi
+          tests=$(go test -list . "$pipeline")
+          names=$(awk -v shard="${PART#pipeline-}" '/^(Test|Example|Fuzz)/ && n++ % 3 == shard { printf "%s%s", sep, $1; sep = "|" }' <<< "$tests")
+          [ -n "$names" ]
+          go test -run "^($names)$" "$pipeline"
   release-build:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ${{ (github.event_name == 'workflow_run' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
