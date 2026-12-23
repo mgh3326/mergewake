@@ -134,6 +134,33 @@ func TestWorkerWorktreeDiscoveryNeedsNoPaneReceiptOrJob(t *testing.T) {
 	}
 }
 
+// The worker stage's listing asks the node for no status: every worktree.list
+// page of the worker clone carries status false, and the stage still removes
+// the worktree it finds through such a page.
+func TestWorkerListAsksForNoStatus(t *testing.T) {
+	s, hub, _ := workerFixture(t, workerPR(40, true, "abc123"))
+	jobState(s, "job", "completed")
+	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var pages int
+	for _, l := range hub.ops("worktree.list") {
+		if l["common"] != workerCommon {
+			continue
+		}
+		pages++
+		if st, ok := l["status"]; !ok || st != false {
+			t.Fatalf("worker clone page args %#v: want status false", l)
+		}
+	}
+	if pages == 0 {
+		t.Fatalf("no worktree.list of %s", workerCommon)
+	}
+	if removes := hub.ops("worktree.remove"); len(removes) != 1 || removes[0]["cwd"] != workerCwd {
+		t.Fatalf("removes: %#v", removes)
+	}
+}
+
 // A host with no node mapping never falls back to ssh or local commands: its
 // checkouts stay and one row names the refusal.
 func TestWorkerWorktreeNonHubHostIsRefused(t *testing.T) {

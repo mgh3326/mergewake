@@ -94,6 +94,11 @@ func TestLegacyListEnumeratesEveryPage(t *testing.T) {
 	if len(lists) != 2 || lists[0]["common"] != listCommon || lists[0]["cursor"] != nil || lists[1]["cursor"] != "2" {
 		t.Fatalf("worktree.list calls: %v", lists)
 	}
+	for _, l := range lists {
+		if _, has := l["status"]; has {
+			t.Fatalf("legacy listing asked for status: %v", l)
+		}
+	}
 	a := rowFor(t, s, "/a.wt")
 	wantRow(t, a, "would-remove", legacyGuardNote)
 	if a["pr"] != float64(40) || a["branch"] != "feat/a" {

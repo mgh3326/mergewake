@@ -478,6 +478,44 @@ func (h HubHost) inspect(ctx context.Context, cwd string, evidence map[string]st
 // read-only worktree.list). The node picks the page size; an empty cursor is
 // the first page.
 func (h HubHost) WorktreeList(ctx context.Context, common, cursor string) (WorktreePage, error) {
+	return h.worktreePage(ctx, common, cursor, true)
+}
+
+// statusNotRead is the Status.Error of a row from a status-free page: the row's
+// status was never read, so it must not read as clean.
+const statusNotRead = "status not read: listed without status"
+
+// WorktreeListWithoutStatus reads the same page as WorktreeList with
+// `status: false`, so the node skips its per-row git probes. Its rows carry no
+// status: each Status.Error is statusNotRead, so Clean is false. A node or hub
+// that does not know the argument (invalid_args or invalid_request, detail not
+// common_dir_missing) gets the same page once more with the plain call, and
+// that answer is returned as it is, rows and error included. Any other error,
+// and common_dir_missing, is returned at once.
+func (h HubHost) WorktreeListWithoutStatus(ctx context.Context, common, cursor string) (WorktreePage, error) {
+	page, err := h.worktreePage(ctx, common, cursor, false)
+	switch {
+	case err == nil:
+		for i := range page.Worktrees {
+			page.Worktrees[i].Status.Error = statusNotRead
+		}
+		return page, nil
+	case UnsupportedArg(err) && !commonDirMissing(err) && ctx.Err() == nil:
+		return h.WorktreeList(ctx, common, cursor)
+	}
+	return WorktreePage{}, err
+}
+
+// commonDirMissing matches the node's invalid_args answer for a clone that is not
+// on that node: the detail a hub that supports it adds.
+func commonDirMissing(err error) bool {
+	var h *hubError
+	return errors.As(err, &h) && strings.TrimSpace(h.Detail) == "common_dir_missing"
+}
+
+// worktreePage is one worktree.list page; status false asks the node to skip
+// the status probes and is left out of the request otherwise.
+func (h HubHost) worktreePage(ctx context.Context, common, cursor string, status bool) (WorktreePage, error) {
 	var v struct {
 		Worktrees []struct {
 			Path     string `json:"path"`
@@ -497,6 +535,9 @@ func (h HubHost) WorktreeList(ctx context.Context, common, cursor string) (Workt
 	args := map[string]any{"common": common}
 	if cursor != "" {
 		args["cursor"] = cursor
+	}
+	if !status {
+		args["status"] = false
 	}
 	if err := h.Hub.Command(ctx, h.Machine, "worktree.list", args, &v); err != nil {
 		return WorktreePage{}, unreachableNode(h.Machine, err)

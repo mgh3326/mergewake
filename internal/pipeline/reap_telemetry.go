@@ -423,6 +423,12 @@ func (o timedHubOps) WorktreeList(ctx context.Context, common, cursor string) (r
 	o.measure("worktree-list", st)
 	return v, budgetCut(ctx, e, "worktree list")
 }
+func (o timedHubOps) WorktreeListWithoutStatus(ctx context.Context, common, cursor string) (reap.WorktreePage, error) {
+	st := time.Now()
+	v, e := o.Ops.(reap.StatusFreeLister).WorktreeListWithoutStatus(ctx, common, cursor)
+	o.measure("worktree-list", st)
+	return v, budgetCut(ctx, e, "worktree list")
+}
 func (o timedHubOps) WorktreeRemove(ctx context.Context, cwd, head, base string, regenerable []string, detached bool) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
 	mutationCtx, cancel := reap.MutationContext(ctx)
