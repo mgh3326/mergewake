@@ -26,9 +26,53 @@ func (s *Service) archiver() *archive.Archiver {
 	return &archive.Archiver{Runner: s.Runner, DriveDir: a.DriveDir, SSH: a.ArchiveHost, Exclude: a.Exclude, CachePaths: a.CachePaths, TextMax: a.TextMaxBytes, DriveMaxFileBytes: a.DriveMaxFileBytes, DriveReadTimeout: driveRead}
 }
 
-func (s *Service) refreshArchivePane(ctx context.Context, hs *reapHost, root, job string) error {
-	if err := refreshPaneLists(ctx, hs); err != nil {
-		return fmt.Errorf("refresh pane read: %w", err)
+func (hs *reapHost) refreshArchiveUsage(ctx context.Context) error {
+	if hs.viaHub {
+		return refreshPaneLists(ctx, hs)
+	}
+	usage, err := hs.exec.ArchiveUsage(ctx)
+	if err != nil {
+		return err
+	}
+	hs.archiveUsage = usage
+	return nil
+}
+
+func (hs *reapHost) archiveInUse(root, job string) bool {
+	dir := filepath.Clean(filepath.Join(root, job))
+	if hs.viaHub {
+		return liveName(hs, job) || hs.paneInUse(dir)
+	}
+	for _, name := range hs.archiveUsage.Names {
+		if name == job {
+			return true
+		}
+	}
+	for _, cwd := range hs.archiveUsage.Cwds {
+		clean := filepath.Clean(cwd)
+		if clean == dir || strings.HasPrefix(clean, dir+string(filepath.Separator)) {
+			return true
+		}
+		if tree := hs.trees[cwd]; tree != nil && filepath.Clean(tree.Path) == dir {
+			return true
+		}
+	}
+	return false
+}
+
+// checkArchiveRemoval refreshes usage after publish, at the source delete boundary.
+func (hs *reapHost) checkArchiveRemoval(ctx context.Context, root, job string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := hs.refreshArchiveUsage(ctx); err != nil {
+		return fmt.Errorf("refresh: pane read: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if hs.archiveInUse(root, job) {
+		return &archive.Skip{Reason: "pane-live"}
 	}
 	return nil
 }
@@ -65,25 +109,6 @@ func liveName(hs *reapHost, job string) bool {
 	return false
 }
 
-// archiveRechecked is archiveJob for a job dir the pass has decided to archive.
-// An acting pass first re-reads the host's panes: the scan the decision read may
-// predate this repository's turn in the pass, and a shell opened in the dir
-// since then must still hold it.
-func (s *Service) archiveRechecked(ctx context.Context, hs *reapHost, root, job string, acting bool, rec *reapReceipt) {
-	if acting {
-		if e := refreshPaneLists(ctx, hs); e != nil {
-			rec.Result, rec.Reason = "error", "refresh: pane read: "+e.Error()
-			return
-		}
-		if liveName(hs, job) || hs.paneInUse(filepath.Join(root, job)) {
-			rec.Result, rec.Reason = "skipped", "pane-live"
-			return
-		}
-	}
-	s.archiveJob(ctx, hs.host, job, acting, rec)
-}
-
-// archiveJob plans one job, prints the plan, and applies it when acting.
 // viaHub reports a remote host reap reaches through the panewire hub. Archive
 // moves files over ssh, so such a host is not archived: under panewire no
 // remote operation uses ssh, and an empty destination would mean this machine.
@@ -91,9 +116,10 @@ func (s *Service) viaHub(h reap.Host) bool {
 	return s.Config.Reap.Transport == config.ReapTransportPanewire && !h.Local()
 }
 
-func (s *Service) archiveJob(ctx context.Context, h reap.Host, job string, acting bool, rec *reapReceipt) {
+// archiveRechecked plans the archive and refreshes liveness before applying it.
+func (s *Service) archiveRechecked(ctx context.Context, hs *reapHost, root, job string, acting bool, rec *reapReceipt) {
 	a := s.archiver()
-	p, e := a.Plan(ctx, h, job)
+	p, e := a.Plan(ctx, hs.host, job)
 	if e != nil {
 		rec.Result, rec.Reason = archive.Reason(e)
 		return
@@ -106,6 +132,15 @@ func (s *Service) archiveJob(ctx context.Context, h reap.Host, job string, actin
 		rec.Result = "would-archive"
 		return
 	}
+	if e := hs.refreshArchiveUsage(ctx); e != nil {
+		rec.Result, rec.Reason = "error", "refresh: pane read: "+e.Error()
+		return
+	}
+	if hs.archiveInUse(root, job) {
+		rec.Result, rec.Reason = "skipped", "pane-live"
+		return
+	}
+	a.BeforeRemove = func(ctx context.Context) error { return hs.checkArchiveRemoval(ctx, root, job) }
 	res, e := a.Apply(ctx, p, s.now())
 	rec.Archive = res
 	if e != nil {
@@ -360,8 +395,8 @@ func (r *archiveTimedRunner) Run(ctx context.Context, command string, args []str
 
 // ArchiveJobs archives the backlog of job dirs on configured hosts whose
 // newest entry is older than olderThan, through the same plan/apply pipeline
-// reap uses. A job whose name is a live pane is never touched, and a host
-// whose pane list cannot be read is skipped whole. The run ends before the next
+// reap uses. A live agent, tab, or cwd in any running session protects the
+// job, and an incomplete host scan skips the host. The run ends before the next
 // remote command once its budget is spent or its context is cancelled; a full
 // run starts at the host the previous budget stop left (archiveRunOrder).
 func (s *Service) ArchiveJobs(ctx context.Context, host string, olderThan time.Duration, o Options) error {
@@ -438,12 +473,9 @@ hosts:
 			continue
 		}
 		timed := &archiveTimedRunner{base: s.Runner, spent: make(map[string]time.Duration)}
-		hs := &reapHost{host: h, exec: reap.Exec{Runner: timed, Host: h}, ops: reap.Exec{Runner: timed, Host: h}, trees: map[string]*reap.Worktree{}}
-		var e error
+		hs := &reapHost{host: h, exec: reap.Exec{Runner: timed, Host: h}}
 		timed.phase = "pane_scan"
-		if hs.panes, e = hs.exec.Panes(runCtx); e == nil {
-			hs.all, e = hs.exec.AllPanes(runCtx)
-		}
+		e := hs.refreshArchiveUsage(runCtx)
 		timed.phase = ""
 		if phaseErr := s.archivePhase(h.Name, "pane_scan", takePhase(timed, "pane_scan"), e, o.DryRun); phaseErr != nil {
 			errs = append(errs, phaseErr)
@@ -512,7 +544,7 @@ hosts:
 		}
 		countPendingEligible := func(from int) {
 			for _, pending := range jobs[from:] {
-				if pending == "" || !reap.ValidJobName(pending) || archive.ExcludedName(s.Config.Reap.Archive.Exclude, pending) || liveName(hs, pending) || hs.paneInUse(filepath.Join(root, pending)) {
+				if pending == "" || !reap.ValidJobName(pending) || archive.ExcludedName(s.Config.Reap.Archive.Exclude, pending) || hs.archiveInUse(root, pending) {
 					continue
 				}
 				if reason, newest := archive.HostSkipReason(jobsByName[pending]); reason == "" && (jobsByName[pending].NeedsRefresh || now.Sub(time.Unix(newest, 0)) >= olderThan) {
@@ -549,7 +581,7 @@ hosts:
 				row.Result, row.Reason = "skipped", "job-name-invalid"
 			} else if archive.ExcludedName(s.Config.Reap.Archive.Exclude, job) {
 				row.Result, row.Reason = "skipped", "excluded-name"
-			} else if liveName(hs, job) || hs.paneInUse(filepath.Join(root, job)) {
+			} else if hs.archiveInUse(root, job) {
 				row.Result, row.Reason = "skipped", "pane-live"
 			} else if reason, newest := archive.HostSkipReason(jobsByName[job]); reason != "" {
 				row.Result, row.Reason = "skipped", reason
@@ -586,7 +618,7 @@ hosts:
 					row.Result, row.Reason = archive.Reason(dropErr)
 				} else if !acting {
 					row.Result, row.Files, row.Bytes = "would-drop", count, size
-				} else if refreshErr := s.refreshArchivePane(runCtx, hs, root, job); refreshErr != nil {
+				} else if refreshErr := hs.refreshArchiveUsage(runCtx); refreshErr != nil {
 					if deadlineErr(refreshErr) {
 						stoppedOnBudget = true
 						unscannedReasons[h.Name] = "max_run deadline during drop pane refresh"
@@ -594,8 +626,14 @@ hosts:
 						countPendingEligible(jobIndex)
 						break hosts
 					}
-					row.Result, row.Reason = archiveJobsReason(refreshErr)
-				} else if liveName(hs, job) || hs.paneInUse(filepath.Join(root, job)) {
+					row.Result, row.Reason = "error", "refresh pane read: "+refreshErr.Error()
+					if errors.Is(ctx.Err(), context.Canceled) {
+						row.Reason = "caller cancelled during drop pane refresh: " + refreshErr.Error()
+						unscannedReasons[h.Name] = "caller cancelled during drop pane refresh"
+						unscannedStart = entered - 1
+						countPendingEligible(jobIndex)
+					}
+				} else if hs.archiveInUse(root, job) {
 					row.Result, row.Reason = "skipped", "pane-live"
 				} else if budgetSpent() {
 					stoppedOnBudget = true
@@ -681,11 +719,36 @@ hosts:
 					} else if !acting {
 						row.Result = "would-archive"
 						archivedThisRun++
+					} else if refreshErr := hs.refreshArchiveUsage(runCtx); refreshErr != nil {
+						if deadlineErr(refreshErr) {
+							stoppedOnBudget = true
+							unscannedReasons[h.Name] = "max_run deadline during archive pane refresh"
+							countPendingEligible(jobIndex)
+							break hosts
+						}
+						row.Result, row.Reason = "skipped", "pane-scan-failed"
+						if errors.Is(ctx.Err(), context.Canceled) {
+							row.Result, row.Reason = "error", "caller cancelled during archive pane refresh: "+refreshErr.Error()
+							unscannedReasons[h.Name] = "caller cancelled during archive pane refresh"
+							unscannedStart = entered - 1
+							countPendingEligible(jobIndex)
+						}
+					} else if hs.archiveInUse(root, job) {
+						row.Result, row.Reason = "skipped", "pane-live"
+					} else if budgetSpent() {
+						stoppedOnBudget = true
+						unscannedReasons[h.Name] = "max_run deadline before archive apply"
+						countPendingEligible(jobIndex)
+						break hosts
 					} else {
 						timed.phase = "archive_apply"
-						// Once apply starts, let it finish its publish/delete boundary.
-						// Cancelling a remote rm mid-command can leave a partial tree
-						// with a published manifest and no durable archive row.
+						// Bound the liveness read by max_run. Once deletion starts,
+						// use the caller context so the run timer cannot interrupt rm.
+						var deleteRefreshErr error
+						a.BeforeRemove = func(context.Context) error {
+							deleteRefreshErr = hs.checkArchiveRemoval(runCtx, root, job)
+							return deleteRefreshErr
+						}
 						res, applyErr := a.Apply(ctx, p, now)
 						timed.phase = ""
 						if phaseErr := s.archivePhase(h.Name, "archive_apply", takePhase(timed, "archive_apply"), applyErr, o.DryRun); phaseErr != nil {
@@ -698,15 +761,22 @@ hosts:
 							if cancelled {
 								row.Result, row.Reason = "error", "caller cancelled during archive apply: "+applyErr.Error()
 							}
-							// A skip after publish leaves a half-archived job (manifest
-							// written, source still present); it must not read as routine.
-							if row.Result == "skipped" && res != nil && res.Manifest != "" && !res.Deleted {
+							// A post-publish conflict is an error. A live pane
+							// leaves the intact source eligible for later resume.
+							if row.Result == "skipped" && row.Reason != "pane-live" && res != nil && res.Manifest != "" && !res.Deleted {
 								row.Result, row.Reason = "error", applyErr.Error()
 							}
 						} else if len(res.Retained) != 0 {
 							row.Result, row.Reason = "archived-retained", retentionReason(res.Retained)
 						} else {
 							row.Result = "archived"
+						}
+						if deadlineErr(deleteRefreshErr) {
+							row.Result, row.Reason = "skipped", "pane-scan-failed"
+							stoppedOnBudget = true
+							unscannedReasons[h.Name] = "max_run deadline during archive delete pane refresh"
+							unscannedStart = entered - 1
+							countPendingEligible(jobIndex)
 						}
 						if applyErr != nil && errors.Is(ctx.Err(), context.Canceled) {
 							unscannedReasons[h.Name] = "caller cancelled during archive apply"
@@ -726,7 +796,7 @@ hosts:
 			if e := s.archiveNote(row, o.DryRun); e != nil {
 				errs = append(errs, e)
 			}
-			if errors.Is(ctx.Err(), context.Canceled) && unscannedStart >= 0 {
+			if stoppedOnBudget || errors.Is(ctx.Err(), context.Canceled) && unscannedStart >= 0 {
 				break hosts
 			}
 		}

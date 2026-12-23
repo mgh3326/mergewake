@@ -189,6 +189,7 @@ type reapHost struct {
 	viaHub       bool
 	panes        []reap.Pane
 	all          []reap.Pane
+	archiveUsage reap.ArchiveUsage
 	trees        map[string]*reap.Worktree
 	failed       bool
 	usageUnknown bool
