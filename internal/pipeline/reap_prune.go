@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -28,14 +27,17 @@ const (
 	pruneOlderThanS = 86400
 	// pruneStateFile is the repository's state file for the daily record.
 	pruneStateFile = "registration-prune.json"
-	// pruneWhat names the budget cut of one prune call in the pass's record.
+	// pruneWhat names the budget stop before a prune call in the pass's record.
 	pruneWhat = "worktree registration prune"
 )
 
 // pruneState is, per host, the UTC day of the last finished prune call and
-// whether that call was a dry run.
+// whether that call was a dry run. First is the host the last pass's budget
+// stopped before: the next pass starts there. It is empty when the last pass
+// reached the end of its host order.
 type pruneState struct {
 	Hosts map[string]pruneHostDay `json:"hosts,omitempty"`
+	First string                  `json:"first,omitempty"`
 }
 
 type pruneHostDay struct {
@@ -81,10 +83,14 @@ func (s *Service) savePruneState(repo string, st pruneState) error {
 }
 
 // reapRegistrationPrune is one repo's daily registration prune over the hub
-// hosts, one call at a time in host order. acting is the pass's reap.act value:
-// it sets dry_run and whether a day's dry run is called again. durable reports
-// that this pass writes its record: only then is the record read and saved, so a
-// --dry-run pass leaves the state directory as it was.
+// hosts, one call at a time in host order. A durable pass starts that order at
+// the state's First host. acting is the pass's reap.act value: it sets dry_run
+// and whether a day's dry run is called again. durable reports that this pass
+// writes its record: only then is the record read and saved, so a --dry-run pass
+// leaves the state directory as it was.
+//
+// The budget is checked before each host's call and nowhere else: a call's
+// answer is the node's, whatever the budget did while it ran.
 func (s *Service) reapRegistrationPrune(ctx context.Context, r config.Repo, hosts []*reapHost, acting, durable bool, note func(reapReceipt)) []error {
 	today := s.now().UTC().Format(reviewerSummaryDay)
 	var errs []error
@@ -98,7 +104,8 @@ func (s *Service) reapRegistrationPrune(ctx context.Context, r config.Repo, host
 		}
 	}
 	changed := false
-	for _, hs := range hosts {
+	first := ""
+	for _, hs := range startHostsAt(hosts, st.First) {
 		// Only a scanned hub host with a work root has a clone to prune.
 		if hs.failed || !hs.viaHub || hs.host.WorkRoot == "" {
 			continue
@@ -109,19 +116,12 @@ func (s *Service) reapRegistrationPrune(ctx context.Context, r config.Repo, host
 		}
 		if e := reapBudgetCheck(ctx, pruneWhat); e != nil {
 			errs = append(errs, e)
+			first = hs.host.Name
 			break
 		}
 		common := filepath.Join(hs.host.WorkRoot, repoSegment(r.Name), ".git")
 		res, e := pruner.WorktreePrune(ctx, common, pruneOlderThanS, !acting)
 		if e != nil {
-			// A budget cut is no answer: the next pass calls again, and the pass ends.
-			if repoBudgetFailure(ctx, e) {
-				if !errors.Is(e, ErrReapRepoBudget) {
-					e = budgetCut(ctx, e, pruneWhat)
-				}
-				errs = append(errs, e)
-				break
-			}
 			// The hub or node does not know the command, or the clone is not on this
 			// host: both are settled for the day, and neither is an error.
 			if reap.UnknownCommand(e) || reap.InvalidArgs(e) {
@@ -137,12 +137,23 @@ func (s *Service) reapRegistrationPrune(ctx context.Context, r config.Repo, host
 			changed = true
 		}
 	}
+	if st.First != first {
+		st.First = first
+		changed = true
+	}
 	if durable && (changed || damaged) {
 		if e := s.savePruneState(r.Name, st); e != nil {
 			errs = append(errs, fmt.Errorf("registration prune: state: %w", e))
 		}
 	}
 	return errs
+}
+
+// pruneActingRow reports whether v is an acting prune's pruned row. It is never
+// compared against the stream's previous row: a registration the node prunes
+// again after it came back is a new prune, and its row is written (reap.go).
+func pruneActingRow(v reapReceipt) bool {
+	return v.Action == pruneAction && v.Result == "pruned"
 }
 
 // notePrune writes the rows of one answered call and reports whether the call

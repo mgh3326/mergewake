@@ -422,7 +422,8 @@ registration the node keeps gets a `kept` row with its reason, and a clone the
 node refuses (`outside-work-root`, `git_too_old`, `git-failed`) gets one `skipped`
 row; all of them have the action `prune-worktree-registration`. A host whose call
 finished today is not asked again today, and a call the budget or a busy node cut
-is asked again on the next pass. Ssh and local hosts are not pruned.
+is asked again on the next pass. A pass the budget stopped starts its next pass
+at the host it stopped before. Ssh and local hosts are not pruned.
 
 #### Orphan worktrees
 
