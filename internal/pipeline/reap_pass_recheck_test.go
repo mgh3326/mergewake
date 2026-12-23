@@ -57,8 +57,7 @@ func TestReapPassArchiveRechecksPanesBeforeDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A shell opens in the job directory after that scan, and the sighting ages out.
-	f.run.script.outs[key("herdr", "agent", "list")] = `{"result":{"agents":[{"pane_id":"w1:p9","agent_status":"working","cwd":"` + dir + `"}]}}`
-	f.run.script.outs[key("herdr", "pane", "list")] = `{"result":{"panes":[{"pane_id":"w1:p9","cwd":"` + dir + `"}]}}`
+	f.run.script.outs[archiveSessionListKey("default", "pane")] = `{"result":{"panes":[{"cwd":"` + dir + `"}]}}`
 	f.s.Now = func() time.Time { return time.Now().Add(48 * time.Hour) }
 	if err := f.s.Reap(ctx, testRepo, 0, Options{}); err != nil {
 		t.Fatal(err)

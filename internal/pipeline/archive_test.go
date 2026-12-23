@@ -236,8 +236,8 @@ func TestArchiveJobsPreflightCallCountDoesNotScaleWithSkippedJobs(t *testing.T) 
 				t.Fatal(err)
 			}
 			t.Logf("host runner calls = %d", f.run.calls)
-			if f.run.calls > 5 {
-				t.Fatalf("host calls = %d, want <= 5", f.run.calls)
+			if f.run.calls > 7 {
+				t.Fatalf("host calls = %d, want <= 7", f.run.calls)
 			}
 		})
 	}
@@ -247,7 +247,7 @@ func TestArchiveJobsPaneScanFailureIsUnscannedWithoutFailingRun(t *testing.T) {
 	f := newArchiveFixture(t, noAgents)
 	jobDir(t, f.jobs, "old-job", 20*24*time.Hour)
 	f.run.script.errs = map[string]error{}
-	f.run.script.errs[key("herdr", "pane", "list")] = errors.New("pane response truncated")
+	f.run.script.errs[archiveSessionListKey("default", "pane")] = errors.New("pane response truncated")
 	if err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{}); err != nil {
 		t.Fatalf("pane scan failure made run fail: %v", err)
 	}
@@ -255,7 +255,7 @@ func TestArchiveJobsPaneScanFailureIsUnscannedWithoutFailingRun(t *testing.T) {
 	if strings.Contains(out, `"action":"archive-job"`) || strings.Contains(out, `"job":"old-job"`) {
 		t.Fatalf("job on unscanned host was archived or recorded: %s", out)
 	}
-	if !strings.Contains(out, `"unscanned_hosts":["local"]`) || !strings.Contains(out, `"unscanned_host_reasons":{"local":"pane scan: pane response truncated"}`) {
+	if !strings.Contains(out, `"unscanned_hosts":["local"]`) || !strings.Contains(out, `"unscanned_host_reasons":{"local":"pane scan: herdr session \"default\" pane list: pane response truncated"}`) {
 		t.Fatalf("summary lacks pane scan failure reason: %s", out)
 	}
 	if !strings.Contains(out, `"eligible_left":0`) || !strings.Contains(out, "pane scan or jobs listing did not complete") {
@@ -384,7 +384,7 @@ func TestArchiveJobsDropBudgetDeadline(t *testing.T) {
 func TestArchiveJobsBlockingPaneScanStopsAtMaxRunWithSummary(t *testing.T) {
 	f := newArchiveFixture(t, noAgents)
 	f.s.Config.Reap.Archive.MaxRun = "50ms"
-	f.s.Runner = archiveBlockRunner{base: f.run, match: "herdr agent list"}
+	f.s.Runner = archiveBlockRunner{base: f.run, match: "herdr --session default agent list"}
 	started := time.Now()
 	err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{Shadow: true})
 	if err != nil {
@@ -410,7 +410,7 @@ func TestArchiveJobsBudgetStopDuringHostScanAdvancesRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.s.Config.Hosts = append(f.s.Config.Hosts, reap.Host{Name: "other", Jobs: otherJobs})
-	f.s.Runner = archiveBlockRunner{base: f.run, match: "herdr agent list"}
+	f.s.Runner = archiveBlockRunner{base: f.run, match: "herdr --session default agent list"}
 	if err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{Shadow: true}); err != nil {
 		t.Fatalf("deadline stopped the run with error: %v", err)
 	}
@@ -937,7 +937,7 @@ func TestReapArchiveUnreadableTaskReadRemainsRunError(t *testing.T) {
 	jobDir(t, f.jobs, "bad-job", 20*24*time.Hour)
 	f.run.failCatPath = "00004-job.task_link.json"
 	rec := reapReceipt{Host: "local", Job: "bad-job"}
-	f.s.archiveJob(context.Background(), f.s.Config.Hosts[0], "bad-job", false, &rec)
+	f.s.archiveRechecked(context.Background(), &reapHost{host: f.s.Config.Hosts[0]}, f.jobs, "bad-job", false, &rec)
 	if rec.Result != "error" || !strings.Contains(rec.Reason, "unreadable: cat events/00004-job.task_link.json") {
 		t.Fatalf("reap archive row = %+v, want error for the same unreadable task read", rec)
 	}
@@ -948,7 +948,7 @@ func TestReapArchiveUnreadableTaskReadRemainsRunError(t *testing.T) {
 // budget and nothing before it moved time.
 func budgetClock(f archiveFixture, base time.Time, budget time.Duration) func() time.Time {
 	return func() time.Time {
-		if strings.Contains(f.out.String(), `"job":"first"`) {
+		if strings.Contains(f.out.String(), `"job":"first","result":`) {
 			return base.Add(budget)
 		}
 		return base
@@ -970,7 +970,7 @@ func TestArchiveJobsBudgetSpentOnHostALastJobRunsNoCommandOnHostB(t *testing.T) 
 	stopAt := -1
 	f.s.Now = func() time.Time {
 		// The first look after host A's last row marks the stop point.
-		if stopAt < 0 && strings.Contains(f.out.String(), `"job":"first"`) {
+		if stopAt < 0 && strings.Contains(f.out.String(), `"job":"first","result":`) {
 			stopAt = f.run.calls
 		}
 		return clock()
@@ -1436,6 +1436,8 @@ func newArchiveFixture(t *testing.T, agents string) archiveFixture {
 		key("herdr", "agent", "list"): agents,
 		key("herdr", "pane", "list"):  panes,
 	}}}
+	f.run.script.outs[archiveSessionsKey] = `{"sessions":[{"name":"default","running":true}]}`
+	addArchiveSession(f.run.script, "default", agents, panes)
 	c := repoConfig(filepath.Join(root, "state"))
 	c.Hosts = []reap.Host{{Name: "local", Jobs: f.jobs}}
 	c.Reap.Archive = config.Archive{Enabled: true, DriveDir: f.drive, TextMaxBytes: 1 << 20, MinAge: "24h"}
