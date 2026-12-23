@@ -318,6 +318,24 @@ func TestWorkerShareDividesTheStage(t *testing.T) {
 			t.Fatalf("last host ends %s before the stage, want the whole time left", got)
 		}
 	})
+	t.Run("a skipped host takes no share", func(t *testing.T) {
+		f := newShareFix(t)
+		f.add("node", "a1", "claimed")
+		p := &deadlineProbe{jobSink: f.sink, workerGH: f.gh, job: map[string]time.Time{}, bounded: map[string]bool{}}
+		f.s.Sink, f.s.GH = p, p
+		hub, err := f.s.reapHub()
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[0])
+		skipped := &reapHost{host: f.s.Config.Hosts[1], failed: true, trees: map[string]*reap.Worktree{}}
+		ctx := budgetCtx(t, 4*time.Second)
+		stage, _ := ctx.Deadline()
+		f.s.reapWorkerWorktrees(ctx, testRepo, []*reapHost{listed, skipped}, newPassJobRecords(p), true, true, func(reapReceipt) {})
+		if got := stage.Sub(p.job["a1"]); got < 0 || got > 500*time.Millisecond {
+			t.Fatalf("the only listed host ends %s before the stage, want the whole time left", got)
+		}
+	})
 	t.Run("without one", func(t *testing.T) {
 		p := probe(t, context.Background(), 0)
 		if p.bounded["a1"] || p.bounded["b1"] {
