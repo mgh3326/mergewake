@@ -400,8 +400,12 @@ func TestRegistrationPruneLateNodeErrorIsItsOwnAnswer(t *testing.T) {
 	hosts := f.scan(t)
 	ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
 	_, errs := f.prune(ctx, hosts, true, true)
-	if len(errs) != 2 || errors.Is(errs[0], ErrReapRepoBudget) || !errors.Is(errs[1], ErrReapRepoBudget) {
-		t.Fatalf("errs %v, want node-a's error then the budget stop", errs)
+	// node-a's answer is the host skip of host "node" (machine node-a) with the
+	// node's reason, and the budget stop is the second error.
+	var skip *hostSkipError
+	if len(errs) != 2 || !errors.As(errs[0], &skip) || skip.skip != (HostSkip{Host: "node", Reason: "node_lost"}) ||
+		!strings.Contains(errs[0].Error(), "node-a") || !errors.Is(errs[1], ErrReapRepoBudget) {
+		t.Fatalf("errs %v, want node-a's node_lost host skip then the budget stop", errs)
 	}
 
 	f.hub.onPrune = nil

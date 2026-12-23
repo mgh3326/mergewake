@@ -949,3 +949,90 @@ func TestWorkerShareUnreadOpenPRKeepsCheckout(t *testing.T) {
 		})
 	}
 }
+
+// lateRemoval runs the worker stage under a 600 ms repo budget while node-a's
+// guarded removal is held 700 ms, so the budget ends first and node-a then
+// answers.
+func (f *shareFix) lateRemoval(t *testing.T) ([]reapReceipt, []error) {
+	t.Helper()
+	hosts := f.scan(t)
+	until, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	t.Cleanup(cancel)
+	f.hub.holdRemove = map[string]<-chan struct{}{"node-a": until.Done()}
+	return f.run(reap.WithMutationParent(budgetCtx(t, 600*time.Millisecond), context.Background()), hosts, true)
+}
+
+// A late node answer to a guarded removal is the node's own answer. A node_lost
+// answer is node-a's host skip with that reason, the row is the guard error,
+// and the budget stop the pass reports is a separate error that names no host.
+func TestWorkerLateRemovalNodeLostIsItsOwnAnswer(t *testing.T) {
+	f, a, _ := slowRemovalFix(t)
+	f.hub.removeNodeErr = map[string]string{"node-a": "node_lost"}
+	rows, errs := f.lateRemoval(t)
+	for _, r := range rows {
+		if r.Worktree == a {
+			t.Logf("row: %s %s %s", r.Result, r.Reason, r.Error)
+		}
+	}
+	if got := f.removed(); !slices.Equal(got, []string{a}) {
+		t.Fatalf("removed %v, want the late removal of %s alone", got, a)
+	}
+	skips, rest := SplitReapHostSkips(errors.Join(errs...))
+	if !slices.Equal(skips, []HostSkip{{Host: "node", Reason: "node_lost"}}) {
+		t.Fatalf("host skips %v, want node's node_lost; errs %v", skips, errs)
+	}
+	for _, err := range errs {
+		if errors.Is(err, ErrReapRepoBudget) && strings.Contains(err.Error(), "node_lost") {
+			t.Fatalf("node-a's answer is reported as the budget stop: %v", err)
+		}
+	}
+	if !errors.Is(rest, ErrReapRepoBudget) {
+		t.Fatalf("the pass's budget stop is not its own error: rest %v", rest)
+	}
+	var guard bool
+	for _, r := range rows {
+		if r.Worktree == a && r.Reason == "guard-error" && r.Result == "skipped" {
+			guard = true
+		}
+	}
+	if !guard {
+		t.Fatalf("no guard-error row for %s", a)
+	}
+}
+
+// The same late removal, when node-a's error is not a host skip, keeps the
+// node's cause and is not reported as the budget stop.
+func TestWorkerLateRemovalOtherErrorKeepsItsCause(t *testing.T) {
+	f, _, _ := slowRemovalFix(t)
+	f.hub.removeNodeErr = map[string]string{"node-a": "node_busy"}
+	_, errs := f.lateRemoval(t)
+	skips, _ := SplitReapHostSkips(errors.Join(errs...))
+	if len(skips) != 0 {
+		t.Fatalf("a non-skip answer became host skips %v", skips)
+	}
+	var kept bool
+	for _, err := range errs {
+		if strings.Contains(err.Error(), "node_busy") && !errors.Is(err, ErrReapRepoBudget) {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatalf("node-a's node_busy cause is not kept as its own error: %v", errs)
+	}
+}
+
+// The same late removal that the node answers as a success is removed, as it
+// was before: the budget ending first does not change a success.
+func TestWorkerLateRemovalSuccessIsRemoved(t *testing.T) {
+	f, a, _ := slowRemovalFix(t)
+	rows, errs := f.lateRemoval(t)
+	if got := f.removed(); !slices.Equal(got, []string{a}) {
+		t.Fatalf("removed %v, want the late removal of %s", got, a)
+	}
+	for _, r := range rows {
+		if r.Worktree == a && r.Result == "removed" {
+			return
+		}
+	}
+	t.Fatalf("no removed row for %s: rows %v, errs %v", a, rows, errs)
+}

@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -75,5 +76,44 @@ func TestReapReviewerInspectFailureIsStillAnErrorRow(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no error row for the failed inspect: %v", rowSummary(f.rows(t)))
+	}
+}
+
+// A reviewer checkout whose guarded removal the budget outlasts, and which the
+// node then answers node_lost, is held for a later sweep as the budget's hold:
+// the node's answer writes no error row and is not a pass error of its own.
+func TestReapReviewerLateRemovalNodeErrorIsHeldForTheSweep(t *testing.T) {
+	f := newReviewerFix(t)
+	label := reviewerLabelFor(12, time.Hour)
+	f.addReviewer(label, "w1:p5")
+	if err := f.reap(t, 0, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	f.hub.agents["agents"], f.hub.agents["panes"] = []any{}, []any{}
+	f.s.Config.Reap.RepoBudget = "1s"
+	f.hub.removeNodeErr = map[string]string{"node-a": "node_lost"}
+	until, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	f.hub.holdRemove = map[string]<-chan struct{}{"node-a": until.Done()}
+
+	err := f.reap(t, 0, Options{})
+	var stop *ReapBudgetStop
+	if !errors.As(err, &stop) {
+		t.Fatalf("the pass did not return a budget stop: %v", err)
+	}
+	if other := ReapNonBudgetErrors(err); other != nil {
+		t.Fatalf("a late node answer became a pass error: %v", other)
+	}
+	var held bool
+	for _, v := range f.rows(t) {
+		if v.Result == "error" {
+			t.Fatalf("row %s error: %s", v.Label, v.Reason)
+		}
+		if v.Result == "pending-cleanup" && v.Reason == reviewerBudgetHold {
+			held = true
+		}
+	}
+	if !held {
+		t.Fatalf("no budget hold row: %v", rowSummary(f.rows(t)))
 	}
 }
