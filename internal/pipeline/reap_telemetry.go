@@ -450,6 +450,17 @@ func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, ba
 	return v, budgetCut(ctx, e, "guarded worktree removal")
 }
 
+// WorktreePrune runs on a mutation context, not the repository budget: a
+// budget that ends while the prune runs does not drop its answer.
+func (o timedHubOps) WorktreePrune(ctx context.Context, common string, olderThanS int64, dryRun bool) (reap.WorktreePruneResult, error) {
+	st := time.Now()
+	mutationCtx, cancel := reap.MutationContext(ctx)
+	defer cancel()
+	v, e := o.Ops.(reap.WorktreePruner).WorktreePrune(mutationCtx, common, olderThanS, dryRun)
+	o.measure("worktree-prune", st)
+	return v, budgetCut(ctx, e, "worktree registration prune")
+}
+
 type reapTimedJobs struct {
 	base      reapJobs
 	telemetry *ReapTelemetry
