@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -374,5 +376,160 @@ func TestRegistrationPruneRunsOnWholeRepoPass(t *testing.T) {
 				t.Fatalf("state written %v, want %v (stat %v)", wrote, c.stateOK, statErr)
 			}
 		})
+	}
+}
+
+// slowNodeA makes node-a's prune call take 300 ms, so a 150 ms budget ends while
+// it runs.
+func slowNodeA(f *shareFix) {
+	f.hub.onPrune = func(machine string) {
+		if machine == "node-a" {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+}
+
+// Late answer, error class: a budget that ends while node-a's call runs does not
+// change node-a's answer. A node_lost answer is one host error and the budget
+// stop is the second error; node-a is not settled, so the next pass asks it again.
+func TestRegistrationPruneLateNodeErrorIsItsOwnAnswer(t *testing.T) {
+	f := newShareFix(t)
+	f.useDay(pruneDay)
+	f.hub.pruneErr = map[string]string{"node-a": "node_lost"}
+	slowNodeA(f)
+	hosts := f.scan(t)
+	ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+	_, errs := f.prune(ctx, hosts, true, true)
+	if len(errs) != 2 || errors.Is(errs[0], ErrReapRepoBudget) || !errors.Is(errs[1], ErrReapRepoBudget) {
+		t.Fatalf("errs %v, want node-a's error then the budget stop", errs)
+	}
+
+	f.hub.onPrune = nil
+	before := len(f.pruneCalls(pruneClone))
+	f.prune(context.Background(), hosts, true, true)
+	if n := len(f.pruneCalls(pruneClone)) - before; n != 1 {
+		t.Fatalf("next pass made %d node-a calls, want 1", n)
+	}
+}
+
+// Late answer, settled class: invalid_args and an unknown command are settled for
+// the day when they arrive after the budget ended. node-a gets no error, and the
+// next pass does not ask it again.
+func TestRegistrationPruneLateSettledAnswerIsNotAnError(t *testing.T) {
+	cases := []struct {
+		name   string
+		code   string
+		status int
+	}{
+		{name: "invalid_args", code: "invalid_args"},
+		{name: "unknown-command", code: "invalid_request", status: http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newShareFix(t)
+			f.useDay(pruneDay)
+			f.hub.pruneErr = map[string]string{"node-a": c.code}
+			if c.status != 0 {
+				f.hub.errStatus = map[string]int{"worktree.prune": c.status}
+			}
+			slowNodeA(f)
+			hosts := f.scan(t)
+			ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+			_, errs := f.prune(ctx, hosts, true, true)
+			if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+				t.Fatalf("errs %v, want the budget stop only", errs)
+			}
+
+			f.hub.onPrune = nil
+			before := len(f.pruneCalls(pruneClone))
+			f.prune(context.Background(), hosts, true, true)
+			if n := len(f.pruneCalls(pruneClone)) - before; n != 0 {
+				t.Fatalf("next pass made %d node-a calls, want 0: settled for the day", n)
+			}
+		})
+	}
+}
+
+// pruneStateField reads one top-level key of the repository's prune state file.
+func pruneStateField(t *testing.T, f *shareFix, key string) (any, bool) {
+	t.Helper()
+	b, err := os.ReadFile(f.s.prunePath(testRepo.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("state is not valid JSON: %v: %q", err, b)
+	}
+	v, ok := m[key]
+	return v, ok
+}
+
+// Resume: a pass the budget stops before a due host records that host as first.
+// The next pass calls it before node-a, and a pass that reaches the end leaves no
+// first in the state file.
+func TestRegistrationPruneFirstHostResumesAfterBudgetStop(t *testing.T) {
+	f := newShareFix(t)
+	f.useDay(pruneDay)
+	f.hub.pruneErr = map[string]string{"node-a": "node_lost"}
+	slowNodeA(f)
+	hosts := f.scan(t)
+	ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+	f.prune(ctx, hosts, true, true)
+	if v, ok := pruneStateField(t, f, "first"); !ok || v != "second" {
+		t.Fatalf("after the budget stop first = %v (present %v), want second", v, ok)
+	}
+
+	f.hub.onPrune = nil
+	f.hub.pruneErr = nil
+	before := len(f.hub.ops("worktree.prune"))
+	f.prune(context.Background(), hosts, true, true)
+	got := f.hub.ops("worktree.prune")[before:]
+	if len(got) != 2 || got[0]["common"] != "/b/project/.git" || got[1]["common"] != pruneClone {
+		t.Fatalf("next pass calls %#v, want second host then node-a", got)
+	}
+	if v, ok := pruneStateField(t, f, "first"); ok {
+		t.Fatalf("after a pass that reached the end first = %v, want absent", v)
+	}
+}
+
+// Rows: on whole-repository passes the real note writes every acting pruned row,
+// on each day it happens, and an equal kept row or would-prune row only once.
+func TestRegistrationPruneWholeRepoRowsAcrossDays(t *testing.T) {
+	hub := newFakeReapHub()
+	s, _ := hubSvc(t, hub, &scriptRunner{})
+	s.Config.Hosts[0].WorkRoot = "/work"
+	hub.prune = map[string]any{"node-a": map[string]any{"outcome": "ok",
+		"pruned": []string{"/work/gone.wt"}, "kept": []map[string]any{{"path": "/work/held.wt", "reason": "too-young"}}, "truncated": false}}
+	pass := func(day time.Time, act, shadow bool) {
+		t.Helper()
+		s.Now = func() time.Time { return day }
+		s.Config.Reap.Act = act
+		if err := s.Reap(context.Background(), testRepo, 0, Options{Shadow: shadow}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(pruneDay, true, false)
+	pass(pruneDay.Add(24*time.Hour), true, false)
+	pass(pruneDay.Add(48*time.Hour), false, true)
+	pass(pruneDay.Add(72*time.Hour), false, true)
+
+	raw, err := os.ReadFile(s.reapLog(testRepo.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for line := range slices.Values(strings.Split(strings.TrimSpace(string(raw)), "\n")) {
+		var v reapReceipt
+		if err := json.Unmarshal([]byte(line), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.Action == pruneAction {
+			counts[v.Result+" "+v.Worktree]++
+		}
+	}
+	want := map[string]int{"pruned /work/gone.wt": 2, "kept /work/held.wt": 1, "would-prune /work/gone.wt": 1}
+	if !maps.Equal(counts, want) {
+		t.Fatalf("prune rows in reap.jsonl %v, want %v", counts, want)
 	}
 }
