@@ -115,7 +115,8 @@ func UnreadableReason(err error) (string, bool) {
 // own hk credential (integrations.Handoffkeep), never through the hk CLI.
 type Archiver struct {
 	// BeforeRemove checks whether the source may still be deleted. It runs
-	// after publishing and on resume. Refusal preserves the published result.
+	// after publishing and on resume, twice: before the last content comparison
+	// and again after it. Refusal preserves the published result.
 	BeforeRemove func(context.Context) error
 
 	Runner            reap.Runner
@@ -192,6 +193,8 @@ type Plan struct {
 	oversizedHashes map[string]string
 	textSnapshots   map[string][]byte
 	checkouts       []string
+	// checkoutRoots identifies the checkout directories as the plan saw them.
+	checkoutRoots string
 	// done is the manifest as published on Drive, and doneRaw its bytes; a
 	// republish from remove starts from done. doneView is the cache-filtered
 	// view of done (see manifest.matches) that the Result counts report.
@@ -916,6 +919,9 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		p.ExcludedEntries = append(p.ExcludedEntries, Exclusion{Path: checkout, Reason: "git-tracked", Files: count})
 	}
 	sort.Strings(p.checkouts)
+	if p.checkoutRoots, err = a.checkoutRoots(ctx, h.SSH, dir, p.checkouts); err != nil {
+		return nil, err
+	}
 	sort.Slice(p.ExcludedEntries, func(i, j int) bool { return p.ExcludedEntries[i].Path < p.ExcludedEntries[j].Path })
 	cacheCounts := map[string]int{}
 	for _, f := range files {
@@ -1630,7 +1636,7 @@ func sameOutsideCheckouts(a, b []File, checkouts []string) bool {
 		for _, f := range files {
 			excluded := false
 			for _, checkout := range checkouts {
-				if f.Path == checkout || strings.HasPrefix(f.Path, checkout+"/") {
+				if strings.HasPrefix(f.Path, checkout+"/") {
 					excluded = true
 					break
 				}
@@ -1785,40 +1791,111 @@ func (a *Archiver) instance(ctx context.Context, ssh, dir string) (string, error
 	return fmt.Sprintf("%d:%d", ino, birth), nil
 }
 
-// remove deletes the job dir only when a re-listing shows it unchanged: a
-// file written after the plan was never archived.
-func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest) (*Result, error) {
-	if _, err := a.jobDir(ctx, p.host.SSH, p.Dir); err != nil {
-		return res, err
+// checkoutRootsScript prints the inode, birth time and mode (which holds the
+// type) of each checkout and of its .git, or "gone" for one that is not there.
+// The checkouts come NUL-separated on stdin: as arguments they would reach ssh
+// as one command line, which has a length limit.
+const checkoutRootsScript = `cd "$1" || exit 1
+if stat -c %Y . >/dev/null 2>&1; then
+	flag=-c format='%i %.9W %f %n'
+else
+	flag=-f format='%i %B %p %N'
+fi
+xargs -0 sh -c '
+flag=$1 format=$2
+shift 2
+for c do
+	for e in "$c" "$c/.git"; do
+		stat "$flag" "$format" "$e" 2>/dev/null && continue
+		if [ -e "$e" ] || [ -L "$e" ]; then exit 1; fi
+		printf "gone %s\n" "$e"
+	done
+done' sh "$flag" "$format"`
+
+// checkoutRoots identifies the checkout directories of a job and their .git:
+// everything inside a checkout is left out of the archive, so it must still be
+// the same checkout when the job is deleted.
+func (a *Archiver) checkoutRoots(ctx context.Context, ssh, dir string, checkouts []string) (string, error) {
+	if len(checkouts) == 0 {
+		return "", nil
+	}
+	b, err := a.on(ctx, ssh, listInput(checkouts), "sh", "-c", checkoutRootsScript, "sh", dir)
+	if err != nil {
+		return "", fmt.Errorf("stat checkouts %s: %w", dir, err)
+	}
+	return string(b), nil
+}
+
+// outsideUnchanged compares what needs no content read with the plan: the
+// listing outside checkouts, then the checkouts themselves. A difference is
+// *Skip{"job-changed"}.
+func (a *Archiver) outsideUnchanged(ctx context.Context, p *Plan) error {
+	again, err := a.list(ctx, p.host, p.Dir)
+	if err != nil {
+		return err
+	}
+	if !sameOutsideCheckouts(again, p.entries, p.checkouts) {
+		return &Skip{"job-changed"}
+	}
+	roots, err := a.checkoutRoots(ctx, p.host.SSH, p.Dir, p.checkouts)
+	if err != nil {
+		return err
+	}
+	if roots != p.checkoutRoots {
+		return &Skip{"job-changed"}
+	}
+	return nil
+}
+
+// sourceUnchanged is outsideUnchanged followed by the content of the oversized
+// files and of every file copied to Drive, compared with what m archived. The
+// listing comes first so that a path that is no longer a regular file (a pipe
+// would block its reader) is not opened.
+func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) error {
+	if err := a.outsideUnchanged(ctx, p); err != nil {
+		return err
 	}
 	if len(p.Oversized) > 0 {
 		current, err := a.hashes(ctx, p.host.SSH, p.Dir, filePaths(p.Oversized))
 		if err != nil {
-			return res, err
+			return err
 		}
 		for name, sum := range p.oversizedHashes {
 			if current[name] != sum {
-				return res, &Skip{"job-changed"}
+				return &Skip{"job-changed"}
 			}
 		}
 	}
-	if len(p.Text) > 0 {
-		current, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Text)
+	if len(p.Move) > 0 {
+		current, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
 		if err != nil {
-			return res, err
+			return err
 		}
-		for _, name := range p.Text {
-			if current[name] != snapshotSHA(p.textSnapshots[name]) {
-				return res, &Skip{"job-changed"}
+		archived := map[string]string{}
+		for _, f := range m.Files {
+			archived[f.Path] = f.SHA256
+		}
+		for _, name := range p.Move {
+			if current[name] != archived[name] {
+				return &Skip{"job-changed"}
 			}
 		}
 	}
-	again, err := a.list(ctx, p.host, p.Dir)
-	if err != nil {
+	return nil
+}
+
+// remove deletes the job dir only when it still matches what was archived and
+// BeforeRemove still allows it: a file written after the plan was never
+// archived. The last check reads no content, so a write between it and the rm,
+// or one after a file was hashed that keeps its size and mtime, is not seen,
+// and neither is a pane opened after the last BeforeRemove.
+func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest) (*Result, error) {
+	if _, err := a.jobDir(ctx, p.host.SSH, p.Dir); err != nil {
 		return res, err
 	}
-	if !sameOutsideCheckouts(again, p.entries, p.checkouts) {
-		return res, &Skip{"job-changed"}
+	// A job that already changed stops here, before any second publish.
+	if err := a.sourceUnchanged(ctx, p, m); err != nil {
+		return res, err
 	}
 	// Checkout state can change while the manifest is being published. Record
 	// the final state before deletion, while still applying the archive policy
@@ -1852,6 +1929,22 @@ func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest
 		if err := a.BeforeRemove(ctx); err != nil {
 			return res, err
 		}
+	}
+	// BeforeRemove takes time (it can read every running session of the host)
+	// and the job can change meanwhile, so compare the content again. That
+	// takes time too, in which a pane can open in the job: ask once more, and
+	// leave only the comparison without content between that answer and the
+	// delete.
+	if err := a.sourceUnchanged(ctx, p, m); err != nil {
+		return res, err
+	}
+	if a.BeforeRemove != nil {
+		if err := a.BeforeRemove(ctx); err != nil {
+			return res, err
+		}
+	}
+	if err := a.outsideUnchanged(ctx, p); err != nil {
+		return res, err
 	}
 	if _, err := a.on(ctx, p.host.SSH, "", "sh", "-c", `
 rm -rf "$1" || {

@@ -635,7 +635,7 @@ Archiving runs these steps in order:
    from the job host and unpacked straight into the destination on the
    archive host, relayed through this machine (`ssh` on either side as
    configured); inspected text files are copied from the exact snapshot scanned
-   during planning. If a text source changes before deletion, the job is kept.
+   during planning. If a copied source changes before deletion, the job is kept.
    The Drive copy is a plain directory, not an archive file. A
    job with nothing but excluded, oversized or non-regular entries copies
    nothing.
@@ -718,9 +718,12 @@ runs the same plan and apply over a host's existing backlog: every job dir in
 `min_age`). It skips a job whose name matches an agent name or tab label, or
 whose directory contains a pane's cwd, in any running herdr session on that
 host. An unreadable session list, no running sessions, or an unreadable agent,
-pane, or tab list in any running session skips the whole host. Without
-`--apply` it only plans. Rows go to `<state_dir>/archive-jobs.jsonl` unless
-`--dry-run`. It needs no GitHub token.
+pane, or tab list in any running session skips the whole host at the host's
+first scan; at a later re-read it keeps only that job. Before the delete the
+sessions are read, the job folder is compared with the plan again, the sessions
+are read once more, and the file listing and checkouts are compared a last time.
+Without `--apply` it only plans. Rows go to `<state_dir>/archive-jobs.jsonl`
+unless `--dry-run`. It needs no GitHub token.
 When `max_jobs_per_run` is positive, the oldest eligible jobs are processed up
 to that limit and the summary reports `eligible_left` for a later run.
 
