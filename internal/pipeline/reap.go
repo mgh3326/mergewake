@@ -864,7 +864,19 @@ func reapStageShare(ctx context.Context, num, den int64) (context.Context, conte
 		return ctx, func() {}
 	}
 	left := max(time.Until(b.deadline), 0)
-	deadline := time.Now().Add(left * time.Duration(num) / time.Duration(den))
+	return reapStageUntil(ctx, time.Now().Add(left*time.Duration(num)/time.Duration(den)))
+}
+
+// reapStageUntil is reapStageShare with the share's end given. The share never
+// outlasts ctx's own deadline, and a ctx with no budget comes back unchanged.
+func reapStageUntil(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	b, _ := ctx.Value(reapBudgetKey{}).(reapBudget)
+	if b.deadline.IsZero() {
+		return ctx, func() {}
+	}
+	if deadline.After(b.deadline) {
+		deadline = b.deadline
+	}
 	passDeadline := b.passDeadline
 	if passDeadline.IsZero() {
 		passDeadline = b.deadline

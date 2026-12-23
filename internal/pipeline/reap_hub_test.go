@@ -67,6 +67,13 @@ type fakeReapHub struct {
 	// worktree.inspect with a node error code.
 	hangInspect string
 	inspectErr  map[string]string
+	// hangList holds, per machine, the cursor from which its worktree.list
+	// never answers ("" is the first page), so the client's budget context ends
+	// the listing.
+	hangList map[string]string
+	// holdRemove holds, per machine, a channel its worktree.remove waits on
+	// before it is answered, so a removal outlasts a stage's budget.
+	holdRemove map[string]<-chan struct{}
 	// errStatus answers an op's node error (listErr, inspectErr) with that HTTP
 	// status and the error body, so a test can answer a proxy's 502 or 503;
 	// the default is a 200 body error, as a node answers.
@@ -106,6 +113,44 @@ func inspectsCwd(r *http.Request, cwd string) bool {
 	return json.Unmarshal(raw, &probe) == nil && probe.Op == "worktree.inspect" && probe.Args.Cwd == cwd
 }
 
+// hangsList reports whether a hub request is a worktree.list hang holds back.
+// The body is read and put back, so the handler still decodes it.
+func hangsList(r *http.Request, hang map[string]string) bool {
+	machine := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/nodes/"), "/command")
+	from, ok := hang[machine]
+	if !ok || r.Method != http.MethodPost {
+		return false
+	}
+	raw, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	var probe struct {
+		Op   string `json:"op"`
+		Args struct {
+			Cursor string `json:"cursor"`
+		} `json:"args"`
+	}
+	return json.Unmarshal(raw, &probe) == nil && probe.Op == "worktree.list" && probe.Args.Cursor == from
+}
+
+// heldRemoval is the channel a hub request waits on: a worktree.remove of a
+// machine hold names. The body is read and put back.
+func heldRemoval(r *http.Request, hold map[string]<-chan struct{}) <-chan struct{} {
+	machine := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/nodes/"), "/command")
+	until, ok := hold[machine]
+	if !ok || r.Method != http.MethodPost {
+		return nil
+	}
+	raw, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	var probe struct {
+		Op string `json:"op"`
+	}
+	if json.Unmarshal(raw, &probe) != nil || probe.Op != "worktree.remove" {
+		return nil
+	}
+	return until
+}
+
 // answerError writes op's node error code: a 200 body error, or the HTTP status
 // errStatus gives op with the same body.
 func (h *fakeReapHub) answerError(w http.ResponseWriter, op, code string) {
@@ -122,9 +167,12 @@ func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
 			return
 		}
 		h.mu.Lock()
-		hang := h.hangInspect
+		hang, hangList, holdRemove := h.hangInspect, h.hangList, h.holdRemove
 		h.mu.Unlock()
-		if hang != "" && inspectsCwd(r, hang) {
+		if until := heldRemoval(r, holdRemove); until != nil {
+			<-until
+		}
+		if hang != "" && inspectsCwd(r, hang) || hangsList(r, hangList) {
 			<-r.Context().Done()
 			return
 		}

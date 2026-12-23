@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,7 +97,7 @@ func TestReapPassMidSweepFailureStaysWithItsRepository(t *testing.T) {
 func TestReapWorkerSkippedHostKeepsCursor(t *testing.T) {
 	s := svc(t, &passGH{}, &scriptRunner{})
 	repo := s.Config.Repos[0]
-	saved := workerCursor{Host: "local", Path: "/repo.wt/wk/x"}
+	saved := workerCursor{Hosts: map[string]string{"local": "/repo.wt/wk/x"}}
 	if err := s.saveWorkerStageCursor(repo.Name, saved); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +107,7 @@ func TestReapWorkerSkippedHostKeepsCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != saved {
+	if !maps.Equal(got.Hosts, saved.Hosts) {
 		t.Fatalf("a skipped host cleared the worker cursor: got %+v, want %+v", got, saved)
 	}
 }
@@ -143,9 +144,8 @@ func TestReapWorkerUnreadableCursorIsResetWithSkippedHost(t *testing.T) {
 
 // An unreadable cursor is still rewritten when one host lists a candidate
 // while another is skipped: the cursor holds no position to keep, so the next
-// pass must not report the same error again. One listed candidate puts total
-// above zero, exercising the candidate-path rewrite; the skipped-only test
-// above covers the early return.
+// pass must not report the same error again. The listed host also writes a row,
+// which the skipped-only test above does not.
 func TestReapWorkerUnreadableCursorIsResetWithListedCandidate(t *testing.T) {
 	s, _, _ := workerFixture(t, workerPR(40, true, "abc123"))
 	jobState(s, "job", "completed")
@@ -199,7 +199,7 @@ func TestReapWorkerUnreadableCursorIsResetWithListedCandidate(t *testing.T) {
 	if err := json.Unmarshal(raw, &cur); err != nil {
 		t.Fatalf("a pass with a listed candidate left the unreadable cursor %s in place: %v", path, err)
 	}
-	if cur != (workerCursor{}) {
+	if len(cur.Hosts) != 0 {
 		t.Fatalf("a pass with a listed candidate left cursor %+v, want the zero value a finished pass writes", cur)
 	}
 	if errs := pass(); cursorErr(errs) {

@@ -1,33 +1,64 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/mgh3326/mergewake/internal/fsutil"
 )
 
-// The worker-worktree stage visits its candidates host by host, in host order
-// and then by path, and the repo budget can end the stage between two of them.
-// A worker checkout that stays in use (its job still claimed) is visited again
-// on every pass, so a budget that covers only the first few would starve the
-// rest for good. A full stage therefore records the candidate its budget
-// stopped before, and the next full stage starts there and wraps round. The
-// record lives in the repo's state, so a daemon restart does not restart the
-// order.
+// The worker-worktree stage judges one host's candidates at a time, in path
+// order, and the host's share of the repo budget can end between two of them. A
+// worker checkout that stays in use (its job still claimed) is visited again on
+// every pass, so a share that covers only the first few would starve the rest
+// for good. A host cut while judging therefore records the candidate it stopped
+// before, and its next pass starts there and wraps round. The record lives in
+// the repo's state, so a daemon restart does not restart the order.
 
-// workerCursor is the candidate a full worker stage stopped before. The zero
-// value means the last full stage visited every candidate it found.
+// workerCursor is, per host, the candidate path its judging stopped before. A
+// host with no entry starts from the front. First names the host the next pass
+// starts with, one that lost its turn; empty keeps the configured order.
 type workerCursor struct {
-	Host string `json:"host"`
-	Path string `json:"path"`
+	Hosts map[string]string `json:"hosts,omitempty"`
+	First string            `json:"first,omitempty"`
 }
 
-// workerVisit is one candidate in the stage's visit order.
-type workerVisit struct {
-	hs   *reapHost
-	cand workerCand
+// UnmarshalJSON also reads the one-entry form, {"host","path"}, written before
+// the cursor was kept per host.
+func (c *workerCursor) UnmarshalJSON(b []byte) error {
+	var v struct {
+		Hosts map[string]string `json:"hosts"`
+		First string            `json:"first"`
+		Host  string            `json:"host"`
+		Path  string            `json:"path"`
+	}
+	if e := json.Unmarshal(b, &v); e != nil {
+		return e
+	}
+	c.Hosts, c.First = v.Hosts, v.First
+	if v.Host != "" && v.Path != "" {
+		c.stopAt(v.Host, v.Path)
+	}
+	return nil
+}
+
+// stopAt records that host's next pass starts at path.
+func (c *workerCursor) stopAt(host, path string) {
+	if c.Hosts == nil {
+		c.Hosts = map[string]string{}
+	}
+	c.Hosts[host] = path
+}
+
+// clear drops host's entry: its candidates were judged through.
+func (c *workerCursor) clear(host string) { delete(c.Hosts, host) }
+
+func (c workerCursor) clone() workerCursor {
+	return workerCursor{Hosts: maps.Clone(c.Hosts), First: c.First}
 }
 
 func (s *Service) workerCursorPath(repo string) string {
@@ -45,55 +76,22 @@ func (s *Service) saveWorkerStageCursor(repo string, c workerCursor) error {
 	return fsutil.WriteJSON(s.workerCursorPath(repo), c)
 }
 
-// resumeWorkerVisits rotates visits, which are in visit order, so the stage
-// starts at the first candidate at or after from and wraps round to the front.
-// A cursor on a host that is no longer in order resumes nothing.
-func resumeWorkerVisits(visits []workerVisit, order []*reapHost, from workerCursor) []workerVisit {
-	if from.Path == "" {
-		return visits
-	}
-	rank := make(map[string]int, len(order))
-	for i, hs := range order {
-		rank[hs.host.Name] = i
-	}
-	fr, ok := rank[from.Host]
-	if !ok {
-		return visits
-	}
-	start := sort.Search(len(visits), func(i int) bool {
-		ri := rank[visits[i].hs.host.Name]
-		if ri != fr {
-			return ri > fr
-		}
-		return visits[i].cand.path >= from.Path
-	})
-	out := make([]workerVisit, 0, len(visits))
-	out = append(out, visits[start:]...)
-	return append(out, visits[:start]...)
+// resumeWorkerCands rotates one host's candidates, sorted by path, to start at
+// the first one at or after from, wrapping round to the front.
+func resumeWorkerCands(cands []workerCand, from string) []workerCand {
+	start := sort.Search(len(cands), func(i int) bool { return cands[i].path >= from })
+	return slices.Concat(cands[start:], cands[:start])
 }
 
-// stopAt records that the budget ran out before candidate v was visited, so the
-// next full stage starts with v. Only a durable stage writes it: a dry run
-// leaves the order alone.
-func (w *workerPass) stopAt(v workerVisit) error {
-	if !w.resumable || w.cursorReadFailed {
+// saveCursor writes the stage's cursor when it changed. An unreadable file is
+// rewritten even when nothing changed, so it no longer fails the next pass; one
+// an I/O error kept from being read is never written. Only a durable stage
+// writes: a dry run leaves the order alone.
+func (w *workerPass) saveCursor(from, next workerCursor) error {
+	if !w.resumable || w.cursorReadFailed || (!w.unreadable && from.First == next.First && maps.Equal(from.Hosts, next.Hosts)) {
 		return nil
 	}
-	cur := workerCursor{Host: v.hs.host.Name, Path: v.cand.path}
-	if e := w.s.saveWorkerStageCursor(w.r.Name, cur); e != nil {
-		return fmt.Errorf("worker worktrees: resume cursor: %w", e)
-	}
-	return nil
-}
-
-// finished clears a cursor the stage has now passed, so the next full stage
-// starts from the front of the order again. An unreadable cursor is cleared
-// too, so the file no longer fails the next pass.
-func (w *workerPass) finished(from workerCursor) error {
-	if !w.resumable || (from.Path == "" && !w.unreadable) {
-		return nil
-	}
-	if e := w.s.saveWorkerStageCursor(w.r.Name, workerCursor{}); e != nil {
+	if e := w.s.saveWorkerStageCursor(w.r.Name, next); e != nil {
 		return fmt.Errorf("worker worktrees: resume cursor: %w", e)
 	}
 	return nil

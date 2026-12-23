@@ -86,8 +86,8 @@ func TestCorruptWorkerCursorIsRepaired(t *testing.T) {
 
 // A decode-error cursor sets w.unreadable, so a completed stage clears it to the
 // zero cursor even though no position was read. Only the !w.unreadable term in
-// workerPass.finished reaches that write: without it the zero cursor returns
-// early and the corrupt file survives the stage.
+// workerPass.saveCursor reaches that write: without it an unchanged cursor is not
+// saved and the corrupt file survives the stage.
 func TestWorkerCursorDecodeErrorIsClearedOnCompletedStage(t *testing.T) {
 	f := budgetWorkerFix(t, 3, "", 0)
 	path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
@@ -97,7 +97,7 @@ func TestWorkerCursorDecodeErrorIsClearedOnCompletedStage(t *testing.T) {
 		t.Fatalf("the decode-error worker cursor was not reported on its pass: %v", err)
 	}
 	var got workerCursor
-	if !decodes(path, &got) || got != (workerCursor{}) {
+	if !decodes(path, &got) || len(got.Hosts) != 0 {
 		t.Fatalf("the completed stage did not clear the decode-error cursor %s to the zero cursor: %+v", path, got)
 	}
 	if err := f.reap(t, 0, Options{}); err != nil && strings.Contains(err.Error(), "worker worktrees: resume cursor") {
@@ -125,13 +125,10 @@ func TestCorruptReviewerCursorIsRepaired(t *testing.T) {
 }
 
 // The stage completes after the cursor read fails with an I/O error (ELOOP from
-// the self-referencing symlink, not a decode error). w.unreadable stays false and
-// the cursor is the zero value, so in workerPass.finished the !w.unreadable term
-// is evaluated (it is true) and the symlink survives the early return. Removing
-// that term would not change the result here, so this test does not detect its
-// removal; TestWorkerCursorDecodeErrorIsClearedOnCompletedStage covers it. This
-// test fails if the whole early return is removed, or if the I/O error is
-// classified as unreadable (reap_worker.go), since finished then writes over the path.
+// the self-referencing symlink, not a decode error). workerPass.saveCursor writes
+// nothing over a file it could not read, so the symlink survives. This test fails
+// if that guard goes, or if the I/O error is classified as unreadable
+// (reap_worker.go) and the guard no longer covers it.
 func TestWorkerCursorIOErrorPreservesFileOnCompletedStage(t *testing.T) {
 	f := budgetWorkerFix(t, 3, "", 0)
 	path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
@@ -147,8 +144,8 @@ func TestWorkerCursorIOErrorPreservesFileOnCompletedStage(t *testing.T) {
 	}
 }
 
-// The budget cuts the worker stage mid-order, so stopAt would rewrite the
-// cursor over the unreadable file. Preservation is what keeps the symlink.
+// The budget cuts the worker stage mid-order, so the stage has a position to
+// save over the unreadable file. Preservation is what keeps the symlink.
 func TestWorkerCursorIOErrorPreservesFile(t *testing.T) {
 	f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
 	path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
@@ -185,9 +182,8 @@ func TestReviewerCursorIOErrorPreservesFile(t *testing.T) {
 }
 
 // The self-referencing symlink makes the durable cursor read fail with ELOOP.
-// The budget then cuts the worker candidate loop, exercising stopAt. Earlier
-// tests did not reach that write path: they completed with no candidates, so
-// finished saw an empty cursor and had nothing to save.
+// The budget then cuts the worker candidate loop, so the cursor has changed and
+// would be saved.
 func TestWorkerCursorIOErrorPreservesFileOnBudgetCut(t *testing.T) {
 	f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
 	path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")

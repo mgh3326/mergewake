@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,23 +34,31 @@ const workerBranchPrefix = "wk/"
 // workerSource is the receipt Source of a row this pass wrote.
 const workerSource = "worktree-list"
 
-// workerRows counts one pass's work.
+// workerRows counts one host's work in a pass.
 type workerRows struct {
+	// Listed is the worktree.list rows read, of every clone and branch.
+	Listed     int
 	Candidates int
 	Removed    int
 	Kept       map[string]int
+	// Partial marks a listing the host's share cut.
+	Partial bool
 }
 
-// reapWorkerWorktrees is one repo's worker-worktree pass over every host.
-// durable reports that this pass writes its rows: only then is the stage's
-// resume cursor read and saved (worker_cursor.go).
+// reapWorkerWorktrees is one repo's worker-worktree pass over every host, one
+// host at a time: list it, judge its candidates, then the next. Each host's time
+// is the stage time left divided by the hosts left, so a slow listing or read
+// never uses another's share; a guarded removal can, and then the next pass
+// starts at the host that lost its turn. durable reports that this pass writes
+// its rows: only then is the stage's resume cursor read and saved
+// (worker_cursor.go).
 func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts []*reapHost, records *passJobRecords, acting, durable bool, note func(reapReceipt)) []error {
 	after, e := config.OptionalDuration(s.Config.Reap.WorktreeAfter)
 	if e != nil {
 		return []error{e}
 	}
 	w := &workerPass{s: s, r: r, records: records, acting: acting, now: s.now(), after: after,
-		healthyCache: map[string]bool{}, ancestry: map[string]bool{}, resumable: durable}
+		healthyCache: map[string]workerAnswer{}, ancestry: map[string]workerAnswer{}, resumable: durable}
 	var errs []error
 	var from workerCursor
 	if durable {
@@ -62,33 +71,37 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 			from = c
 		}
 	}
-	// Discovery comes first and is the only host read this pass costs when no
-	// worker worktree exists: the branch inventories below page every closed
-	// PR, so a quiet repo must never pay for them.
-	order := workerHostOrder(s.Config, hosts)
-	cands := map[*reapHost][]workerCand{}
-	total := 0
-	// discovered is false when the budget or the context ended discovery before
-	// every host: the stage is not finished then and keeps its cursor.
-	discovered := true
+	next := from.clone()
+	order := startHostsAt(workerHostOrder(s.Config, hosts), from.First)
+	// Only a host the hub can list takes time, so only those divide it.
+	left := 0
 	for _, hs := range order {
-		if e := reapBudgetCheck(ctx, "worker worktree discovery and cleanup"); e != nil {
+		if workerListable(hs) {
+			left++
+		}
+	}
+	// first is the first host this pass leaves without its turn: the one after
+	// a removal that outlasted its host's share, or one the stage did not reach.
+	// The next pass starts there.
+	var first string
+	for i, hs := range order {
+		e := reapBudgetCheck(ctx, "worker worktree discovery and cleanup")
+		if e == nil {
+			e = budgetCut(ctx, ctx.Err(), "worker worktree discovery")
+		}
+		if e != nil {
 			errs = append(errs, e)
-			discovered = false
+			if at := slices.IndexFunc(order[i:], workerListable); first == "" && at >= 0 {
+				first = order[i+at].host.Name
+			}
 			break
 		}
-		if e := budgetCut(ctx, ctx.Err(), "worker worktree discovery"); e != nil {
-			errs = append(errs, e)
-			discovered = false
-			break
-		}
-		if hs.failed {
-			// A skipped host was not discovered: the stage is not finished,
-			// so its resume cursor survives until a pass reads the host.
-			discovered = false
-			continue
-		}
-		if _, ok := hs.ops.(reap.WorktreeLister); !ok || !hs.viaHub {
+		rows := workerRows{Kept: map[string]int{}}
+		switch {
+		case hs.failed:
+			// A skipped host was not discovered: its cursor entry survives
+			// until a pass reads the host.
+		case !workerListable(hs):
 			// No node mapping means no registered-worktree view and no
 			// guarded removal. A wk/ checkout some pane or job record already
 			// named stays and gets one row; there is no ssh or local fallback.
@@ -99,37 +112,151 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, Host: hs.host.Name,
 					Worktree: t.Path, Cwd: t.Path, Branch: t.Branch, Result: "skipped", Reason: "hub-required", Source: workerSource})
 			}
-			continue
-		}
-		found, listErrs := w.discover(ctx, hs, note)
-		errs = append(errs, listErrs...)
-		cands[hs] = found
-		total += len(found)
-	}
-	if total == 0 {
-		if discovered || w.unreadable {
-			if e := w.finished(from); e != nil {
-				errs = append(errs, e)
+		default:
+			if w.overran && first == "" {
+				first = hs.host.Name
 			}
+			var hostErrs []error
+			rows, hostErrs = w.reapHost(ctx, hs, left, &next, note)
+			errs = append(errs, hostErrs...)
+			left--
 		}
-		return errs
+		line := map[string]any{"action": "worker-worktrees", "repo": r.Name, "host": hs.host.Name, "apply": acting,
+			"listed": rows.Listed, "candidates": rows.Candidates, "removed": rows.Removed, "kept": rows.Kept}
+		if rows.Partial {
+			line["listing"] = "partial"
+		}
+		if e := s.Print(line); e != nil {
+			errs = append(errs, e)
+		}
 	}
-	closedLister, okClosed := s.GH.(legacyClosedLister)
-	openLister, okOpen := s.GH.(interface {
+	next.First = first
+	if e := w.saveCursor(from, next); e != nil {
+		errs = append(errs, e)
+	}
+	return errs
+}
+
+// startHostsAt rotates order to begin with the named host; an empty or unknown
+// name leaves it as it is.
+func startHostsAt(order []*reapHost, name string) []*reapHost {
+	i := slices.IndexFunc(order, func(hs *reapHost) bool { return hs.host.Name == name })
+	if i <= 0 {
+		return order
+	}
+	return slices.Concat(order[i:], order[:i])
+}
+
+// workerListable reports whether the pass lists hs: it was scanned, and the hub
+// gives its registered-worktree view.
+func workerListable(hs *reapHost) bool {
+	_, ok := hs.ops.(reap.WorktreeLister)
+	return ok && hs.viaHub && !hs.failed
+}
+
+// reapHost lists and judges one host on its share of the stage, hostsLeft
+// counting this host, and records in next where the host resumes. Listing uses
+// at most half of the share; the rows it read by then are judged.
+func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, hostsLeft int, next *workerCursor, note func(reapReceipt)) (workerRows, []error) {
+	rows := workerRows{Kept: map[string]int{}}
+	var deadline time.Time
+	if b, _ := ctx.Value(reapBudgetKey{}).(reapBudget); !b.deadline.IsZero() {
+		deadline = time.Now().Add(max(time.Until(b.deadline), 0) / time.Duration(hostsLeft))
+	}
+	hostCtx, cancel := reapStageUntil(ctx, deadline)
+	defer func() { cancel() }()
+	listCtx, cancelList := reapStageShare(hostCtx, 1, 2)
+	found := w.discover(hostCtx, listCtx, hs, note)
+	cancelList()
+	errs := found.errs
+	rows.Listed, rows.Candidates, rows.Partial = found.rows, len(found.cands), found.partial
+
+	var inv *workerInventory
+	if len(found.cands) > 0 {
+		// The inventories are the stage's read, not this host's: they run on
+		// the stage deadline and the host's share does not count their time.
+		started := time.Now()
+		var e error
+		if inv, e = w.inventory(ctx); e != nil {
+			errs = append(errs, e)
+		}
+		if !deadline.IsZero() {
+			cancel()
+			hostCtx, cancel = reapStageUntil(ctx, deadline.Add(time.Since(started)))
+		}
+		if inv == nil {
+			return rows, errs
+		}
+	}
+
+	// A host's share resumes after the candidate its last budget stopped before
+	// and wraps round, so a candidate behind a run of kept ones is reached on a
+	// later pass (worker_cursor.go).
+	drain := w.s.Config.Reap.WorktreeDrain.DrainPerHost(config.DefaultWorktreeDrainPerHost)
+	for _, c := range resumeWorkerCands(found.cands, next.Hosts[hs.host.Name]) {
+		if e := reapBudgetCheck(hostCtx, "worker worktree candidates"); e != nil {
+			next.stopAt(hs.host.Name, c.path)
+			return rows, append(errs, e)
+		}
+		if e := budgetCut(hostCtx, hostCtx.Err(), "worker worktree candidates"); e != nil {
+			next.stopAt(hs.host.Name, c.path)
+			return rows, append(errs, e)
+		}
+		if drain <= 0 {
+			// The cap only bounds removals; the rest wait for the next
+			// pass, so a host's backlog drains in bounded steps.
+			break
+		}
+		rec := w.evaluate(hostCtx, hs, c, inv.newest, inv.open, &errs)
+		if rec == nil {
+			next.stopAt(hs.host.Name, c.path)
+			return rows, errs
+		}
+		note(*rec)
+		if rec.Result == "removed" || rec.Result == "would-remove" {
+			rows.Removed++
+			drain--
+		} else {
+			rows.Kept[rec.Result+"|"+strings.SplitN(rec.Reason, ":", 2)[0]]++
+		}
+	}
+	if !found.failed {
+		next.clear(hs.host.Name)
+	}
+	return rows, errs
+}
+
+// workerInventory is the repository's PR branches: the newest closed PR per head
+// branch and the branches with an open one.
+type workerInventory struct {
+	newest map[string]*github.Pull
+	open   map[string]bool
+}
+
+// inventory reads the PR inventories, once per pass: the first call reads them
+// and reports a failed read, the later ones answer what it got. A nil inventory
+// means no candidate can be judged.
+func (w *workerPass) inventory(ctx context.Context) (*workerInventory, error) {
+	if w.inventoryRead {
+		return w.inv, nil
+	}
+	w.inventoryRead = true
+	closedLister, okClosed := w.s.GH.(legacyClosedLister)
+	openLister, okOpen := w.s.GH.(interface {
 		OpenPulls(context.Context, string, string) ([]github.Pull, error)
 	})
 	// Without the branch inventories the pass cannot decide any candidate, so
 	// every candidate keeps its row rather than reading as unmerged.
 	if !okClosed || !okOpen {
-		return errs
+		return nil, nil
 	}
-	closed, e := closedLister.AllClosedPulls(ctx, r.Name)
+	closed, e := closedLister.AllClosedPulls(ctx, w.r.Name)
 	if e != nil {
-		return append(errs, fmt.Errorf("worker worktrees: closed PR listing: %w", budgetCut(ctx, e, "closed PR listing")))
+		return nil, fmt.Errorf("worker worktrees: closed PR listing: %w", budgetCut(ctx, e, "closed PR listing"))
 	}
-	open, e := openLister.OpenPulls(ctx, r.Name, "")
+	open, e := openLister.OpenPulls(ctx, w.r.Name, "")
 	if e != nil {
-		return append(errs, fmt.Errorf("worker worktrees: open PR listing: %w", budgetCut(ctx, e, "open PR listing")))
+		return nil, fmt.Errorf("worker worktrees: open PR listing: %w", budgetCut(ctx, e, "open PR listing"))
 	}
 	// The newest closed PR of this repository per head branch decides, whether
 	// or not it merged: a newer closed-unmerged PR on a reused branch keeps the
@@ -137,80 +264,15 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 	newest := map[string]*github.Pull{}
 	for i := range closed {
 		p := &closed[i]
-		if !sameRepoHead(*p, r.Name) {
+		if !sameRepoHead(*p, w.r.Name) {
 			continue
 		}
 		if prev := newest[p.Head.Ref]; prev == nil || prev.Number < p.Number {
 			newest[p.Head.Ref] = p
 		}
 	}
-	openSet := openBranches(open, r.Name)
-	visits := make([]workerVisit, 0, total)
-	for _, hs := range order {
-		for _, c := range cands[hs] {
-			visits = append(visits, workerVisit{hs: hs, cand: c})
-		}
-	}
-	// A full stage resumes after the candidate its last budget stopped before
-	// and wraps round, so a candidate behind a run of kept ones is reached on a
-	// later pass (worker_cursor.go).
-	visits = resumeWorkerVisits(visits, order, from)
-	drain := map[*reapHost]int{}
-	rows := map[*reapHost]*workerRows{}
-	for _, hs := range order {
-		drain[hs] = s.Config.Reap.WorktreeDrain.DrainPerHost(config.DefaultWorktreeDrainPerHost)
-		rows[hs] = &workerRows{Candidates: len(cands[hs]), Kept: map[string]int{}}
-	}
-	cut := -1
-	for i, v := range visits {
-		if e := reapBudgetCheck(ctx, "worker worktree candidates"); e != nil {
-			errs = append(errs, e)
-			cut = i
-			break
-		}
-		if e := budgetCut(ctx, ctx.Err(), "worker worktree candidates"); e != nil {
-			errs = append(errs, e)
-			cut = i
-			break
-		}
-		if drain[v.hs] <= 0 {
-			// The cap only bounds removals; the rest wait for the next
-			// pass, so a host's backlog drains in bounded steps.
-			continue
-		}
-		rec := w.evaluate(ctx, v.hs, v.cand, newest, openSet, &errs)
-		if rec == nil {
-			continue
-		}
-		note(*rec)
-		if rec.Result == "removed" || rec.Result == "would-remove" {
-			rows[v.hs].Removed++
-			drain[v.hs]--
-		} else {
-			rows[v.hs].Kept[rec.Result+"|"+strings.SplitN(rec.Reason, ":", 2)[0]]++
-		}
-	}
-	// A stage the budget cut keeps its cursor at the candidate it stopped
-	// before; a stage that visited the whole order clears it. An unreadable
-	// cursor holds no position to keep, so it is cleared even when a skipped
-	// host left discovery incomplete.
-	switch {
-	case cut >= 0:
-		if e := w.stopAt(visits[cut]); e != nil {
-			errs = append(errs, e)
-		}
-	case discovered || w.unreadable:
-		if e := w.finished(from); e != nil {
-			errs = append(errs, e)
-		}
-	}
-	for _, hs := range order {
-		if e := s.Print(map[string]any{"action": "worker-worktrees", "repo": r.Name, "host": hs.host.Name,
-			"apply": acting, "candidates": rows[hs].Candidates, "removed": rows[hs].Removed, "kept": rows[hs].Kept}); e != nil {
-			errs = append(errs, e)
-		}
-	}
-	return errs
+	w.inv = &workerInventory{newest: newest, open: openBranches(open, w.r.Name)}
+	return w.inv, nil
 }
 
 // workerHostOrder visits the hosts in reap.worktree_drain.host_order first,
@@ -243,8 +305,15 @@ type workerPass struct {
 	acting       bool
 	now          time.Time
 	after        time.Duration
-	healthyCache map[string]bool
-	ancestry     map[string]bool
+	healthyCache map[string]workerAnswer
+	ancestry     map[string]workerAnswer
+	// inv is the pass's PR inventories, nil before the first candidate or after
+	// a failed read; inventoryRead keeps them to one read.
+	inv           *workerInventory
+	inventoryRead bool
+	// overran marks that a guarded removal of this pass ended after its host's
+	// share: it runs on its own bound, so it can take the later hosts' time.
+	overran bool
 	// resumable marks a durable stage: only it reads and records the resume
 	// cursor (worker_cursor.go).
 	resumable bool
@@ -253,6 +322,13 @@ type workerPass struct {
 	// cursorReadFailed prevents a later budget stop from overwriting a cursor
 	// that could not be read due to an I/O error.
 	cursorReadFailed bool
+}
+
+// workerAnswer is one cached GitHub answer: yes, no, or the error that left it
+// unknown. A read the budget cut is never cached.
+type workerAnswer struct {
+	ok  bool
+	err error
 }
 
 func cursorDecodeError(err error) bool {
@@ -281,16 +357,30 @@ type workerCand struct {
 	common string // the clone's git common dir
 }
 
+// workerListing is what discovery read of one host.
+type workerListing struct {
+	cands []workerCand
+	rows  int
+	// partial marks a listing the share cut after what rows counts.
+	partial bool
+	// failed marks a host not listed as far as it could be: a clone's list or
+	// identity read failed, or the cut came before any row. Its cursor entry
+	// stays.
+	failed bool
+	errs   []error
+}
+
 // discover lists every clone's registered worktrees on the hub host and keeps
 // the worker branches. Clones are the common dirs reap already knows from
 // panes, plus the configured clone `<work_root>/<repo>`; a worktree no pane,
-// receipt or job record names is still found.
-func (w *workerPass) discover(ctx context.Context, hs *reapHost, note func(reapReceipt)) ([]workerCand, []error) {
+// receipt or job record names is still found. listCtx bounds the listing and ctx
+// the identity proof of a guessed clone.
+func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note func(reapReceipt)) workerListing {
+	var out workerListing
 	lister, ok := hs.ops.(reap.WorktreeLister)
 	if !ok {
-		return nil, nil
+		return out
 	}
-	var errs []error
 	seen := map[string]bool{}
 	var clones []workerClone
 	add := func(c workerClone) {
@@ -316,18 +406,32 @@ func (w *workerPass) discover(ctx context.Context, hs *reapHost, note func(reapR
 	}
 	sort.Slice(clones, func(i, j int) bool { return clones[i].common < clones[j].common })
 	seenPath := map[string]bool{}
-	var out []workerCand
 	for _, clone := range clones {
-		rows, e := reap.ListWorktrees(ctx, lister, clone.common)
+		if out.partial {
+			break
+		}
+		rows, e := reap.ListWorktreesPartial(listCtx, lister, clone.common)
 		if e != nil {
-			// A repository not cloned on this host answers invalid args: that
-			// is an absence, not a failure. Anything else is reported once.
-			if reap.InvalidArgs(e) {
+			switch {
+			case listCtx.Err() != nil:
+				// The share cut the listing: not a failure of the host, and the
+				// rows read so far are judged.
+				out.partial = true
+				if !errors.Is(e, ErrReapRepoBudget) {
+					e = budgetCut(listCtx, e, "worktree list")
+				}
+				out.errs = append(out.errs, fmt.Errorf("%s worktree.list %s: %w", hs.host.Name, clone.common, e))
+			case reap.InvalidArgs(e):
+				// A repository not cloned on this host answers invalid args: that
+				// is an absence, not a failure. Anything else is reported once.
+				continue
+			default:
+				out.failed = true
+				out.errs = append(out.errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s worktree.list %s: %w", hs.host.Name, clone.common, e)))
 				continue
 			}
-			errs = append(errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s worktree.list %s: %w", hs.host.Name, clone.common, e)))
-			continue
 		}
+		out.rows += len(rows)
 		var listed []workerCand
 		for _, row := range rows {
 			if row.Detached || !strings.HasPrefix(row.Branch, workerBranchPrefix) {
@@ -358,7 +462,7 @@ func (w *workerPass) discover(ctx context.Context, hs *reapHost, note func(reapR
 				switch {
 				case e != nil:
 					errored = true
-					errs = append(errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s repository identity: %w", hs.host.Name, c.path, e)))
+					out.errs = append(out.errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s repository identity: %w", hs.host.Name, c.path, e)))
 				case wt == nil:
 					// A registered worktree whose directory is gone: stale,
 					// inconclusive.
@@ -370,7 +474,8 @@ func (w *workerPass) discover(ctx context.Context, hs *reapHost, note func(reapR
 				default:
 					proven, admitted = true, true
 				}
-				if proven {
+				// An ended share fails every later read the same way.
+				if proven || ctx.Err() != nil {
 					break
 				}
 			}
@@ -382,21 +487,28 @@ func (w *workerPass) discover(ctx context.Context, hs *reapHost, note func(reapR
 					// Only stale registrations: nothing proves or refutes the
 					// clone this pass. Skipped, not a pass error.
 					if e := w.noteInconclusiveClone(hs, clone, note); e != nil {
-						errs = append(errs, e)
+						out.errs = append(out.errs, e)
 					}
 				default:
-					errs = append(errs, fmt.Errorf("%s clone %s: repository identity not established", hs.host.Name, clone.main))
+					out.failed = true
+					// A proof the share cut has already reported that cut.
+					if ctx.Err() == nil {
+						out.errs = append(out.errs, fmt.Errorf("%s clone %s: repository identity not established", hs.host.Name, clone.main))
+					}
 				}
 				continue
 			}
 		}
 		for _, c := range listed {
 			seenPath[c.path] = true
-			out = append(out, c)
+			out.cands = append(out.cands, c)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
-	return out, errs
+	if out.partial && out.rows == 0 {
+		out.failed = true
+	}
+	sort.Slice(out.cands, func(i, j int) bool { return out.cands[i].path < out.cands[j].path })
+	return out
 }
 
 // inconclusiveCloneReason names the skipped row of a clone whose every
@@ -445,7 +557,8 @@ func repoSegment(repo string) string {
 	return repo
 }
 
-// evaluate decides one candidate and returns its row.
+// evaluate decides one candidate and returns its row, or nil when the budget cut
+// a read the decision needs: nothing is established, so nothing is recorded.
 func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, newest map[string]*github.Pull, open map[string]bool, errs *[]error) *reapReceipt {
 	rec := reapReceipt{Action: "remove-worktree", Repo: w.r.Name, Host: hs.host.Name, Cwd: c.path,
 		Worktree: c.path, Branch: c.branch, Head: c.head, Job: c.job, Source: workerSource}
@@ -465,20 +578,62 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	case open[c.branch]:
 		return keep("open-pr")
 	case p != nil && (p.Merged || p.MergedAt != nil):
-		if reason := w.merged(ctx, hs, c, p, errs); reason != "" {
-			return keep(reason)
+		reason, cut := w.merged(ctx, hs, c, p, errs)
+		if cut {
+			return nil
 		}
-	case p != nil:
-		// A closed-unmerged PR or none at all: the job has to be over.
-		if reason := w.unmerged(ctx, hs, c, p); reason != "" {
+		if reason != "" {
 			return keep(reason)
 		}
 	default:
-		if reason := w.unmerged(ctx, hs, c, nil); reason != "" {
+		// A closed-unmerged PR or none at all: the job has to be over.
+		reason, cut := w.unmerged(ctx, hs, c, p, errs)
+		if cut {
+			return nil
+		}
+		if reason != "" {
 			return keep(reason)
 		}
 	}
+	reason, cut := w.openSince(ctx, c.branch, errs)
+	if cut {
+		return nil
+	}
+	if reason != "" {
+		return keep(reason)
+	}
 	return w.remove(ctx, hs, c, &rec, errs)
+}
+
+// headPullLister asks GitHub for one branch's open PRs.
+type headPullLister interface {
+	OpenPullsByHead(context.Context, string, string) ([]github.Pull, error)
+}
+
+// Without the method nothing is removed, so the real client must keep it.
+var _ headPullLister = (*github.Client)(nil)
+
+// openSince reads branch's open PRs past the caches, right before a removal:
+// the inventory is read once per pass, and a PR can have opened since. It
+// returns as merged does.
+func (w *workerPass) openSince(ctx context.Context, branch string, errs *[]error) (reason string, cut bool) {
+	lister, ok := w.s.GH.(headPullLister)
+	if !ok {
+		return "open-pr-unread", false
+	}
+	open, e := lister.OpenPullsByHead(github.Uncached(ctx), w.r.Name, branch)
+	what := "open PR check " + branch
+	if cutRead(ctx, e, what, "open PR check", errs) {
+		return "", true
+	}
+	switch {
+	case e != nil:
+		*errs = append(*errs, fmt.Errorf("%s: %w", what, e))
+		return "open-pr-unread", false
+	case openBranches(open, w.r.Name)[branch]:
+		return "open-pr", false
+	}
+	return "", false
 }
 
 // paneUse names the pane evidence keeping path: the node's pane list includes
@@ -495,39 +650,52 @@ func paneUse(hs *reapHost, path string) string {
 
 // merged is the merged-PR rule: the merge is followed by a watch verdict that
 // is healthy, or by a revert whose own follow-up is green. It returns a keep
-// reason, or "" when the checkout may go.
-func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) string {
+// reason, or "" when the checkout may go; cut reports that the budget cut a
+// read, so there is no reason to give.
+func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
 	var mergedAt *time.Time
 	if p.MergedAt != nil {
 		mergedAt = parsedTime(*p.MergedAt)
 	}
 	if p.Base.Ref != w.r.Branch {
-		return "base-mismatch"
+		return "base-mismatch", false
 	}
 	if mergedAt == nil {
-		return "merged-at-unknown"
+		return "merged-at-unknown", false
 	}
 	// reap.worktree_after is an optional extra delay a host may set; zero is
 	// the default: the verdict, not the clock, decides.
 	if w.after > 0 && w.now.Sub(*mergedAt) < w.after {
-		return "too-young"
+		return "too-young", false
 	}
 	// A head the merged PR (and the base) does not contain is local work
 	// GitHub never got; it must never be removed, and the reason says so.
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
-		if !w.ancestor(ctx, c.head, p.Head.SHA, errs) && !w.ancestor(ctx, c.head, w.r.Branch, errs) {
-			return "unpushed"
+		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
+		// The base is asked only once the PR head has answered no. A failed or
+		// cut read is not made good by the other comparison, cached or not.
+		if e == nil && !ok {
+			ok, e = w.ancestor(ctx, c.head, w.r.Branch, errs)
+		}
+		switch {
+		case e != nil:
+			return unreadAnswer(e, "ancestry-unread")
+		case !ok:
+			return "unpushed", false
 		}
 	}
 	mergeSHA := p.MergeCommitSHA
 	if mergeSHA == "" {
 		fp, e := w.s.GH.Pull(github.Uncached(ctx), w.r.Name, p.Number)
+		if cutRead(ctx, e, fmt.Sprintf("PR %d merge commit", p.Number), "merge commit read", errs) {
+			return "", true
+		}
 		switch {
 		case e != nil:
-			*errs = append(*errs, fmt.Errorf("PR %d merge commit: %w", p.Number, budgetCut(ctx, e, "merge commit read")))
-			return "merge-commit-unknown"
+			*errs = append(*errs, fmt.Errorf("PR %d merge commit: %w", p.Number, e))
+			return "merge-commit-unknown", false
 		case fp.MergeCommitSHA == "":
-			return "merge-commit-unknown"
+			return "merge-commit-unknown", false
 		}
 		mergeSHA = fp.MergeCommitSHA
 	}
@@ -535,12 +703,15 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		WatchRevert(context.Context, string, int, string) (*github.Pull, error)
 	})
 	if !ok {
-		return "revert-check-unavailable"
+		return "revert-check-unavailable", false
 	}
 	recovery, e := watcher.WatchRevert(ctx, w.r.Name, p.Number, mergeSHA)
+	if cutRead(ctx, e, fmt.Sprintf("PR %d revert check", p.Number), "revert check", errs) {
+		return "", true
+	}
 	if e != nil {
-		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, budgetCut(ctx, e, "revert check")))
-		return "revert-check-failed"
+		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
+		return "revert-check-failed", false
 	}
 	if recovery != nil {
 		if recovery.MergedAt != nil {
@@ -549,59 +720,82 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 				// Reverted: the worktree goes once the revert's own follow-up
 				// is healthy. The head branch is never deleted, so the work
 				// stays fetchable from GitHub.
-				if recovery.MergeCommitSHA != "" && w.healthy(ctx, recovery.MergeCommitSHA, errs) {
-					return ""
+				if recovery.MergeCommitSHA != "" {
+					switch ok, e := w.healthy(ctx, recovery.MergeCommitSHA, errs); {
+					case ok:
+						return "", false
+					case e != nil:
+						return unreadAnswer(e, "verdict-unread")
+					}
 				}
-				return "reverted"
+				return "reverted", false
 			}
 		}
 		if recovery.State == "open" {
-			return "recovery-open"
+			return "recovery-open", false
 		}
 	}
-	if w.healthy(ctx, mergeSHA, errs) {
-		return ""
+	switch ok, e := w.healthy(ctx, mergeSHA, errs); {
+	case ok:
+		return "", false
+	case e != nil:
+		return unreadAnswer(e, "verdict-unread")
 	}
-	return "watch-pending"
+	return "watch-pending", false
+}
+
+// unreadAnswer is merged's result for a read that failed with e: reason, or a
+// cut when the budget ended the read.
+func unreadAnswer(e error, reason string) (string, bool) {
+	if errors.Is(e, ErrReapRepoBudget) {
+		return "", true
+	}
+	return reason, false
 }
 
 // unmerged is the closed-unmerged and no-PR rule: the hk job encoded by
 // wk/<job> on this host must be terminal. A PR binding another job refuses the
-// checkout instead of standing in for the branch's own job.
-func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull) string {
+// checkout instead of standing in for the branch's own job. It returns as
+// merged does.
+func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
 	job := c.job
 	if job == "" || !reap.ValidJobName(job) {
-		return "job-unknown"
+		return "job-unknown", false
 	}
 	if p != nil {
 		b, e := w.s.reapBind(ctx, w.r, *p)
+		if cutRead(ctx, e, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
+			return "", true
+		}
 		switch {
 		case e != nil:
-			return "job-binding-error"
+			return "job-binding-error", false
 		case b.Job != "" && b.Job != job:
-			return "job-conflict"
+			return "job-conflict", false
 		}
 	}
 	if w.records == nil {
-		return "job-unreadable"
+		return "job-unreadable", false
 	}
 	rec, e := w.records.job(ctx, job)
 	switch {
 	case errors.Is(e, integrations.ErrJobNotFound):
-		return "job-unknown"
+		return "job-unknown", false
+	case cutRead(ctx, e, "job "+job, "hk job lookup", errs):
+		return "", true
 	case e != nil:
-		return "job-unreadable"
+		return "job-unreadable", false
 	}
 	if !jobOnHost(rec, hs.host, c.branch) {
-		return "job-elsewhere"
+		return "job-elsewhere", false
 	}
 	if !terminalJobState(rec.State) {
 		if rec.State == "" {
-			return "job-active:unknown"
+			return "job-active:unknown", false
 		}
-		return "job-active:" + rec.State
+		return "job-active:" + rec.State, false
 	}
-	return ""
+	return "", false
 }
 
 // jobOnHost reports whether the job record names this host and this checkout's
@@ -628,7 +822,8 @@ func terminalJobState(state string) bool {
 // remove is the one removal path: re-read the pane list, revalidate the whole
 // candidate identity through the node, then ask the node's guarded removal
 // with the disposable list. A refusal is a row with its reason; nothing is
-// deleted here, so a refused removal leaves the checkout, draft included.
+// deleted here, so a refused removal leaves the checkout, draft included. A
+// budget cut in either read returns nil, as in evaluate.
 func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
 	keep := func(reason string) *reapReceipt {
 		rec.Result, rec.Reason = "skipped", reason
@@ -647,6 +842,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	// The pane list is a stale snapshot by now; a worker spawned into the
 	// checkout after discovery must stop the removal.
 	if e := hs.refreshPanes(ctx); e != nil {
+		if cutRead(ctx, e, hs.host.Name+" pane list", "pane list", errs) {
+			return nil
+		}
 		*errs = append(*errs, fmt.Errorf("%s pane list: %w", hs.host.Name, e))
 		rec.Error = receiptError(e)
 		return keep("pane-scan-failed")
@@ -657,6 +855,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	// Bind the policy to the checkout the node is about to act on: the same
 	// origin, common dir, path, branch and head that discovery proved.
 	wt, e := hs.ops.Inspect(ctx, c.path)
+	if cutRead(ctx, e, fmt.Sprintf("%s %s", hs.host.Name, c.path), "worktree inspect", errs) {
+		return nil
+	}
 	switch {
 	case e != nil:
 		*errs = append(*errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, e)))
@@ -670,6 +871,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	}
 	result, e := remover.WorktreeRemoveDisposable(ctx, c.path, c.head, w.r.Branch,
 		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, false)
+	if ctx.Err() != nil {
+		w.overran = true
+	}
 	if e != nil {
 		*errs = append(*errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, e)))
 		rec.Error = receiptError(e)
@@ -693,17 +897,37 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 }
 
 // healthy reports whether a watch verdict on main covers sha, cached for the
-// pass.
-func (w *workerPass) healthy(ctx context.Context, sha string, errs *[]error) bool {
+// pass. The error is the read that left the answer unknown.
+func (w *workerPass) healthy(ctx context.Context, sha string, errs *[]error) (bool, error) {
 	if v, ok := w.healthyCache[sha]; ok {
-		return v
+		return v.ok, v.err
 	}
 	ok, e := w.s.watchCovers(ctx, w.r, sha)
-	if e != nil {
-		*errs = append(*errs, fmt.Errorf("watch verdict: %w", budgetCut(ctx, e, "watch verdict")))
+	return w.answer(ctx, w.healthyCache, sha, workerAnswer{ok, e}, "watch verdict", "watch verdict", errs)
+}
+
+// answer reports a failed read and caches v. A read the budget cut comes back
+// wrapping ErrReapRepoBudget and is not cached: a later host has its own share.
+func (w *workerPass) answer(ctx context.Context, cache map[string]workerAnswer, key string, v workerAnswer, what, operation string, errs *[]error) (bool, error) {
+	if v.err != nil {
+		if cutRead(ctx, v.err, what, operation, errs) {
+			return false, ErrReapRepoBudget
+		}
+		*errs = append(*errs, fmt.Errorf("%s: %w", what, v.err))
+		v.ok = false
 	}
-	w.healthyCache[sha] = ok
-	return ok
+	cache[key] = v
+	return v.ok, v.err
+}
+
+// cutRead reports whether e is a read the budget ended, and records the cut.
+// Such a read established nothing, so nothing is decided on it.
+func cutRead(ctx context.Context, e error, what, operation string, errs *[]error) bool {
+	if e == nil || !repoBudgetFailure(ctx, e) {
+		return false
+	}
+	*errs = append(*errs, fmt.Errorf("%s: %w", what, budgetCut(ctx, e, operation)))
+	return true
 }
 
 // watchCovers reports whether a watch verdict on main covers sha: the last
@@ -737,28 +961,23 @@ func (s *Service) watchCovers(ctx context.Context, r config.Repo, sha string) (b
 
 // ancestor reports whether older is an ancestor of newer in this repository,
 // reading GitHub at most once per pair per pass. An unknown commit is not an
-// ancestor; a failed read is reported and treated the same way.
-func (w *workerPass) ancestor(ctx context.Context, older, newer string, errs *[]error) bool {
+// ancestor; a failed read is reported and returned as the error.
+func (w *workerPass) ancestor(ctx context.Context, older, newer string, errs *[]error) (bool, error) {
 	if older == "" || newer == "" {
-		return false
+		return false, nil
 	}
 	if older == newer {
-		return true
+		return true, nil
 	}
 	k := older + "\x00" + newer
 	if v, ok := w.ancestry[k]; ok {
-		return v
+		return v.ok, v.err
 	}
 	ok, e := w.s.GH.Ancestor(ctx, w.r.Name, older, newer)
-	switch {
-	case github.NotFound(e):
-		ok = false
-	case e != nil:
-		*errs = append(*errs, fmt.Errorf("ancestry %s..%s: %w", older, newer, budgetCut(ctx, e, "ancestry read")))
-		ok = false
+	if github.NotFound(e) {
+		ok, e = false, nil
 	}
-	w.ancestry[k] = ok
-	return ok
+	return w.answer(ctx, w.ancestry, k, workerAnswer{ok, e}, fmt.Sprintf("ancestry %s..%s", older, newer), "ancestry read", errs)
 }
 
 // under reports whether p sits inside root.

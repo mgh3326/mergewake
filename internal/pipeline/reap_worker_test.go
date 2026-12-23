@@ -27,6 +27,29 @@ const workerCommon = "/work/project/.git"
 type workerGH struct {
 	legacyGH
 	recovery *github.Pull
+	// headCalls lists the branches OpenPullsByHead was asked for; headErr
+	// fails it, and headCached counts calls that could have read a cache.
+	headCalls  []string
+	headErr    error
+	headCached int
+}
+
+// OpenPullsByHead answers from open, what GitHub holds now.
+func (g *workerGH) OpenPullsByHead(ctx context.Context, _, branch string) ([]github.Pull, error) {
+	g.headCalls = append(g.headCalls, branch)
+	if !github.IsFresh(ctx) {
+		g.headCached++
+	}
+	if g.headErr != nil {
+		return nil, g.headErr
+	}
+	var out []github.Pull
+	for _, p := range g.open {
+		if p.Head.Ref == branch {
+			out = append(out, p)
+		}
+	}
+	return out, nil
 }
 
 func (g *workerGH) WatchRevert(context.Context, string, int, string) (*github.Pull, error) {
