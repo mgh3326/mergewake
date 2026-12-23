@@ -29,7 +29,9 @@ type workerSeenHost struct {
 }
 
 // workerSeenEntry is one worker checkout, keyed by path: why it was kept and
-// since when. PR and JudgedAt are those of its last judgment.
+// since when. PR and JudgedAt are those of its last judgment. OpenPR is that
+// the last PR inventory read over it had an open PR from its branch: Reason can
+// name the pane evidence first, so it does not say.
 type workerSeenEntry struct {
 	Branch    string    `json:"branch"`
 	PR        int       `json:"pr,omitempty"`
@@ -37,6 +39,7 @@ type workerSeenEntry struct {
 	FirstSeen time.Time `json:"first_seen"`
 	LastSeen  time.Time `json:"last_seen"`
 	JudgedAt  time.Time `json:"judged_at,omitzero"`
+	OpenPR    bool      `json:"open_pr,omitempty"`
 }
 
 // workerSighting is what one pass saw of one host.
@@ -47,6 +50,9 @@ type workerSighting struct {
 	whole bool
 	// judged holds the row of every candidate judged, by path.
 	judged map[string]reapReceipt
+	// open is the branches with an open PR, nil when the pass did not read the
+	// inventory.
+	open map[string]bool
 }
 
 // The reasons of a kept entry no row names.
@@ -75,6 +81,9 @@ func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Ti
 			v = workerSeenEntry{Branch: c.branch, Reason: workerSeenNotJudged, FirstSeen: now}
 		}
 		v.LastSeen = now
+		if sight.open != nil {
+			v.OpenPR = sight.open[c.branch]
+		}
 		if judged {
 			v.PR, v.Reason, v.JudgedAt = rec.PR, rec.Reason, now
 			if rec.Result == "would-remove" {

@@ -196,6 +196,7 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, hostsLeft int, 
 		if inv == nil {
 			return rows, errs
 		}
+		sight.open = inv.open
 	}
 
 	// A host's share resumes after the candidate its last budget stopped before

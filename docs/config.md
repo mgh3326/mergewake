@@ -416,8 +416,11 @@ a shadow one included, also keeps `worker-worktrees-seen.json` in the
 repository's state: per host, one entry per `wk/` worktree the listing saw,
 keyed by path, with its `branch`, `pr`, why it was kept (`reason`: the last
 judgment's in full, `would-remove`, or `not-judged` when no pass has judged it
-yet) and `first_seen`, `last_seen` and `judged_at`. `first_seen` stays while the
-path keeps its branch. An entry goes when the checkout is removed or found gone,
+yet), `open_pr` and `first_seen`, `last_seen` and `judged_at`. `open_pr` (omitted
+when false) is that the pass's PR inventory had an open PR from the branch,
+judged or not, whatever `reason` names; a pass that did not read the inventory
+keeps the recorded value, and a new entry starts false. `first_seen` stays while
+the path keeps its branch. An entry goes when the checkout is removed or found gone,
 or when a whole listing, one neither cut nor failed, no longer names it. A pass
 whose pane scan was incomplete (the full pane list was not read, or a pane's cwd
 could not be inspected) does not count as a full listing. A whole listing covers
@@ -436,14 +439,20 @@ oldest first, and then, when some checkout is newly overdue, sends one `info`
 event to the repository's `lane` (the desk when it has none) with the two counts
 and the document's key, and no path or host. Newly overdue means `first_seen` is
 at least 48 h ago, `last_seen` at most 24 h ago (an older one is listed but may be
-gone), `reason` is not `open-pr` (an open PR's checkout is meant to be there; it
-is announced if it stays after the PR closes) and the same path and `first_seen`
+gone), the entry has no `open_pr` and its `reason` is not `open-pr` (an open PR's
+checkout is meant to be there; it is listed, and announced if it stays after the
+PR closes) and the same path and `first_seen`
 were not announced before. `first_seen` counts from when the record began, not
 from when the checkout was made. `kept-worktrees.json` in the repository's state
 holds the last `day` reported, the number of entries (`listed`) and the announced
 entries (`notified`). With nothing kept, the document says so once, after a day
-that listed something. The file moves only once the document and the event are
-done, so a failed one is tried again on the next pass. A state file that does not
+that listed something. The write and the event together get one deadline, the
+smaller of 30 s and a quarter of the repo budget the pass has left when the
+report starts (30 s without a budget), and a cancelled pass does not cut them.
+When that quarter is under 5 s a due report does nothing in that pass, with no
+error, and the next pass tries again. The file moves only once the document and
+the event are done, so a failed one, one the deadline ended included, is tried
+again on the next pass. A state file that does not
 decode is one stage error and the report starts from nothing; one that cannot be
 read is one stage error and nothing is written or sent.
 

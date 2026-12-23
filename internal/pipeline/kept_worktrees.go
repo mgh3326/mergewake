@@ -31,6 +31,26 @@ const (
 	keptStaleAfter = 24 * time.Hour
 )
 
+// The report's hk write and event run outside the pass budget, so together they
+// get the smaller of keptReportMax and a quarter of what the pass has left: a
+// hanging hk leaves the later stages their time. Under keptReportMin the report
+// waits for the next pass. Tests shorten both.
+var (
+	keptReportMax = 30 * time.Second
+	keptReportMin = 5 * time.Second
+)
+
+// keptReportLimit is that deadline for a report starting on ctx; false means
+// the pass has too little left to report.
+func keptReportLimit(ctx context.Context) (time.Duration, bool) {
+	b, _ := ctx.Value(reapBudgetKey{}).(reapBudget)
+	if b.deadline.IsZero() {
+		return keptReportMax, true
+	}
+	limit := min(time.Until(b.deadline)/4, keptReportMax)
+	return limit, limit >= keptReportMin
+}
+
 // keptWorktrees is the file kept-worktrees.json.
 type keptWorktrees struct {
 	// Day is the UTC date of the last day reported.
@@ -59,7 +79,8 @@ func decideKeptWorktrees(repo string, seen workerSeen, prev keptWorktrees, now t
 			}
 			// An open PR's checkout is meant to be there. It is not marked
 			// either, so it is announced if it stays after the PR closes.
-			if e.Reason == "open-pr" || now.Sub(e.FirstSeen) < keptOverdueAfter || now.Sub(e.LastSeen) > keptStaleAfter {
+			// The reason alone covers a file written before open_pr.
+			if e.OpenPR || e.Reason == "open-pr" || now.Sub(e.FirstSeen) < keptOverdueAfter || now.Sub(e.LastSeen) > keptStaleAfter {
 				continue
 			}
 			next.Notified[key] = e.FirstSeen
@@ -117,13 +138,16 @@ func keptWorktreesDocument(repo string, seen workerSeen, listed int, now time.Ti
 
 // reportKeptWorktrees writes the day's document and then tells the owner lane
 // of the checkouts newly overdue. The state moves only once both are done, so a
-// failed pass is tried again with the same document key and event id.
+// failed pass is tried again with the same document key and event id. Both calls
+// share one deadline (keptReportLimit).
 func (s *Service) reportKeptWorktrees(ctx context.Context, r config.Repo) (errs []error) {
 	path := filepath.Join(s.state(r.Name), "kept-worktrees.json")
 	defer lockPath(path)()
 	fail := func(what string, e error) []error {
 		return append(errs, fmt.Errorf("kept worktrees: %s: %w", what, e))
 	}
+	// Measured here, as the report starts, before its own file reads.
+	limit, enough := keptReportLimit(ctx)
 	now := s.now().UTC()
 	var prev keptWorktrees
 	// ReadJSON reports true once the bytes are read, so an error beside it is a
@@ -145,14 +169,15 @@ func (s *Service) reportKeptWorktrees(ctx context.Context, r config.Repo) (errs 
 	if e != nil {
 		return fail("seen file", e)
 	}
-	if !found {
+	if !found || !enough {
 		return errs
 	}
 	body, newly, next := decideKeptWorktrees(r.Name, seen, prev, now)
 	if body != nil {
 		slug := strings.ReplaceAll(r.Name, "/", "-")
 		key := "mergewake/kept-worktrees/" + slug
-		reportCtx, cancel := reportContext(ctx)
+		// As reportContext, it outlives a cancelled pass.
+		reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 		defer cancel()
 		if e := s.Sink.Record(reportCtx, key, body); e != nil {
 			return fail("document "+key, e)
