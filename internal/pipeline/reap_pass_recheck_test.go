@@ -65,6 +65,9 @@ func TestReapPassArchiveRechecksPanesBeforeDelete(t *testing.T) {
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("job dir a pane now uses was archived: %v; rows=%+v", err, f.rows(t))
 	}
+	if _, err := os.Stat(f.drive); !os.IsNotExist(err) {
+		t.Fatalf("archive destination was created for a job a pane uses: %v; rows=%+v", err, f.rows(t))
+	}
 	for _, r := range f.rows(t) {
 		if r.Result == "archived" {
 			t.Fatalf("job archived while a pane used it: %+v", r)

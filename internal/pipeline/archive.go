@@ -77,6 +77,10 @@ func (hs *reapHost) checkArchiveRemoval(ctx context.Context, root, job string) e
 	return nil
 }
 
+// archiveDeleteReadTimeout bounds the liveness read archive-jobs makes at the
+// delete boundary, where max_run no longer applies.
+const archiveDeleteReadTimeout = time.Minute
+
 // archiveRetry spaces retries of a job whose archive failed, so a persistent
 // hk or Drive outage costs one attempt per job per hour, not one per poll.
 const archiveRetry = time.Hour
@@ -742,12 +746,13 @@ hosts:
 						break hosts
 					} else {
 						timed.phase = "archive_apply"
-						// Bound the liveness read by max_run. Once deletion starts,
-						// use the caller context so the run timer cannot interrupt rm.
-						var deleteRefreshErr error
-						a.BeforeRemove = func(context.Context) error {
-							deleteRefreshErr = hs.checkArchiveRemoval(runCtx, root, job)
-							return deleteRefreshErr
+						// The apply has started, so max_run no longer stops it.
+						// The liveness read at the delete boundary runs on the
+						// caller's context with its own bound.
+						a.BeforeRemove = func(applyCtx context.Context) error {
+							readCtx, cancel := context.WithTimeout(applyCtx, archiveDeleteReadTimeout)
+							defer cancel()
+							return hs.checkArchiveRemoval(readCtx, root, job)
 						}
 						res, applyErr := a.Apply(ctx, p, now)
 						timed.phase = ""
@@ -770,13 +775,6 @@ hosts:
 							row.Result, row.Reason = "archived-retained", retentionReason(res.Retained)
 						} else {
 							row.Result = "archived"
-						}
-						if deadlineErr(deleteRefreshErr) {
-							row.Result, row.Reason = "skipped", "pane-scan-failed"
-							stoppedOnBudget = true
-							unscannedReasons[h.Name] = "max_run deadline during archive delete pane refresh"
-							unscannedStart = entered - 1
-							countPendingEligible(jobIndex)
 						}
 						if applyErr != nil && errors.Is(ctx.Err(), context.Canceled) {
 							unscannedReasons[h.Name] = "caller cancelled during archive apply"
