@@ -93,6 +93,7 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 	lastVisited := map[string]string{}
 	nextHost := from.NextHost
 	var budgetStopped bool
+	var unread error // the pass's first failed GitHub push check
 	for hostIndex, hs := range orderedHosts {
 		if err := reapBudgetCheck(ctx, "orphan worktree discovery"); err != nil {
 			errs = append(errs, err)
@@ -212,12 +213,34 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				break
 			}
 			kind := orphanWorktreeKind(entry)
+			prior, hadPrior := lastVisited[visit.host]
 			rec := reapReceipt{Action: orphanWorktreeAction, Repo: r.Name, Host: hs.host.Name, Worktree: entry.Path, Branch: entry.Branch, Kind: kind}
 			keep := func(reason string) {
 				lastVisited[visit.host] = entry.Path
 				rec.Result, rec.Reason = "kept", reason
 				note(rec)
 				counts[hs.host.Name+"\x00"+kind]++
+			}
+			// unpushed handles a failed push check and reports whether the
+			// budget cut it: that ends the stage and leaves this candidate,
+			// with no row, to the next pass.
+			unpushed := func(err error) bool {
+				if !errors.Is(err, ErrReapRepoBudget) {
+					keep("pushed-check-unread")
+					if unread == nil {
+						unread = err
+					}
+					return false
+				}
+				if hadPrior {
+					lastVisited[visit.host] = prior
+				} else {
+					delete(lastVisited, visit.host)
+				}
+				errs = append(errs, err)
+				budgetStopped = true
+				nextHost = visit.host
+				return true
 			}
 			if entry.Locked {
 				keep("locked")
@@ -253,7 +276,25 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 					errs = append(errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s orphan worktrees inspect: %w", hs.host.Name, err)))
 					break
 				}
-				if reason := orphanHubEvidenceReason(r, entry, wt, evidence, s.Config.ReapRegenerable(r), age, s.now()); reason != "" {
+				reason := orphanHubEvidenceReason(r, entry, wt, evidence, s.Config.ReapRegenerable(r), age, s.now())
+				if reason == "commits-not-proven-pushed" && entry.Detached {
+					// Ask GitHub only when the push is all that keeps the checkout.
+					taken := *evidence
+					taken.Merged = true
+					if orphanHubEvidenceReason(r, entry, wt, &taken, s.Config.ReapRegenerable(r), age, s.now()) == "" {
+						proven, err := s.orphanCommitMerged(ctx, r, wt.Head)
+						if err != nil {
+							if unpushed(err) {
+								break
+							}
+							continue
+						}
+						if proven {
+							reason = ""
+						}
+					}
+				}
+				if reason != "" {
 					keep(reason)
 					continue
 				}
@@ -285,8 +326,14 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				keep(reason)
 				continue
 			}
-			pushed, e := orphanWorktreePushed(ctx, hs.exec, entry.Path, wt.Head, wt.Branch, r.Branch)
-			if e != nil || !pushed {
+			pushed, e := s.orphanLocalPushed(ctx, r, hs, entry, wt.Head, wt.Branch)
+			if e != nil {
+				if unpushed(e) {
+					break
+				}
+				continue
+			}
+			if !pushed {
 				keep("commits-not-proven-pushed")
 				continue
 			}
@@ -327,7 +374,13 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				keep(reason)
 				continue
 			}
-			if pushed, e := orphanWorktreePushed(ctx, hs.exec, entry.Path, fresh.Head, fresh.Branch, r.Branch); e != nil || !pushed {
+			if pushed, e = s.orphanLocalPushed(ctx, r, hs, entry, fresh.Head, fresh.Branch); e != nil {
+				if unpushed(e) {
+					break
+				}
+				continue
+			}
+			if !pushed {
 				keep("commits-not-proven-pushed")
 				continue
 			}
@@ -363,6 +416,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 		if budgetStopped {
 			break
 		}
+	}
+	if unread != nil {
+		errs = append(errs, fmt.Errorf("orphan worktrees pushed check: %w", unread))
 	}
 	if durable && (len(lastVisited) != 0 || nextHost != from.NextHost || (!budgetStopped && len(lastVisited) == 0)) {
 		if from.Hosts == nil {

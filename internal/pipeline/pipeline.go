@@ -76,6 +76,10 @@ type Service struct {
 	// ancestorOnBase and cleanMerged cache the base-merge checks of base_merge.go
 	// that came back true (see baseMergeMu).
 	ancestorOnBase, cleanMerged map[string]bool
+	// orphanPushed remembers the merged-PR push proof by repository and commit
+	// (see orphanCommitMerged), guarded by orphanPushedMu: a zero time is a
+	// proof, any other time is when GitHub last answered no.
+	orphanPushed map[[2]string]time.Time
 	// reapBinds caches each merged PR's task/job binding for reap (see
 	// reapBinding), guarded by reapBindMu.
 	reapBinds map[string]reapBinding
