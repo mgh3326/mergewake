@@ -451,14 +451,15 @@ func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, ba
 }
 
 // WorktreePrune runs on a mutation context, not the repository budget: a
-// budget that ends while the prune runs does not drop its answer.
+// budget that ends while the prune runs does not drop its answer. The error is
+// the node's answer as it is, not a budget cut: the caller classifies it.
 func (o timedHubOps) WorktreePrune(ctx context.Context, common string, olderThanS int64, dryRun bool) (reap.WorktreePruneResult, error) {
 	st := time.Now()
 	mutationCtx, cancel := reap.MutationContext(ctx)
 	defer cancel()
 	v, e := o.Ops.(reap.WorktreePruner).WorktreePrune(mutationCtx, common, olderThanS, dryRun)
 	o.measure("worktree-prune", st)
-	return v, budgetCut(ctx, e, "worktree registration prune")
+	return v, e
 }
 
 type reapTimedJobs struct {

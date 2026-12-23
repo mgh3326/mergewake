@@ -543,7 +543,7 @@ func TestPanewirePassPostsPaneFindings(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, want := range []string{"example/project#7", shaA, "detached at the head", "default lens", "Author model family: anthropic", "J='" + filepath.Dir(arg(sp, "-p")) + "'", "$J/findings.json", "git rev-parse HEAD", `{"refused":`, "panewire done " + arg(sp, "-l"), "## PR context", "CLAIMED DECISIONS", "Headless stays the default executor."} {
+	for _, want := range []string{"example/project#7", shaA, "detached at the head", "default lens", "Author model family: anthropic", "J='" + filepath.Dir(arg(sp, "-p")) + "'", "$J/findings.json", "git rev-parse HEAD", `{"refused":`, "panewire done \"${ARBITER_JOB:-" + arg(sp, "-l") + "}\"", "## PR context", "CLAIMED DECISIONS", "Headless stays the default executor."} {
 		if !strings.Contains(string(brief), want) {
 			t.Fatalf("brief lacks %q:\n%s", want, brief)
 		}
@@ -652,7 +652,7 @@ func TestPanewireLargeDeltaBriefCompletesBothPasses(t *testing.T) {
 		if len(body) <= 64<<10 || len(prompt) > 2048 || !strings.Contains(string(prompt), "'handoffkeep' attach get "+id) || !bytes.Equal(runner.sink.files[id], body) {
 			t.Fatalf("brief=%d prompt=%d attachment preserved=%v", len(body), len(prompt), bytes.Equal(runner.sink.files[id], body))
 		}
-		for _, want := range []string{"review round 2", "## Delta to review", strings.TrimSpace(large), "panewire done " + arg(sp, "-l")} {
+		for _, want := range []string{"review round 2", "## Delta to review", strings.TrimSpace(large), "panewire done \"${ARBITER_JOB:-" + arg(sp, "-l") + "}\""} {
 			if !strings.Contains(string(body), want) {
 				t.Fatalf("complete brief lost %q", want[:min(len(want), 80)])
 			}
@@ -1093,7 +1093,7 @@ func TestPanewireRemotePaneReturnsFindingsOnRecord(t *testing.T) {
 			}
 			label := arg(sp, "-l")
 			brief, _ := os.ReadFile(arg(sp, "-p"))
-			if !strings.Contains(string(brief), "panewire done "+label+` --result "$J/findings.json"`) {
+			if !strings.Contains(string(brief), "panewire done \"${ARBITER_JOB:-"+label+"}\" --result \"$J/findings.json\"") {
 				t.Fatalf("brief lacks panewire done --result:\n%s", brief)
 			}
 			if strings.Contains(string(brief), "attach put") || strings.Contains(string(brief), "panewire emit") {
