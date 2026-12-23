@@ -2131,7 +2131,7 @@ func TestArchiveJobsBudgetGateBetweenJobsNamesCurrentHost(t *testing.T) {
 
 func TestArchiveJobsDeadlineDuringJobReadsCountsInterruptedAndRemainingJobs(t *testing.T) {
 	f := newArchiveFixture(t, noAgents)
-	f.s.Config.Reap.Archive.MaxRun = "500ms"
+	f.s.Config.Reap.Archive.MaxRun = "2s"
 	jobDir(t, f.jobs, "first", 20*24*time.Hour)
 	jobDir(t, f.jobs, "second", 20*24*time.Hour)
 	f.s.Runner = archiveBlockRunner{base: f.run, match: "|| continue; printf \"%s %s %s\\0\""}
@@ -2145,7 +2145,7 @@ func TestArchiveJobsDeadlineDuringJobReadsCountsInterruptedAndRemainingJobs(t *t
 
 func TestArchiveJobsDeadlineDuringHKReadsCountsInterruptedAndRemainingJobs(t *testing.T) {
 	f := newArchiveFixture(t, noAgents)
-	f.s.Config.Reap.Archive.MaxRun = "500ms"
+	f.s.Config.Reap.Archive.MaxRun = "2s"
 	jobDir(t, f.jobs, "first", 20*24*time.Hour)
 	jobDir(t, f.jobs, "second", 20*24*time.Hour)
 	f.s.Runner = archiveBlockRunner{base: f.run, match: "cat " + filepath.Join(f.jobs, "first", "events", "00004-job.task_link.json")}

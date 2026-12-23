@@ -47,6 +47,11 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     # GitHub often leaves arm64 macOS jobs without a runner and cancels them, which fails deploy-ok (hk 10223).
     runs-on: ${{ (github.event_name == 'workflow_run' && vars.PANEWIRE_POST_MAC_RUNNER) || 'macos-26-intel' }}
+    # internal/pipeline has its own runner: next to the other packages it took 571 s on an Intel runner, and go test stops a package at 600 s.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [pipeline, rest]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -62,13 +67,24 @@ jobs:
       - name: go test
         env:
           PACKAGES: ${{ inputs.packages }}
+          PART: ${{ matrix.part }}
         run: |
+          packages=(./...)
           if [ -n "$PACKAGES" ] && [ "$PACKAGES" != all ]; then
             read -r -a packages <<< "$PACKAGES"
-            go test "${packages[@]}"
-          else
-            go test ./...
           fi
+          listed=$(go list "${packages[@]}")
+          pipeline="$(go list -m)/internal/pipeline"
+          if [ "$PART" = pipeline ]; then
+            selected=$(grep -x -F "$pipeline" <<< "$listed" || true)
+          else
+            selected=$(grep -v -x -F "$pipeline" <<< "$listed" || true)
+          fi
+          if [ -z "$selected" ]; then
+            echo "no package of this part was asked for"
+            exit 0
+          fi
+          xargs go test <<< "$selected"
   release-build:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ${{ (github.event_name == 'workflow_run' && vars.PANEWIRE_POST_LINUX_RUNNER) || 'ubuntu-latest' }}
