@@ -14,6 +14,7 @@ import (
 
 	"github.com/mgh3326/mergewake/internal/config"
 	"github.com/mgh3326/mergewake/internal/fsutil"
+	"github.com/mgh3326/mergewake/internal/github"
 	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
@@ -31,13 +32,20 @@ type keptSink struct {
 	// tried holds every write's key, docs the bodies that landed.
 	tried, docs []string
 	err         error
+	// on, when set, sees each write's context and can fail it.
+	on func(context.Context) error
 }
 
-func (s *keptSink) Record(_ context.Context, key string, data []byte) error {
+func (s *keptSink) Record(ctx context.Context, key string, data []byte) error {
 	if !strings.HasPrefix(key, "mergewake/kept-worktrees/") {
 		return nil
 	}
 	s.tried = append(s.tried, key)
+	if s.on != nil {
+		if err := s.on(ctx); err != nil {
+			return err
+		}
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -291,6 +299,7 @@ func TestKeptWorktreeOverdueEdges(t *testing.T) {
 		{"last seen 24h ago", 72 * time.Hour, 24 * time.Hour, "dirty", true},
 		{"last seen over 24h ago", 72 * time.Hour, 24*time.Hour + time.Second, "dirty", false},
 		{"open PR", 72 * time.Hour, time.Hour, "open-pr", false},
+		{"pane in use, no open PR", 72 * time.Hour, time.Hour, "pane-in-use", true},
 		{"open PR unread", 72 * time.Hour, time.Hour, "open-pr-unread", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -539,5 +548,236 @@ func TestKeptWorktreeReapFailureLetsLaterStagesRun(t *testing.T) {
 	}
 	if _, err := os.Stat(f.s.livenessStateFile()); err != nil {
 		t.Fatalf("the liveness step did not run: %v", err)
+	}
+}
+
+// keptNotifier shows on each kept-worktree event's context, which can fail it.
+type keptNotifier struct {
+	*laneFailNotifier
+	on func(context.Context) error
+}
+
+func (n keptNotifier) Notify(ctx context.Context, e integrations.Event) error {
+	if strings.HasPrefix(e.ID, "mergewake-kept-worktrees-") {
+		if err := n.on(ctx); err != nil {
+			return err
+		}
+	}
+	return n.laneFailNotifier.Notify(ctx, e)
+}
+
+// A hanging hk write or event ends at the report's deadline, so the reviewer
+// sweep and liveness still run in the same pass.
+func TestKeptWorktreeReapHangingCall(t *testing.T) {
+	// A short limit under a long budget: the hang is brief and the rest of the
+	// pass has room on a slow host. TestKeptWorktreeDeadline holds the quarter.
+	limit, floor := keptReportMax, keptReportMin
+	keptReportMax, keptReportMin = 200*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { keptReportMax, keptReportMin = limit, floor })
+	hang := func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	for _, tc := range []struct {
+		name, want string
+		set        func(*Service, *keptSink, *laneFailNotifier)
+	}{
+		{"document", "kept worktrees: document " + keptDocKey,
+			func(_ *Service, sink *keptSink, _ *laneFailNotifier) { sink.on = hang }},
+		{"event", "kept worktrees: event",
+			func(s *Service, _ *keptSink, notes *laneFailNotifier) { s.Notifier = keptNotifier{notes, hang} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, sink, notes, path := keptReap(t)
+			tc.set(f.s, sink, notes)
+			f.s.Now = func() time.Time { return reviewerNow }
+			// Overdue on the sweep's clock too, so there is an event to send.
+			first := reviewerNow.Add(-72 * time.Hour).UTC()
+			writeKeptJSON(t, f.s.workerSeenPath(testRepo.Name), workerSeen{Hosts: map[string]workerSeenHost{"node": {
+				ListedAt: first, Entries: map[string]workerSeenEntry{path: {Branch: "wk/a1", Reason: "job-active:claimed", FirstSeen: first, LastSeen: first}},
+			}}})
+			// Under the 30 s an unbounded report would take.
+			f.s.Config.Reap.RepoBudget = "10s"
+			writeKeptJSON(t, keptStatePath(f.s), keptWorktrees{Day: "2020-01-01", Listed: 1, Notified: map[string]time.Time{}})
+			before := keptBytes(t, keptStatePath(f.s))
+			label := reviewerLabelFor(401, 3*24*time.Hour)
+			checkout := "/work/" + label + reviewerCheckoutSuffix
+			f.hub.detached = map[string]bool{checkout: true}
+			seedDecisionRows(t, f.s, testRepo.Name, map[string]any{"command": "reviewer-cleanup", "value": map[string]any{
+				"pr": 401, "label": label, "host": "node-a", "pane": "w1:p3"}})
+
+			err := f.s.Reap(context.Background(), testRepo, 0, Options{})
+			if err == nil || strings.Count(err.Error(), tc.want) != 1 || strings.Count(err.Error(), "kept worktrees:") != 1 ||
+				!errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReapRepoBudget) {
+				t.Fatalf("pass error %v, want one %q", err, tc.want)
+			}
+			if got := f.removed(); !slices.Contains(got, checkout) {
+				t.Fatalf("removed %v, want the reviewer sweep's %s", got, checkout)
+			}
+			if _, err := os.Stat(f.s.livenessStateFile()); err != nil {
+				t.Fatalf("the liveness step did not run: %v", err)
+			}
+			if got := keptBytes(t, keptStatePath(f.s)); got != before {
+				t.Fatalf("state %s, want %s", got, before)
+			}
+		})
+	}
+}
+
+// The write and the event share one deadline: 30 s, or a quarter of what the
+// pass has left when that is less.
+func TestKeptWorktreeDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// budget is what the pass has left, none when zero.
+		budget, want time.Duration
+	}{
+		{"no budget", 0, 30 * time.Second},
+		{"a quarter over 30s", 200 * time.Second, 30 * time.Second},
+		{"a quarter under 30s", 40 * time.Second, 10 * time.Second},
+		{"a quarter just over 5s", 24 * time.Second, 6 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := keptDue(t)
+			ctx := context.Background()
+			if tc.budget > 0 {
+				ctx = budgetCtx(t, tc.budget)
+			}
+			// Another cancel does not stop the two calls.
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			var deadlines []time.Time
+			see := func(c context.Context) error {
+				d, ok := c.Deadline()
+				if !ok || c.Err() != nil {
+					return errors.New("no live deadline")
+				}
+				deadlines = append(deadlines, d)
+				return nil
+			}
+			f.sink.on, f.s.Notifier = see, keptNotifier{f.notes, see}
+			start := time.Now()
+			if errs := f.s.reportKeptWorktrees(ctx, f.repo); len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
+				t.Fatalf("deadlines %v, want one for both calls", deadlines)
+			}
+			if got := deadlines[0].Sub(start); got > tc.want+time.Second/2 || got < tc.want-time.Second/2 {
+				t.Fatalf("deadline in %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// Under 5 s the report waits: no call, no error, no state, for an empty record
+// too. The next pass with enough budget reports.
+func TestKeptWorktreeTooLittleBudget(t *testing.T) {
+	f, before := keptDue(t)
+	for _, left := range []time.Duration{19 * time.Second, 0} {
+		ctx := budgetCtx(t, left)
+		if errs := f.s.reportKeptWorktrees(ctx, f.repo); len(errs) != 0 {
+			t.Fatal(errs)
+		}
+	}
+	if len(f.sink.tried) != 0 || len(f.notes.events) != 0 || keptBytes(t, f.statePath()) != before {
+		t.Fatalf("documents %v, events %+v, state %s", f.sink.tried, f.notes.events, keptBytes(t, f.statePath()))
+	}
+	if errs := f.s.reportKeptWorktrees(budgetCtx(t, 40*time.Second), f.repo); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if len(f.sink.docs) != 1 || len(f.notes.events) != 1 {
+		t.Fatalf("documents %d, events %+v, want one of each", len(f.sink.docs), f.notes.events)
+	}
+
+	empty := newKeptFix(t)
+	writeKeptJSON(t, empty.s.workerSeenPath(empty.repo.Name), keptRecord(nil))
+	if errs := empty.s.reportKeptWorktrees(budgetCtx(t, 19*time.Second), empty.repo); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if got := keptBytes(t, empty.statePath()); got != "" {
+		t.Fatalf("state %s, want none", got)
+	}
+}
+
+// An open PR's checkout is not announced whatever reason keeps it; once the PR
+// closes and the checkout stays, it is announced once.
+func TestKeptWorktreeReapOpenPRWithPaneEvidence(t *testing.T) {
+	inUse := func(f *shareFix, path string) {
+		f.hub.agents["panes"] = []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": path}}
+	}
+	scanFails := func(f *shareFix, _ string) { f.hub.agents["panes_ok"] = false }
+	for _, tc := range []struct {
+		name, reason string
+		pane         func(*shareFix, string)
+		openPR       bool
+	}{
+		{"pane-in-use", "pane-in-use", inUse, true},
+		{"pane-scan-failed", "pane-scan-failed", scanFails, true},
+		{"pane-in-use without an open PR", "pane-in-use", inUse, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, sink, notes, path := keptReap(t)
+			tc.pane(f, path)
+			if tc.openPR {
+				p := workerPR(41, false, "")
+				p.State, p.Head.Ref = "open", "wk/a1"
+				f.gh.open = []github.Pull{p}
+			}
+			// pass runs one Reap on the day-th day and returns what the report
+			// has marked.
+			pass := func(day int) map[string]time.Time {
+				now := seenNow(1).Add(time.Duration(day) * 24 * time.Hour)
+				f.s.Now = func() time.Time { return now }
+				// A failed pane scan is the pass's error; only the report's
+				// would matter here.
+				if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil && strings.Contains(err.Error(), "kept worktrees") {
+					t.Fatal(err)
+				}
+				if got := f.seenFile(t).Hosts["node"].Entries[path].Reason; got != tc.reason {
+					t.Fatalf("day %d reason %q, want %q", day, got, tc.reason)
+				}
+				if len(sink.docs) != day+1 || !slices.Contains(keptPaths(sink.docs[day]), path) {
+					t.Fatalf("day %d documents %q, want %s listed", day, sink.docs, path)
+				}
+				var state keptWorktrees
+				if _, err := fsutil.ReadJSON(keptStatePath(f.s), &state); err != nil {
+					t.Fatal(err)
+				}
+				return state.Notified
+			}
+
+			marked, events := pass(0), len(keptEvents(notes))
+			if tc.openPR {
+				if events != 0 || len(marked) != 0 {
+					t.Fatalf("open PR: events %d, marked %v, want neither", events, marked)
+				}
+			} else if events != 1 || len(marked) != 1 {
+				t.Fatalf("events %d, marked %v, want one of each", events, marked)
+			}
+			f.gh.open = nil
+			for day := 1; day <= 2; day++ {
+				if marked := pass(day); len(keptEvents(notes)) != 1 || len(marked) != 1 {
+					t.Fatalf("day %d: events %+v, marked %v, want one of each", day, keptEvents(notes), marked)
+				}
+			}
+		})
+	}
+}
+
+// A file written before open_pr still keeps its open-pr entries quiet.
+func TestKeptWorktreeOldSeenFile(t *testing.T) {
+	f := newKeptFix(t)
+	old := `{"hosts":{"node":{"listed_at":"2026-12-23T22:30:00Z","entries":{"/work/a.wt":` +
+		`{"branch":"wk/a","pr":7,"reason":"open-pr","first_seen":"2026-12-20T00:00:00Z","last_seen":"2026-12-23T22:30:00Z"}}}}}`
+	path := f.s.workerSeenPath(f.repo.Name)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(old), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if errs := f.run(); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if len(f.sink.docs) != 1 || !slices.Equal(keptPaths(f.sink.docs[0]), []string{"/work/a.wt"}) || len(f.notes.events) != 0 {
+		t.Fatalf("documents %q, events %+v, want the entry listed only", f.sink.docs, f.notes.events)
 	}
 }

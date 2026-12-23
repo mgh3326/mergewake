@@ -474,6 +474,65 @@ func TestWorkerSeenRemovedCheckout(t *testing.T) {
 	}
 }
 
+// open_pr follows the pass's PR inventory for every listed checkout, judged or
+// not, and keeps its value when the pass did not read the inventory.
+func TestWorkerSeenOpenPR(t *testing.T) {
+	f := newShareFix(t)
+	f.s.Config.Reap.WorktreeDrain.PerHost = 1
+	openPR := func(job string, number int) {
+		p := workerPR(number, false, "")
+		p.State, p.Head.Ref = "open", "wk/"+job
+		f.gh.open = append(f.gh.open, p)
+	}
+	// a0 is judged and kept for its pane, a1 takes the one removal, so a2 and
+	// a3 are listed and not judged.
+	judged := f.add("node", "a0", "claimed")
+	f.hub.agents["panes"] = []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": judged}}
+	openPR("a0", 40)
+	f.add("node", "a1", "completed")
+	f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+	unjudged := f.add("node", "a2", "claimed")
+	openPR("a2", 42)
+	plain := f.add("node", "a3", "claimed")
+	var added string
+	check := func(what string, want map[string]bool) {
+		t.Helper()
+		entries := f.seenFile(t).Hosts["node"].Entries
+		for path, open := range want {
+			if e, ok := entries[path]; !ok || e.OpenPR != open {
+				t.Fatalf("%s: %s entry %+v (present %v), want open_pr %v", what, path, e, ok, open)
+			}
+		}
+	}
+
+	f.at(1)
+	if _, errs := f.stage(t, 0); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	check("read", map[string]bool{judged: true, unjudged: true, plain: false})
+	entries := f.seenFile(t).Hosts["node"].Entries
+	if entries[judged].Reason != "pane-in-use" || entries[unjudged].Reason != "not-judged" {
+		t.Fatalf("entries %+v, want a0 pane-in-use and a2 not judged", entries)
+	}
+
+	f.unlist("/work/a1.wt")
+	added = f.add("node", "a4", "claimed")
+	openPR("a4", 44)
+	f.gh.closedErr = map[string]error{testRepo.Name: errors.New("listing down")}
+	f.at(2)
+	if _, errs := f.stage(t, 0); len(errs) != 1 {
+		t.Fatalf("errors %v, want the listing's", errs)
+	}
+	check("unread", map[string]bool{judged: true, unjudged: true, plain: false, added: false})
+
+	f.gh.open, f.gh.closedErr = nil, nil
+	f.at(3)
+	if _, errs := f.stage(t, 0); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	check("closed", map[string]bool{judged: false, unjudged: false, plain: false, added: false})
+}
+
 // Only a durable stage reads or writes the file, a shadow one included.
 func TestWorkerSeenDryRunAndShadow(t *testing.T) {
 	t.Run("dry run", func(t *testing.T) {
