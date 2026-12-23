@@ -491,7 +491,8 @@ Before a worktree is planned or removed, the pass requires all four checks:
 1. `git --no-optional-locks status --porcelain --ignored` reports no modified
    or untracked files, and every ignored path matches `reap.regenerable`.
 2. Its `HEAD` is an ancestor of the fetch-free `origin/<default branch>` ref,
-   or its configured upstream ref resolves to the exact `HEAD` commit.
+   or its configured upstream ref resolves to the exact `HEAD` commit. A
+   detached checkout can also be proven by a merged PR (below).
 3. The newest of the gitdir `index`, `HEAD`, `logs/HEAD`, and worktree root
    mtimes is older than `min_age`.
 4. A fresh full pane-cwd scan finds no pane using the path; acting passes
@@ -522,7 +523,15 @@ Hub candidates are kept with the first applicable reason:
 - `locked`, `modified-file`, `ignored-list-truncated`, or
   `ignored-file-not-regenerable` for lock or status evidence.
 - `commits-not-proven-pushed` when neither merge nor an exact upstream tip
-  proves the candidate's HEAD. A detached worktree must be merged.
+  proves the candidate's HEAD. A detached worktree has no upstream, so GitHub is
+  asked about its full commit id: it counts as pushed when at least one merged
+  PR into the repository's configured branch lists it and no open PR does. A
+  commit proven once stays proven while the process runs, and a "no" is asked
+  again after 24 h. A hub host asks only when nothing else in the evidence keeps
+  the worktree; the daemon's own host asks as soon as the merge check fails.
+  Ssh hosts do not ask.
+- `pushed-check-unread` when that GitHub read fails. The stage reports one error
+  for the pass, and the next pass asks again.
 - `younger-than-min-age-or-age-unknown` for a missing, future, or too recent
   touch time.
 - `process-scan-unavailable` for a missing process result, or
