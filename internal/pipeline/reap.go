@@ -1566,6 +1566,13 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		pruneCtx, cancelPrune := reapStageShare(ctx, 1, 8)
 		errs = append(errs, s.reapRegistrationPrune(pruneCtx, r, hosts, acting, !o.DryRun, note)...)
 		cancelPrune()
+		// The kept-worktree report reads the record the worker stage saved
+		// (kept_worktrees.go). It runs before the budget check below, which ends
+		// a busy repository's pass.
+		if acting {
+			reapStage(ctx, "kept worktrees")
+			errs = append(errs, s.reportKeptWorktrees(ctx, r)...)
+		}
 	}
 	reapStage(ctx, "reviewer sweep")
 	if e := reapBudgetCheck(ctx, "reviewer sweep, balance, orphan scan and archive"); e != nil {
