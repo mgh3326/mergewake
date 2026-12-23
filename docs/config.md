@@ -503,12 +503,20 @@ an `orphan-worktree` row with `would-remove` or `kept`; the `kind` is `exp`,
 `detached`, `branch`, `worker-owned`, or `other`. The CLI also prints counts by
 host and kind for routing-policy review before `act` is enabled.
 
-On hub hosts, the stage uses the clone's listed physical path when it uniquely
-identifies the work root. For each eligible candidate it asks the node for
+On hub hosts, the work root is taken from the clone listing, so that a
+configured root that is a symlink still matches. When one listed path ends in the
+repository's name, its parent is the root, whatever the parent is called. When
+several do, the root is the parent of the only one whose parent has the
+configured root's name. Otherwise it is the configured root. A listing that is
+not empty and has no `<root>/<repo>` is one error naming the host and the
+repository: the host gets no rows and the stage goes on to the next host. For
+each eligible candidate it asks the node for
 `worktree.inspect` evidence with the repo's default branch. The answer supplies
 worktree identity, lock and modification status, ignored paths and truncation,
 merge and upstream state, the latest touch time, and process usage. The stage
-also checks the full pane list. Hub worktrees are never removed yet, even with
+also checks the full pane list; a list that cannot be read keeps every candidate
+that reaches this check as `pane-scan-failed`, with one error per host and pass.
+Hub worktrees are never removed yet, even with
 `act: true`. Candidates that pass every guard produce `would-remove`.
 
 Hub candidates are kept with the first applicable reason:
@@ -528,8 +536,10 @@ Hub candidates are kept with the first applicable reason:
   PR into the repository's configured branch lists it and no open PR does. A
   commit proven once stays proven while the process runs, and a "no" is asked
   again after 24 h. A hub host asks only when nothing else in the evidence keeps
-  the worktree; the daemon's own host asks as soon as the merge check fails.
-  Ssh hosts do not ask.
+  the worktree, and unless the commit is already proven it reads the pane list
+  first: an unreadable list keeps the worktree as `pane-scan-failed` and a pane
+  in it as `commits-not-proven-pushed`, both without asking GitHub. The daemon's
+  own host asks as soon as the merge check fails. Ssh hosts do not ask.
 - `pushed-check-unread` when that GitHub read fails. The stage reports one error
   for the pass, and the next pass asks again.
 - `younger-than-min-age-or-age-unknown` for a missing, future, or too recent

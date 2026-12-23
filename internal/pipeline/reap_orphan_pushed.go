@@ -25,7 +25,7 @@ var orphanPushedMu sync.Mutex
 // is remembered for the life of the process, a "no" for orphanPushedRetry, and
 // a failed read not at all.
 func (s *Service) orphanCommitMerged(ctx context.Context, r config.Repo, head string) (bool, error) {
-	if _, err := hex.DecodeString(head); err != nil || len(head) != 40 || s.GH == nil {
+	if !s.orphanProofAskable(head) {
 		return false, nil
 	}
 	key := [2]string{r.Name, head}
@@ -64,6 +64,21 @@ func (s *Service) orphanCommitMerged(ctx context.Context, r config.Repo, head st
 	// A read that answers after the budget ran out still ends the stage, as a
 	// late inspect does.
 	return proven, budgetCut(ctx, ctx.Err(), "orphan pushed check")
+}
+
+// orphanProofAskable reports whether GitHub can be asked about head at all.
+func (s *Service) orphanProofAskable(head string) bool {
+	_, err := hex.DecodeString(head)
+	return err == nil && len(head) == 40 && s.GH != nil
+}
+
+// orphanProofRemembered reports whether head is already proven pushed, so that
+// orphanCommitMerged would answer yes without a read.
+func (s *Service) orphanProofRemembered(r config.Repo, head string) bool {
+	orphanPushedMu.Lock()
+	defer orphanPushedMu.Unlock()
+	refused, known := s.orphanPushed[[2]string{r.Name, head}]
+	return known && refused.IsZero()
 }
 
 // orphanLocalPushed is orphanWorktreePushed, plus the merged-PR proof for a

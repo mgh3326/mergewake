@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +30,7 @@ var orphanHubNow = time.Unix(1_800_000_000, 0)
 type orphanHubNode struct {
 	root          string
 	inspectPath   string
+	also          []string // further paths inspect answers with a copy of tree
 	list          []map[string]any
 	tree          map[string]any
 	evidence      map[string]any
@@ -101,7 +105,12 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 			}
 			write(map[string]any{"result": map[string]any{"worktrees": n.list}})
 		case "worktree.inspect":
-			want := map[string]any{"cwd": n.inspectPath, "evidence": map[string]any{"base": "main"}}
+			path, tree := n.inspectPath, n.tree
+			if cwd, _ := cmd.Args["cwd"].(string); slices.Contains(n.also, cwd) {
+				path, tree = cwd, maps.Clone(n.tree)
+				tree["path"] = cwd
+			}
+			want := map[string]any{"cwd": path, "evidence": map[string]any{"base": "main"}}
 			if !reflect.DeepEqual(cmd.Args, want) {
 				t.Errorf("inspect args = %v, want %v", cmd.Args, want)
 			}
@@ -115,7 +124,7 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 				write(map[string]any{"error": n.inspectError})
 				return
 			}
-			result := map[string]any{"worktree": n.tree}
+			result := map[string]any{"worktree": tree}
 			if n.evidence != nil {
 				result["evidence"] = n.evidence
 			}
@@ -244,7 +253,6 @@ func TestOrphanWorktreeHubPhysicalRoot(t *testing.T) {
 		wantRoot string
 	}{
 		{"one clone", []string{physical + "/project"}, physical},
-		{"no clone", nil, orphanHubRoot},
 		{"two clones", []string{physical + "/project", orphanHubRoot + "/project"}, orphanHubRoot},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -313,5 +321,138 @@ func TestOrphanWorktreeHubInspectShareCutRetriesCandidate(t *testing.T) {
 	rows, errs = f.sweep(context.Background(), false, true)
 	if len(errs) != 0 || len(rows) != 2 || rows[0].Host != "a" || rows[0].Worktree != orphanHubPath || rows[0].Result != "would-remove" {
 		t.Fatalf("rows=%+v errors=%v, want candidate retried first", rows, errs)
+	}
+}
+
+// A work root that is a symlink to a directory with another name.
+func TestOrphanWorktreeHubRenamedWorkRoot(t *testing.T) {
+	const physical = "/mnt/disk/projects"
+	n := cleanOrphanHubNode("/home/u/work")
+	n.list = []map[string]any{{"path": physical + "/project"}, {"path": physical + "/candidate", "branch": "feat/x"}}
+	n.inspectPath, n.tree["path"] = physical+"/candidate", physical+"/candidate"
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"node": n})
+	rows, errs := f.sweep(context.Background(), false, false)
+	if len(errs) != 0 || len(rows) != 1 || rows[0].Worktree != n.inspectPath || rows[0].Result != "would-remove" {
+		t.Fatalf("rows=%+v errors=%v, want would-remove for %s", rows, errs, n.inspectPath)
+	}
+}
+
+func TestOrphanWorktreeHubWorkRootChoice(t *testing.T) {
+	const configured = "/home/u/work"
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		want  string
+	}{
+		{"one, same parent name", []string{"/mnt/work/project"}, "/mnt/work"},
+		{"one, other parent name", []string{"/mnt/disk/projects/project"}, "/mnt/disk/projects"},
+		{"two, one under the configured name", []string{"/other/project", "/mnt/work/project"}, "/mnt/work"},
+		{"two, neither under it", []string{"/other/project", "/mnt/projects/project"}, configured},
+		{"two, both under it", []string{"/a/work/project", "/b/work/project"}, configured},
+		{"none", []string{"/mnt/work/candidate"}, configured},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var entries []reap.Entry
+			for _, path := range tc.paths {
+				entries = append(entries, reap.Entry{Path: path})
+			}
+			if got := orphanHubWorkRoot(configured, "project", entries); got != tc.want {
+				t.Fatalf("root = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOrphanWorktreeHubListingWithoutMainClone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		list   []map[string]any
+		errors int
+	}{
+		{"no main clone", []map[string]any{{"path": orphanHubPath, "branch": "feat/x"}}, 1},
+		{"main clone at neither named root", []map[string]any{{"path": orphanHubPath}, {"path": "/a/project"}, {"path": "/b/project"}}, 1},
+		{"empty listing", []map[string]any{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := cleanOrphanHubNode(orphanHubRoot)
+			bad.list = tc.list
+			f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": bad, "b": cleanOrphanHubNode(orphanHubRoot)})
+			rows, errs := f.sweep(context.Background(), false, false)
+			if len(errs) != tc.errors || len(rows) != 1 || rows[0].Host != "b" || rows[0].Result != "would-remove" {
+				t.Fatalf("rows=%+v errors=%v, want %d errors and only b's row", rows, errs, tc.errors)
+			}
+			for _, err := range errs {
+				if msg := err.Error(); !strings.HasPrefix(msg, "a ") || !strings.Contains(msg, testRepo.Name) {
+					t.Fatalf("error = %q, want host a and %s", msg, testRepo.Name)
+				}
+			}
+			f.assertCalls(t, "a worktree.list", "b worktree.list", "b worktree.inspect", "panes")
+		})
+	}
+}
+
+// threeOrphanHubNode has three candidates that pass every evidence guard and a
+// pane list that cannot be read.
+func threeOrphanHubNode() *orphanHubNode {
+	n := cleanOrphanHubNode(orphanHubRoot)
+	for _, name := range []string{"second", "third"} {
+		path := orphanHubRoot + "/" + name
+		n.list = append(n.list, map[string]any{"path": path, "branch": "feat/x"})
+		n.also = append(n.also, path)
+	}
+	n.panesOK = false
+	return n
+}
+
+func TestOrphanWorktreeHubUnreadablePanesOneErrorPerHost(t *testing.T) {
+	for _, names := range [][]string{{"a"}, {"a", "b"}} {
+		t.Run(fmt.Sprint(len(names), " hosts"), func(t *testing.T) {
+			nodes := map[string]*orphanHubNode{}
+			for _, name := range names {
+				nodes[name] = threeOrphanHubNode()
+			}
+			f := newOrphanHubFixture(t, nodes)
+			// The second pass reports again: the limit is per pass.
+			for pass := 1; pass <= 2; pass++ {
+				rows, errs := f.sweep(context.Background(), false, false)
+				if len(rows) != 3*len(names) || len(errs) != len(names) {
+					t.Fatalf("pass %d: rows=%+v errors=%v, want %d errors", pass, rows, errs, len(names))
+				}
+				for _, row := range rows {
+					if row.Result != "kept" || row.Reason != "pane-scan-failed" {
+						t.Fatalf("pass %d: row=%+v", pass, row)
+					}
+				}
+				for i, name := range names {
+					if !strings.HasPrefix(errs[i].Error(), name+" orphan worktrees pane scan") {
+						t.Fatalf("pass %d: errors=%v", pass, errs)
+					}
+				}
+			}
+		})
+	}
+}
+
+// paneErrorOps answers each pane read with the next of errs.
+type paneErrorOps struct {
+	timedHubOps
+	errs *[]error
+}
+
+func (o paneErrorOps) AllPanes(context.Context) ([]reap.Pane, error) {
+	err := (*o.errs)[0]
+	*o.errs = (*o.errs)[1:]
+	return nil, err
+}
+
+func TestOrphanWorktreeHubPaneBudgetStopIsNotARepeat(t *testing.T) {
+	n := threeOrphanHubNode()
+	n.list, n.also = n.list[:3], n.also[:1]
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": n})
+	errs := []error{errors.New("unread"), fmt.Errorf("%w: host all-panes scan", ErrReapRepoBudget)}
+	f.hosts[0].ops = paneErrorOps{f.hosts[0].ops.(timedHubOps), &errs}
+	rows, got := f.sweep(context.Background(), false, false)
+	if len(rows) != 2 || len(got) != 2 || !errors.Is(got[1], ErrReapRepoBudget) {
+		t.Fatalf("rows=%+v errors=%v, want the pane failure and the budget stop", rows, got)
 	}
 }
