@@ -254,6 +254,105 @@ func TestWorkerSeenGoneCheckout(t *testing.T) {
 	}
 }
 
+// A clone outside work_root is known only from a pane's cwd, so a pass whose
+// pane scan missed that cwd is not a whole listing of the host.
+func TestWorkerSeenIncompletePaneScan(t *testing.T) {
+	const main, common = "/other/project", "/other/project/.git"
+	const side, checkout = "/other/side.wt", "/other/c1.wt"
+	pane := []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": side}}
+	inspectFails := func(f *shareFix) { f.hub.inspectErr = map[string]string{side: "git-failed"} }
+	for _, tc := range []struct {
+		name string
+		// list is the node row's list that names the pane: "panes" for a plain
+		// shell, "agents" for an agent pane.
+		list      string
+		cut       func(*shareFix)
+		scanFails int
+	}{
+		{name: "full pane list fails", list: "panes", scanFails: 1,
+			cut: func(f *shareFix) { f.hub.agents["panes_ok"] = false }},
+		{name: "plain shell inspect fails", list: "panes", cut: inspectFails},
+		{name: "agent pane inspect fails", list: "agents", cut: inspectFails},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShareFix(t)
+			f.hub.agents[tc.list] = pane
+			f.hub.lists[common] = []map[string]any{listedRow(main, "main")}
+			for path, branch := range map[string]string{side: "feat/x", checkout: "wk/c1"} {
+				f.hub.wtPaths[path], f.hub.branches[path], f.hub.commons[path] = true, branch, common
+				f.hub.lists[common] = append(f.hub.lists[common], listedRow(path, branch))
+			}
+			f.sink.recs["c1"] = integrations.JobRecord{State: "claimed", Host: "node-a", Cwd: checkout, Label: "c1"}
+			// pass runs the stage over a scan that may report errors.
+			pass := func(n, scanFails int) (workerSeenHost, time.Time) {
+				now := f.at(n)
+				hub, err := f.s.reapHub()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var hosts []*reapHost
+				var scanErrs []error
+				for _, h := range f.s.Config.Hosts {
+					hs, errs := f.s.reapScanHost(context.Background(), hub, h)
+					hosts, scanErrs = append(hosts, hs), append(scanErrs, errs...)
+				}
+				_, errs := f.run(context.Background(), hosts, true)
+				if len(scanErrs) != scanFails || len(errs) != 0 {
+					t.Fatalf("pass %d: scan errors %v, stage errors %v", n, scanErrs, errs)
+				}
+				return f.seenFile(t).Hosts["node"], now
+			}
+
+			got, first := pass(1, 0)
+			want := workerSeenEntry{Branch: "wk/c1", Reason: "job-active:claimed",
+				FirstSeen: first, LastSeen: first, JudgedAt: first}
+			if got.Entries[checkout] != want || !got.ListedAt.Equal(first) {
+				t.Fatalf("pass 1 record %+v, want %+v", got, want)
+			}
+
+			tc.cut(f)
+			got, _ = pass(2, tc.scanFails)
+			if got.Entries[checkout] != want || !got.ListedAt.Equal(first) {
+				t.Fatalf("pass 2 record %+v, want the entry unchanged and listed_at %s", got, first)
+			}
+
+			f.hub.agents["panes_ok"], f.hub.inspectErr = true, nil
+			got, third := pass(3, 0)
+			want.LastSeen, want.JudgedAt = third, third
+			if got.Entries[checkout] != want || !got.ListedAt.Equal(third) {
+				t.Fatalf("pass 3 record %+v, want %+v and listed_at %s", got, want, third)
+			}
+		})
+	}
+}
+
+// A pane outside any git worktree is a proven answer, not a gap in the scan.
+func TestWorkerSeenNonWorktreePaneIsWhole(t *testing.T) {
+	f := newShareFix(t)
+	const plain = "/home/plain"
+	f.hub.agents["panes"] = []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": plain}}
+	if tree, ok := f.scan(t)[0].trees[plain]; !ok || tree != nil {
+		t.Fatalf("tree %+v (cached %v), want a cached nil", tree, ok)
+	}
+	gone := f.add("node", "a1", "claimed")
+	f.at(1)
+	if _, errs := f.stage(t, 0); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if _, ok := f.seenFile(t).Hosts["node"].Entries[gone]; !ok {
+		t.Fatal("pass 1 did not record the checkout")
+	}
+	f.unlist(gone)
+	second := f.at(2)
+	if _, errs := f.stage(t, 0); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	got := f.seenFile(t).Hosts["node"]
+	if _, ok := got.Entries[gone]; ok || !got.ListedAt.Equal(second) {
+		t.Fatalf("record %+v, want the entry gone and listed_at %s", got, second)
+	}
+}
+
 // slowFirstJob answers id's job only once the caller's time has ended, so the
 // stage is cut between that candidate and the next.
 type slowFirstJob struct {
