@@ -604,6 +604,67 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	return WorktreeRemoveResult{Outcome: v.Outcome, Files: v.Files, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }
 
+// WorktreePruner is the node's worktree.prune: it removes the stale
+// registrations of one clone (panewire docs/node-commands.md, worktree.prune).
+type WorktreePruner interface {
+	WorktreePrune(ctx context.Context, common string, olderThanS int64, dryRun bool) (WorktreePruneResult, error)
+}
+
+// PruneKept is one registration the node kept, with the node's reason.
+type PruneKept struct {
+	Path   string
+	Reason string
+}
+
+// WorktreePruneResult is the node's worktree.prune answer. Outcome is the
+// node's result outcome; only ok reports what the node pruned and kept.
+type WorktreePruneResult struct {
+	Outcome   string
+	Pruned    []string
+	Kept      []PruneKept
+	Truncated bool
+}
+
+// pruneOutcomes is the result outcome set worktree.prune answers with.
+var pruneOutcomes = map[string]bool{"ok": true, "busy": true, "outside-work-root": true, "git-failed": true, "git_too_old": true}
+
+// WorktreePrune asks the node to prune the stale registrations of the clone at
+// common, removing them when dryRun is false. A node error (invalid_args for a
+// clone that is not on the node) comes back as the Command error, as does an
+// unknown command (see UnknownCommand).
+func (h HubHost) WorktreePrune(ctx context.Context, common string, olderThanS int64, dryRun bool) (WorktreePruneResult, error) {
+	var v struct {
+		Outcome string   `json:"outcome"`
+		Pruned  []string `json:"pruned"`
+		Kept    []struct {
+			Path   string `json:"path"`
+			Reason string `json:"reason"`
+		} `json:"kept"`
+		Truncated bool `json:"truncated"`
+	}
+	args := map[string]any{"common": common, "older_than_s": olderThanS, "dry_run": dryRun}
+	if err := h.Hub.Command(ctx, h.Machine, "worktree.prune", args, &v); err != nil {
+		return WorktreePruneResult{}, unreachableNode(h.Machine, err)
+	}
+	if !pruneOutcomes[v.Outcome] {
+		return WorktreePruneResult{}, fmt.Errorf("hub worktree.prune: unknown outcome %q", v.Outcome)
+	}
+	res := WorktreePruneResult{Outcome: v.Outcome, Pruned: v.Pruned, Truncated: v.Truncated}
+	for _, k := range v.Kept {
+		res.Kept = append(res.Kept, PruneKept{Path: k.Path, Reason: k.Reason})
+	}
+	return res, nil
+}
+
+// UnknownCommand reports a hub answer that does not know the op: the hub's own
+// 400 invalid_request for an op outside its known list (panewire
+// hub_node_command.go, handleNodeCommand). The arguments mergewake sends for
+// worktree.prune are always well formed, so that answer names the op.
+func UnknownCommand(err error) bool {
+	var h *hubError
+	return errors.As(err, &h) && h.Status == http.StatusBadRequest && h.Code == "invalid_request"
+}
+
 // Capture saves into the node's <inbox>/jobs/<pane name>; a job whose dir is
 // named otherwise cannot be captured through the hub.
 func (h HubHost) Capture(ctx context.Context, pane Pane, job string, mergedAt *time.Time, write bool) (Capture, error) {
