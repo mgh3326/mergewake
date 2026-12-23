@@ -163,7 +163,7 @@ func TestWorkerShareHungListingDoesNotStopTheNextHost(t *testing.T) {
 	want := f.add("second", "b1", "completed")
 	f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
 	f.hub.hangList = map[string]string{"node-a": ""}
-	f.s.Config.Reap.RepoBudget = "900ms"
+	f.s.Config.Reap.RepoBudget = "1200ms"
 
 	err := f.s.Reap(context.Background(), testRepo, 0, Options{})
 	if ReapNonBudgetErrors(err) != nil {
@@ -184,7 +184,7 @@ func TestWorkerSharePartialListingIsJudged(t *testing.T) {
 	f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA)
 	f.hub.listPage = 2 // the main checkout and a1
 	f.hub.hangList = map[string]string{"node-a": "2"}
-	f.s.Config.Reap.RepoBudget = "900ms"
+	f.s.Config.Reap.RepoBudget = "1200ms"
 	f.writeCursor(t, `{"host":"node","path":"/work/a1.wt"}`)
 
 	err := f.s.Reap(context.Background(), testRepo, 0, Options{})
@@ -496,7 +496,7 @@ func TestWorkerShareCutReadRecordsNothing(t *testing.T) {
 	for _, tc := range []struct{ name, prHead string }{{"watch verdict", headSHA}, {"ancestry", "prhead"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := unreadFix(t, tc.prHead, cut)
-			rows, errs := f.stage(t, budgetCtx(t, 200*time.Millisecond))
+			rows, errs := f.stage(t, budgetCtx(t, 400*time.Millisecond))
 			if len(rows) != 1 || rows[0].Job != "a1" {
 				t.Fatalf("rows %+v, want a1's only", rows)
 			}

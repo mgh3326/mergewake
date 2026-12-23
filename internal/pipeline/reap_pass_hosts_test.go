@@ -144,9 +144,8 @@ func TestReapWorkerUnreadableCursorIsResetWithSkippedHost(t *testing.T) {
 
 // An unreadable cursor is still rewritten when one host lists a candidate
 // while another is skipped: the cursor holds no position to keep, so the next
-// pass must not report the same error again. One listed candidate puts total
-// above zero, exercising the candidate-path rewrite; the skipped-only test
-// above covers the early return.
+// pass must not report the same error again. The listed host also writes a row,
+// which the skipped-only test above does not.
 func TestReapWorkerUnreadableCursorIsResetWithListedCandidate(t *testing.T) {
 	s, _, _ := workerFixture(t, workerPR(40, true, "abc123"))
 	jobState(s, "job", "completed")
