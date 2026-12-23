@@ -328,7 +328,8 @@ func TestWorkerShareDividesTheStage(t *testing.T) {
 			t.Fatal(err)
 		}
 		listed, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[0])
-		skipped := &reapHost{host: f.s.Config.Hosts[1], failed: true, trees: map[string]*reap.Worktree{}}
+		skipped, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[1])
+		skipped.failed = true
 		ctx := budgetCtx(t, 4*time.Second)
 		stage, _ := ctx.Deadline()
 		f.s.reapWorkerWorktrees(ctx, testRepo, []*reapHost{listed, skipped}, newPassJobRecords(p), true, true, func(reapReceipt) {})
