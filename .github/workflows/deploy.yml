@@ -47,6 +47,8 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     # GitHub often leaves arm64 macOS jobs without a runner and cancels them, which fails deploy-ok (hk 10223).
     runs-on: ${{ (github.event_name == 'workflow_run' && vars.PANEWIRE_POST_MAC_RUNNER) || 'macos-26-intel' }}
+    # A part takes up to 9 minutes; the limit ends a stalled runner, which would hold the deploy queue for 6 hours.
+    timeout-minutes: 30
     # internal/pipeline runs in three shards: on one Intel runner its tests pass
     # the 600 s at which go test stops a package. Each listed test is in one shard.
     strategy:
