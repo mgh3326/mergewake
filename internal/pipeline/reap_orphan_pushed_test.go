@@ -13,6 +13,7 @@ import (
 
 	"github.com/mgh3326/mergewake/internal/config"
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/reap"
 )
 
 var orphanPushedHead = strings.Repeat("c", 40)
@@ -131,6 +132,55 @@ func TestOrphanWorktreeHubOtherKeepAsksNoGitHub(t *testing.T) {
 				t.Fatalf("rows=%+v errors=%v asked=%v", rows, errs, gh.asked)
 			}
 		})
+	}
+}
+
+// The panes are read before GitHub when only the push proof keeps the checkout.
+func TestOrphanWorktreeHubPanesBeforePushedCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason  string
+		change        func(*orphanHubNode)
+		asked, errors int
+	}{
+		{name: "pane in it", reason: "commits-not-proven-pushed", change: func(n *orphanHubNode) { n.panes = []reap.Pane{{ID: "p1", Cwd: orphanHubPath}} }},
+		{name: "unreadable pane list", reason: "pane-scan-failed", errors: 1, change: func(n *orphanHubNode) { n.panesOK = false }},
+		{name: "no pane", asked: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := detachedOrphanHubNode()
+			if tc.change != nil {
+				tc.change(n)
+			}
+			f := newOrphanHubFixture(t, map[string]*orphanHubNode{"node": n})
+			gh := mergedOrphanGH()
+			f.s.GH = gh
+			rows, errs := f.sweep(context.Background(), false, false)
+			result := "kept"
+			if tc.reason == "" {
+				result = "would-remove"
+			}
+			if len(rows) != 1 || rows[0].Result != result || rows[0].Reason != tc.reason || len(errs) != tc.errors || len(gh.asked) != tc.asked {
+				t.Fatalf("rows=%+v errors=%v asked=%v", rows, errs, gh.asked)
+			}
+			f.assertCalls(t, "node worktree.list", "node worktree.inspect", "panes")
+		})
+	}
+}
+
+// A remembered proof keeps the order of a proven candidate: a pane in the
+// checkout is the reason it is kept.
+func TestOrphanWorktreeHubRememberedProofPaneInUse(t *testing.T) {
+	n := detachedOrphanHubNode()
+	n.panes = []reap.Pane{{ID: "p1", Cwd: orphanHubPath}}
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"node": n})
+	gh := mergedOrphanGH()
+	f.s.GH = gh
+	if proven, err := f.s.orphanCommitMerged(context.Background(), testRepo, orphanPushedHead); err != nil || !proven {
+		t.Fatalf("proven=%v err=%v", proven, err)
+	}
+	rows, errs := f.sweep(context.Background(), false, false)
+	if len(errs) != 0 || len(rows) != 1 || rows[0].Reason != "pane-in-use" || len(gh.asked) != 1 {
+		t.Fatalf("rows=%+v errors=%v asked=%v, want pane-in-use", rows, errs, gh.asked)
 	}
 }
 

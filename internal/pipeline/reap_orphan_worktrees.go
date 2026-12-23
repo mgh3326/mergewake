@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -171,6 +172,12 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 			root = orphanHubWorkRoot(root, repoSegment(r.Name), entries)
 		}
 		resolvedMain := filepath.Join(root, repoSegment(r.Name))
+		// A listing without the clone at the chosen root means the root is
+		// wrong: every candidate would be dropped without a word.
+		if hs.viaHub && len(entries) != 0 && !slices.ContainsFunc(entries, func(e reap.Entry) bool { return filepath.Clean(e.Path) == resolvedMain }) {
+			errs = append(errs, fmt.Errorf("%s orphan worktrees root: %s listing has no main clone at %s", hs.host.Name, r.Name, resolvedMain))
+			continue
+		}
 		candidates := make([]reap.Entry, 0, len(entries))
 		for _, entry := range entries {
 			path := filepath.Clean(entry.Path)
@@ -196,6 +203,7 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 		// spending the remaining budget discovering another host.
 		cursor := orphanWorktreeCursor{Host: hs.host.Name, Path: from.Hosts[hs.host.Name]}
 		visits = resumeOrphanWorktreeVisits(visits, cursor)
+		var paneErrorReported bool // a hub host reports a failed pane list once
 		for _, visit := range visits {
 			hs, entry := visit.hs, visit.entry
 			main := filepath.Join(hs.host.WorkRoot, repoSegment(r.Name))
@@ -277,11 +285,40 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 					break
 				}
 				reason := orphanHubEvidenceReason(r, entry, wt, evidence, s.Config.ReapRegenerable(r), age, s.now())
+				// paneFree reads the pane list and keeps the candidate when the
+				// list cannot be read or, for inUse, when a pane is in it.
+				paneFree := func(inUse string) bool {
+					// Reuse the candidate's identity if its exact cwd appears in the pane scan.
+					hs.trees[entry.Path] = wt
+					if err := hs.refreshPanes(ctx); err != nil {
+						// A budget stop is not a repeat of the pane failure.
+						if !paneErrorReported || errors.Is(err, ErrReapRepoBudget) {
+							errs = append(errs, fmt.Errorf("%s orphan worktrees pane scan: %w", hs.host.Name, err))
+						}
+						paneErrorReported = true
+						keep("pane-scan-failed")
+						return false
+					}
+					if hs.paneInUse(entry.Path) {
+						keep(inUse)
+						return false
+					}
+					return true
+				}
+				var panesRead bool
 				if reason == "commits-not-proven-pushed" && entry.Detached {
 					// Ask GitHub only when the push is all that keeps the checkout.
 					taken := *evidence
 					taken.Merged = true
 					if orphanHubEvidenceReason(r, entry, wt, &taken, s.Config.ReapRegenerable(r), age, s.now()) == "" {
+						// Before a commit not yet proven is asked about, the panes
+						// are read: a checkout with a pane in it needs no read.
+						if s.orphanProofAskable(wt.Head) && !s.orphanProofRemembered(r, wt.Head) {
+							if !paneFree(reason) {
+								continue
+							}
+							panesRead = true
+						}
 						proven, err := s.orphanCommitMerged(ctx, r, wt.Head)
 						if err != nil {
 							if unpushed(err) {
@@ -298,15 +335,7 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 					keep(reason)
 					continue
 				}
-				// Reuse the candidate's identity if its exact cwd appears in the pane scan.
-				hs.trees[entry.Path] = wt
-				if err := hs.refreshPanes(ctx); err != nil {
-					errs = append(errs, fmt.Errorf("%s orphan worktrees pane scan: %w", hs.host.Name, err))
-					keep("pane-scan-failed")
-					continue
-				}
-				if hs.paneInUse(entry.Path) {
-					keep("pane-in-use")
+				if !panesRead && !paneFree("pane-in-use") {
 					continue
 				}
 				// Hub hosts only record would-remove, including in acting mode.
@@ -452,24 +481,30 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 	return errs
 }
 
-// orphanHubWorkRoot uses the clone's physical parent when the listing identifies it uniquely.
+// orphanHubWorkRoot is the parent of the listed row named after the repository,
+// whatever that directory is called, or, of several such rows, of the only one
+// under a directory with the configured root's name. Otherwise it is the
+// configured root.
 func orphanHubWorkRoot(configured, repo string, entries []reap.Entry) string {
-	root := ""
+	var parents, named []string
 	for _, entry := range entries {
 		path := filepath.Clean(entry.Path)
-		parent := filepath.Dir(path)
-		if filepath.Base(path) != repo || filepath.Base(parent) != filepath.Base(configured) {
+		if filepath.Base(path) != repo {
 			continue
 		}
-		if root != "" {
-			return configured
+		parent := filepath.Dir(path)
+		parents = append(parents, parent)
+		if filepath.Base(parent) == filepath.Base(configured) {
+			named = append(named, parent)
 		}
-		root = parent
 	}
-	if root == "" {
-		return configured
+	switch {
+	case len(parents) == 1:
+		return parents[0]
+	case len(named) == 1:
+		return named[0]
 	}
-	return root
+	return configured
 }
 
 func orphanHubEvidenceReason(r config.Repo, entry reap.Entry, wt *reap.Worktree, e *reap.WorktreeEvidence, globs []string, age time.Duration, now time.Time) string {
