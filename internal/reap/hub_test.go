@@ -179,6 +179,9 @@ func TestHubHostCommands(t *testing.T) {
 		if op != "worktree.inspect" || args["cwd"] != "/w/repo.wt" {
 			t.Fatalf("%s %v", op, args)
 		}
+		if _, sent := args["evidence"]; sent {
+			t.Errorf("legacy inspect sent evidence: %v", args)
+		}
 		return result(map[string]any{"worktree": map[string]any{"path": "/w/repo.wt", "branch": "wk/x", "head": "aaaa", "origin_url": "https://github.com/example/project.git", "common": "/w/repo/.git"}})
 	}
 	w, err := host.Inspect(ctx, "/w/repo.wt")
