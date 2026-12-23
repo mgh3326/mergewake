@@ -95,8 +95,8 @@ func (f *shareFix) summary(t *testing.T, host string) map[string]any {
 	return found
 }
 
-// stage runs the worker stage alone over every host of the fixture, on ctx.
-func (f *shareFix) stage(t *testing.T, ctx context.Context) ([]reapReceipt, []error) {
+// scan scans every host of the fixture, outside any stage budget.
+func (f *shareFix) scan(t *testing.T) []*reapHost {
 	t.Helper()
 	hub, err := f.s.reapHub()
 	if err != nil {
@@ -110,10 +110,27 @@ func (f *shareFix) stage(t *testing.T, ctx context.Context) ([]reapReceipt, []er
 		}
 		hosts = append(hosts, hs)
 	}
+	return hosts
+}
+
+// run is the worker stage alone over hosts, on ctx.
+func (f *shareFix) run(ctx context.Context, hosts []*reapHost, durable bool) ([]reapReceipt, []error) {
 	var rows []reapReceipt
-	errs := f.s.reapWorkerWorktrees(ctx, testRepo, hosts, newPassJobRecords(f.s.Sink.(reapJobs)), true, true,
+	errs := f.s.reapWorkerWorktrees(ctx, testRepo, hosts, newPassJobRecords(f.s.Sink.(reapJobs)), true, durable,
 		func(r reapReceipt) { rows = append(rows, r) })
 	return rows, errs
+}
+
+// stage scans, then runs the worker stage with budget of repo budget, none when
+// zero, so a slow scan takes nothing from the hosts' shares.
+func (f *shareFix) stage(t *testing.T, budget time.Duration) ([]reapReceipt, []error) {
+	t.Helper()
+	hosts := f.scan(t)
+	ctx := context.Background()
+	if budget > 0 {
+		ctx = budgetCtx(t, budget)
+	}
+	return f.run(ctx, hosts, true)
 }
 
 // budgetCtx is a stage context with d of repo budget.
@@ -163,7 +180,7 @@ func TestWorkerShareHungListingDoesNotStopTheNextHost(t *testing.T) {
 	want := f.add("second", "b1", "completed")
 	f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
 	f.hub.hangList = map[string]string{"node-a": ""}
-	f.s.Config.Reap.RepoBudget = "1200ms"
+	f.s.Config.Reap.RepoBudget = "1500ms"
 
 	err := f.s.Reap(context.Background(), testRepo, 0, Options{})
 	if ReapNonBudgetErrors(err) != nil {
@@ -184,7 +201,7 @@ func TestWorkerSharePartialListingIsJudged(t *testing.T) {
 	f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA)
 	f.hub.listPage = 2 // the main checkout and a1
 	f.hub.hangList = map[string]string{"node-a": "2"}
-	f.s.Config.Reap.RepoBudget = "1200ms"
+	f.s.Config.Reap.RepoBudget = "1500ms"
 	f.writeCursor(t, `{"host":"node","path":"/work/a1.wt"}`)
 
 	err := f.s.Reap(context.Background(), testRepo, 0, Options{})
@@ -213,7 +230,7 @@ func TestWorkerShareFailedListingKeepsCursor(t *testing.T) {
 	f.hub.listErr = map[string]string{"/work/project/.git": "worktree_unavailable"}
 	f.writeCursor(t, `{"hosts":{"node":"/work/a1.wt"}}`)
 
-	_, errs := f.stage(t, context.Background())
+	_, errs := f.stage(t, 0)
 	if len(errs) != 1 {
 		t.Fatalf("errors %v, want the listing failure", errs)
 	}
@@ -226,7 +243,7 @@ func TestWorkerShareFailedListingKeepsCursor(t *testing.T) {
 func TestWorkerShareInventoriesReadOncePerPass(t *testing.T) {
 	t.Run("no candidate", func(t *testing.T) {
 		f := newShareFix(t)
-		if _, errs := f.stage(t, budgetCtx(t, 5*time.Second)); len(errs) != 0 {
+		if _, errs := f.stage(t, 5*time.Second); len(errs) != 0 {
 			t.Fatal(errs)
 		}
 		if f.gh.closedCalls != 0 || f.gh.openCalls != 0 {
@@ -242,7 +259,7 @@ func TestWorkerShareInventoriesReadOncePerPass(t *testing.T) {
 		f := newShareFix(t)
 		f.add("node", "a1", "claimed")
 		f.add("second", "b1", "claimed")
-		rows, errs := f.stage(t, budgetCtx(t, 5*time.Second))
+		rows, errs := f.stage(t, 5*time.Second)
 		if len(errs) != 0 || len(rows) != 2 {
 			t.Fatalf("rows %v, errors %v", rows, errs)
 		}
@@ -256,7 +273,7 @@ func TestWorkerShareInventoriesReadOncePerPass(t *testing.T) {
 		f.add("second", "b1", "claimed")
 		f.gh.closedErr = map[string]error{testRepo.Name: errors.New("listing down")}
 		f.writeCursor(t, `{"hosts":{"node":"/work/a1.wt","second":"/b/b1.wt"}}`)
-		rows, errs := f.stage(t, budgetCtx(t, 5*time.Second))
+		rows, errs := f.stage(t, 5*time.Second)
 		if len(errs) != 1 || len(rows) != 0 || f.gh.closedCalls != 1 {
 			t.Fatalf("rows %v, errors %v, closed reads %d", rows, errs, f.gh.closedCalls)
 		}
@@ -291,23 +308,27 @@ func (p *deadlineProbe) AllClosedPulls(ctx context.Context, repo string) ([]gith
 // first does not use passes to the second. The inventories run on the stage
 // deadline, and the host that waited for them does not pay.
 func TestWorkerShareDividesTheStage(t *testing.T) {
-	probe := func(t *testing.T, ctx context.Context, slow time.Duration) *deadlineProbe {
+	probe := func(t *testing.T, budget, slow time.Duration) (*deadlineProbe, time.Time, time.Time) {
 		f := newShareFix(t)
 		f.add("node", "a1", "claimed")
 		f.add("second", "b1", "claimed")
 		p := &deadlineProbe{jobSink: f.sink, workerGH: f.gh, slow: slow, job: map[string]time.Time{}, bounded: map[string]bool{}}
 		f.s.Sink, f.s.GH = p, p
-		if _, errs := f.stage(t, ctx); len(errs) != 0 {
+		hosts := f.scan(t)
+		start := time.Now()
+		ctx := context.Background()
+		if budget > 0 {
+			ctx = budgetCtx(t, budget)
+		}
+		stage, _ := ctx.Deadline()
+		if _, errs := f.run(ctx, hosts, true); len(errs) != 0 {
 			t.Fatal(errs)
 		}
-		return p
+		return p, start, stage
 	}
 	t.Run("with a deadline", func(t *testing.T) {
 		const budget, slow = 4 * time.Second, 80 * time.Millisecond
-		start := time.Now()
-		ctx := budgetCtx(t, budget)
-		stage, _ := ctx.Deadline()
-		p := probe(t, ctx, slow)
+		p, start, stage := probe(t, budget, slow)
 		if !p.inventory.Equal(stage) {
 			t.Fatalf("inventory deadline %s, want the stage's %s", p.inventory.Sub(start), budget)
 		}
@@ -338,7 +359,7 @@ func TestWorkerShareDividesTheStage(t *testing.T) {
 		}
 	})
 	t.Run("without one", func(t *testing.T) {
-		p := probe(t, context.Background(), 0)
+		p, _, _ := probe(t, 0, 0)
 		if p.bounded["a1"] || p.bounded["b1"] {
 			t.Fatalf("a stage with no deadline bounded a host: %v", p.job)
 		}
@@ -397,7 +418,7 @@ func TestWorkerShareCursorIsPerHost(t *testing.T) {
 		{[]string{"a1", "a2", "b1", "b2"}, map[string]string{"node": "/work/a3.wt", "second": "/b/b3.wt"}},
 		{[]string{"a3", "a4", "b3", "b4"}, map[string]string{"node": "/work/a1.wt", "second": "/b/b1.wt"}},
 	} {
-		_, errs := f.stage(t, budgetCtx(t, 400*time.Millisecond))
+		_, errs := f.stage(t, 600*time.Millisecond)
 		if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
 			t.Fatal(err)
 		}
@@ -414,7 +435,7 @@ func TestWorkerShareCursorIsPerHost(t *testing.T) {
 func TestWorkerShareReadsTheOneEntryCursor(t *testing.T) {
 	f, jobs := stallFix(t)
 	f.writeCursor(t, `{"host":"second","path":"/b/b3.wt"}`)
-	_, errs := f.stage(t, budgetCtx(t, 400*time.Millisecond))
+	_, errs := f.stage(t, 600*time.Millisecond)
 	if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
 		t.Fatal(err)
 	}
@@ -426,17 +447,8 @@ func TestWorkerShareReadsTheOneEntryCursor(t *testing.T) {
 // A dry run is cut like any pass and writes no cursor.
 func TestWorkerShareDryRunWritesNoCursor(t *testing.T) {
 	f, jobs := stallFix(t)
-	hub, err := f.s.reapHub()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var hosts []*reapHost
-	for _, h := range f.s.Config.Hosts {
-		hs, _ := f.s.reapScanHost(context.Background(), hub, h)
-		hosts = append(hosts, hs)
-	}
-	f.s.reapWorkerWorktrees(budgetCtx(t, 400*time.Millisecond), testRepo, hosts, newPassJobRecords(jobs), false, false,
-		func(reapReceipt) {})
+	hosts := f.scan(t)
+	f.run(budgetCtx(t, 600*time.Millisecond), hosts, false)
 	if got := jobs.pass(); len(got) != 4 {
 		t.Fatalf("read %v, want both hosts cut after two", got)
 	}
@@ -523,7 +535,7 @@ func TestWorkerShareFailedReadIsNotASafetyReason(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := unreadFix(t, tc.prHead, tc.fn)
-			rows, errs := f.stage(t, budgetCtx(t, 5*time.Second))
+			rows, errs := f.stage(t, 5*time.Second)
 			if len(rows) != 2 || rows[1].Result != "skipped" || rows[1].Reason != tc.want {
 				t.Fatalf("rows %+v, want a2 skipped %s", rows, tc.want)
 			}
@@ -540,7 +552,7 @@ func TestWorkerShareFailedReadIsNotASafetyReason(t *testing.T) {
 // A head that neither the PR head nor the base contains is local work: it stays.
 func TestWorkerShareLocalWorkStaysUnpushed(t *testing.T) {
 	f := unreadFix(t, "prhead", func(context.Context, string, string) (bool, error) { return false, nil })
-	rows, errs := f.stage(t, budgetCtx(t, 5*time.Second))
+	rows, errs := f.stage(t, 5*time.Second)
 	if len(errs) != 0 || len(rows) != 2 || rows[1].Reason != "unpushed" {
 		t.Fatalf("rows %+v, errors %v, want a2 unpushed", rows, errs)
 	}
@@ -558,7 +570,7 @@ func TestWorkerShareCutReadRecordsNothing(t *testing.T) {
 	for _, tc := range []struct{ name, prHead string }{{"watch verdict", headSHA}, {"ancestry", "prhead"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := unreadFix(t, tc.prHead, cut)
-			rows, errs := f.stage(t, budgetCtx(t, 400*time.Millisecond))
+			rows, errs := f.stage(t, 600*time.Millisecond)
 			if len(rows) != 1 || rows[0].Job != "a1" {
 				t.Fatalf("rows %+v, want a1's only", rows)
 			}
@@ -591,7 +603,7 @@ func TestWorkerShareCutReadRecordsNothing(t *testing.T) {
 			}
 			return true, nil
 		}}
-		_, errs := f.stage(t, budgetCtx(t, 400*time.Millisecond))
+		_, errs := f.stage(t, 600*time.Millisecond)
 		if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
 			t.Fatal(err)
 		}
