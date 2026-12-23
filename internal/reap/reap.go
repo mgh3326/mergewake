@@ -210,11 +210,25 @@ const maxListPages = 200
 // ListWorktrees reads every page of common. A cursor that does not advance, or
 // a listing that never ends, is an error, never a short list.
 func ListWorktrees(ctx context.Context, l WorktreeLister, common string) ([]ListedWorktree, error) {
+	rows, err := ListWorktreesPartial(ctx, l, common)
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// ListWorktreesPartial is ListWorktrees for a caller that can act on a part of
+// the list: when a page read fails because ctx has ended, the rows of the pages
+// already read come back with the error. Every other error returns no rows.
+func ListWorktreesPartial(ctx context.Context, l WorktreeLister, common string) ([]ListedWorktree, error) {
 	var all []ListedWorktree
 	cursor := ""
 	for page := 0; page < maxListPages; page++ {
 		p, err := l.WorktreeList(ctx, common, cursor)
 		if err != nil {
+			if ctx.Err() != nil {
+				return all, err
+			}
 			return nil, err
 		}
 		all = append(all, p.Worktrees...)

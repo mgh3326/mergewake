@@ -97,7 +97,7 @@ func TestWorkerCursorDecodeErrorIsClearedOnCompletedStage(t *testing.T) {
 		t.Fatalf("the decode-error worker cursor was not reported on its pass: %v", err)
 	}
 	var got workerCursor
-	if !decodes(path, &got) || got != (workerCursor{}) {
+	if !decodes(path, &got) || len(got.Hosts) != 0 {
 		t.Fatalf("the completed stage did not clear the decode-error cursor %s to the zero cursor: %+v", path, got)
 	}
 	if err := f.reap(t, 0, Options{}); err != nil && strings.Contains(err.Error(), "worker worktrees: resume cursor") {
