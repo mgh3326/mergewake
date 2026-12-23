@@ -257,9 +257,10 @@ func TestWorkerSeenGoneCheckout(t *testing.T) {
 // A clone outside work_root is known only from a pane's cwd, so a pass whose
 // pane scan missed that cwd is not a whole listing of the host.
 func TestWorkerSeenIncompletePaneScan(t *testing.T) {
-	const main, common, checkout = "/other/project", "/other/project/.git", "/other/c1.wt"
-	pane := []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": main}}
-	inspectFails := func(f *shareFix) { f.hub.inspectErr = map[string]string{main: "git-failed"} }
+	const main, common = "/other/project", "/other/project/.git"
+	const side, checkout = "/other/side.wt", "/other/c1.wt"
+	pane := []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": side}}
+	inspectFails := func(f *shareFix) { f.hub.inspectErr = map[string]string{side: "git-failed"} }
 	for _, tc := range []struct {
 		name string
 		// list is the node row's list that names the pane: "panes" for a plain
@@ -276,7 +277,8 @@ func TestWorkerSeenIncompletePaneScan(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newShareFix(t)
 			f.hub.agents[tc.list] = pane
-			for path, branch := range map[string]string{main: "main", checkout: "wk/c1"} {
+			f.hub.lists[common] = []map[string]any{listedRow(main, "main")}
+			for path, branch := range map[string]string{side: "feat/x", checkout: "wk/c1"} {
 				f.hub.wtPaths[path], f.hub.branches[path], f.hub.commons[path] = true, branch, common
 				f.hub.lists[common] = append(f.hub.lists[common], listedRow(path, branch))
 			}
