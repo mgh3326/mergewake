@@ -1020,3 +1020,19 @@ func TestWorkerLateRemovalOtherErrorKeepsItsCause(t *testing.T) {
 		t.Fatalf("node-a's node_busy cause is not kept as its own error: %v", errs)
 	}
 }
+
+// The same late removal that the node answers as a success is removed, as it
+// was before: the budget ending first does not change a success.
+func TestWorkerLateRemovalSuccessIsRemoved(t *testing.T) {
+	f, a, _ := slowRemovalFix(t)
+	rows, errs := f.lateRemoval(t)
+	if got := f.removed(); !slices.Equal(got, []string{a}) {
+		t.Fatalf("removed %v, want the late removal of %s", got, a)
+	}
+	for _, r := range rows {
+		if r.Worktree == a && r.Result == "removed" {
+			return
+		}
+	}
+	t.Fatalf("no removed row for %s: rows %v, errs %v", a, rows, errs)
+}
