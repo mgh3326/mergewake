@@ -411,6 +411,19 @@ A checkout whose only extra file is a disposable entry stays `skipped | dirty`
 until the node accepts `reap.disposable` (see the `disposable` key above). The
 row's `source` is `worktree-list` for a candidate only the listing reached.
 
+Once a day per hub host, a whole-repository pass also prunes the stale worktree
+registrations a deleted checkout leaves in its clone, which git otherwise keeps
+and lists again. The node's `worktree.prune` removes a registration only when its
+directory is gone, it is unlocked, its parent exists, it is at least a day old and
+its commit is reachable; the stage runs after the worker stage on one eighth of
+the budget left. It follows `reap.act`: a pass that is not acting asks for a dry
+run and writes `would-prune` rows, an acting pass writes `pruned` rows. Each
+registration the node keeps gets a `kept` row with its reason, and a clone the
+node refuses (`outside-work-root`, `git_too_old`, `git-failed`) gets one `skipped`
+row; all of them have the action `prune-worktree-registration`. A host whose call
+finished today is not asked again today, and a call the budget or a busy node cut
+is asked again on the next pass. Ssh and local hosts are not pruned.
+
 #### Orphan worktrees
 
 `reap.orphan_worktrees` adds a shadow-first pass for registered linked
