@@ -144,7 +144,7 @@ func TestPanewireBriefDeltaKeepsBothChanges(t *testing.T) {
 func TestPanewireBriefDoneWaitsForOKLine(t *testing.T) {
 	got := briefExecutor("25m").brief(context.Background(), &passPlan{pass: 1, lens: "default"}, "label", "/tmp/job", "openai")
 	for _, want := range []string{
-		"`panewire done label --result \"$J/findings.json\" --report \"$J/report.md\"`",
+		"`panewire done \"${ARBITER_JOB:-label}\" --result \"$J/findings.json\" --report \"$J/report.md\"`",
 		"foreground and wait for it to finish",
 		"starts with\n`OK job=`",
 		"exits non-zero, read the error, fix what it names in\nfindings.json or report.md, and run the same command again",
@@ -166,7 +166,7 @@ run them. Reading commands (git diff/log/show, grep, reading files) are fine.
 	const oldDeadline = "The review deadline is mergewake's review.timeout; findings returned after it\nare ignored."
 	const newDeadline = "You have 25 minutes from the start of this review; findings returned after\nthat are ignored."
 	const oldDone = "Then run `panewire done label --result \"$J/findings.json\" --report \"$J/report.md\"`."
-	const newDone = "Then run `panewire done label --result \"$J/findings.json\" --report \"$J/report.md\"` in the\n" +
+	const newDone = "Then run `panewire done \"${ARBITER_JOB:-label}\" --result \"$J/findings.json\" --report \"$J/report.md\"` in the\n" +
 		"foreground and wait for it to finish. Success is a line that starts with\n" +
 		"`OK job=`; if it exits non-zero, read the error, fix what it names in\n" +
 		"findings.json or report.md, and run the same command again. Stop only after an\n" +

@@ -2303,9 +2303,7 @@ func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan
 	if rj.budgetStart().Add(timeout).Sub(now) < nudgeWait {
 		return skip("budget")
 	}
-	findings := filepath.Join(cfg.Jobs, rj.Label, "findings.json")
-	report := filepath.Join(cfg.Jobs, rj.Label, "report.md")
-	text := fmt.Sprintf("mergewake: your review of %s#%d pass %d has no result yet. Write the two files now from the work you have already done: findings.json at %s and report.md at %s. Then run `panewire done %s --result %s --report %s` in the foreground and wait for it to finish. `OK job=` means success; on a non-zero exit, fix what the error names in findings.json or report.md and run the same command again. Do not start new reading.", x.repo.Name, pr.Number, plan.pass, findings, report, rj.Label, findings, report)
+	text := idleNudgeText(x.repo.Name, pr.Number, plan.pass, rj.Label, filepath.Join(cfg.Jobs, rj.Label))
 	c, cancel := reportContext(ctx)
 	defer cancel()
 	if e := s.Notifier.Notify(c, integrations.Event{ID: rj.Label + "-nudge", Lane: rj.Label, Text: text}); e != nil {
@@ -2320,6 +2318,13 @@ func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan
 	}
 	x.note("nudged", rj)
 	return x.awaitNudge(revisit, rj, now.Add(nudgeWait))
+}
+
+// idleNudgeText is the one-line nudge for a reviewer whose pane finished with
+// no result. It sets $J as the brief does and names the same done command, so
+// the nudged reviewer's shell resolves the same job and files.
+func idleNudgeText(repo string, number, pass int, label, jobDir string) string {
+	return fmt.Sprintf("mergewake: your review of %s#%d pass %d has no result yet. Write the two files now from the work you have already done: set the job directory with `%s; mkdir -p \"$J\"`, then findings.json at $J/findings.json and report.md at $J/report.md. Then run `%s` in the foreground and wait for it to finish. `OK job=` means success; on a non-zero exit, fix what the error names in findings.json or report.md and run the same command again. Do not start new reading.", repo, number, pass, jobDirAssign(jobDir, label), doneCommand(label))
 }
 
 // awaitNudge holds the pass for a nudged reviewer that may still write its
@@ -2854,7 +2859,7 @@ func (x *panewireExecutor) briefDelta(ctx context.Context, plan *passPlan, label
 	// `panewire done --result` stores the findings on the job's hk record in
 	// the same PUT as `completed`, so mergewake reads them back through the
 	// record on any host — no attachment, lane event or inbox read.
-	ret := "Then run `panewire done " + label + " --result \"$J/findings.json\" --report \"$J/report.md\"` in the\n" +
+	ret := "Then run `" + doneCommand(label) + "` in the\n" +
 		"foreground and wait for it to finish. Success is a line that starts with\n" +
 		"`OK job=`; if it exits non-zero, read the error, fix what it names in\n" +
 		"findings.json or report.md, and run the same command again. Stop only after an\n" +
@@ -2880,7 +2885,7 @@ findings.
 
 ## Job directory
 
-    J=%[11]s; [ -d "$J" ] || J="${ARBITER_INBOX_ROOT:-$HOME/work/herdr-inbox/jobs}/%[12]s"; mkdir -p "$J" && echo "$J"
+    %[11]s; mkdir -p "$J" && echo "$J"
 
 $J below means the directory this prints; use that absolute path in every
 later command (a shell variable may not survive between your commands).
@@ -2909,11 +2914,11 @@ the same directory, then rename it into place):
 - severity: critical, high, medium or low. body: non-empty, at most 4000 bytes.
 - At most 50 findings. No other keys. If none: {"findings":[]}.
 
-Write a one-line summary to $J/report.md. %[13]s
+Write a one-line summary to $J/report.md. %[12]s
 
-You have %[15]d minutes from the start of this review; findings returned after
+You have %[14]d minutes from the start of this review; findings returned after
 that are ignored.
-%[14]s`, x.repo.Name, x.pr.Number, plan.pass, plan.lens, "", x.pr.Head.SHA, x.pr.Base.Ref, x.pr.Base.SHA, focus, authorFamily, shellQuote(jobDir), label, ret, prContext, x.briefMinutes())
+%[13]s`, x.repo.Name, x.pr.Number, plan.pass, plan.lens, "", x.pr.Head.SHA, x.pr.Base.Ref, x.pr.Base.SHA, focus, authorFamily, jobDirAssign(jobDir, label), ret, prContext, x.briefMinutes())
 	if excludes := x.repo.Review.CheckoutExclude; len(excludes) > 0 {
 		text = strings.Replace(text, "## Job directory", sparseCheckoutParagraph(excludes)+"\n## Job directory", 1)
 	}
@@ -3035,6 +3040,20 @@ func (x *panewireExecutor) redactedDelta(ctx context.Context) deltaRedaction {
 
 // shellQuote single-quotes s for a POSIX shell.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+
+// jobDirAssign is the shell assignment that sets $J to a reviewer job's
+// directory: the daemon's directory when it exists on the host, else the same
+// job under the inbox root. The brief and the idle nudge both set $J this way.
+func jobDirAssign(jobDir, label string) string {
+	return "J=" + shellQuote(jobDir) + `; [ -d "$J" ] || J="${ARBITER_INBOX_ROOT:-$HOME/work/herdr-inbox/jobs}/` + label + `"`
+}
+
+// doneCommand is the `panewire done` a reviewer runs once $J holds its two
+// files. ARBITER_JOB is the job the pane runs: a successor job has its own id
+// there, and a pane without the variable runs the label as before.
+func doneCommand(label string) string {
+	return `panewire done "${ARBITER_JOB:-` + label + `}" --result "$J/findings.json" --report "$J/report.md"`
+}
 
 // exitStatus is a command error's exit code, or -1 when it has none.
 func exitStatus(e error) int {

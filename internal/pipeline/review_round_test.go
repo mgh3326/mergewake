@@ -651,7 +651,9 @@ func TestPanewireBriefCarriesTheDelta(t *testing.T) {
 	x := &panewireExecutor{s: &Service{Config: config.Config{Review: config.Review{Timeout: "10m"}}}, repo: config.Repo{Name: "example/project"}, pr: github.Pull{Number: 7, Head: github.Ref{SHA: shaA}, Base: github.Ref{Ref: "main", SHA: shaB}}, diff: "diff --git a/tool b/tool\n+x\n", delta: true, round: 2, context: "ACCEPTANCE CONTRACT"}
 	got := x.brief(context.Background(), &passPlan{pass: 1, lens: "default"}, "label", "/tmp/job", "openai")
 	sum := sha256.Sum256([]byte(got))
-	if hex.EncodeToString(sum[:]) != "457821ac6c49a6617faaf416a993ab9e136116612d5ab24fd43c98ce01e41a51" {
+	// The digest moved only for the done command (hk 9952: `"${ARBITER_JOB:-label}"`);
+	// the rest of the brief is byte-identical to the d830c8c baseline.
+	if hex.EncodeToString(sum[:]) != "4c074032c09aa1f45c6afbb67fbe7f3855e03f3685cd75cb6d636802bf585f43" {
 		t.Fatalf("ordinary delta brief differs from d830c8c baseline: sha256=%x", sum)
 	}
 	for _, want := range []string{"this is review round 2: review only the delta patch", "## Delta to review", "+x", "optional boolean `advisory`"} {
