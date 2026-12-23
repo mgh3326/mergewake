@@ -88,20 +88,20 @@ func keptWorktreesDocument(repo string, seen workerSeen, listed int, now time.Ti
 	cell := strings.NewReplacer("|", `\|`, "\r", " ", "\n", " ").Replace
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# 보관 중인 워커 워크트리: %s\n\n- 작성 시각: %s\n- 항목 수: %d\n\n", repo, stamp(now), listed)
-	b.WriteString("`first seen`은 체크아웃을 만든 때가 아니라 기록이 시작된 뒤 처음 확인한 때부터 셉니다.\n")
+	b.WriteString("처음 확인(`first_seen`)은 체크아웃을 만든 때가 아니라 기록이 시작된 뒤부터 셉니다.\n")
 	if listed == 0 {
 		b.WriteString("\n보관 중인 워크트리가 없습니다.\n")
 	}
 	for _, host := range slices.Sorted(maps.Keys(seen.Hosts)) {
 		h := seen.Hosts[host]
-		fmt.Fprintf(&b, "\n## %s\n\n- `listed_at`: %s\n", host, stamp(h.ListedAt))
+		fmt.Fprintf(&b, "\n## 호스트 %s\n\n- 마지막 전체 목록 확인(`listed_at`): %s\n", host, stamp(h.ListedAt))
 		if len(h.Entries) == 0 {
 			continue
 		}
 		paths := slices.SortedFunc(maps.Keys(h.Entries), func(a, c string) int {
 			return cmp.Or(h.Entries[a].FirstSeen.Compare(h.Entries[c].FirstSeen), cmp.Compare(a, c))
 		})
-		b.WriteString("\n| path | branch | PR | reason | first seen | last seen | 경과 일수 |\n|---|---|---|---|---|---|---|\n")
+		b.WriteString("\n| 경로 | 브랜치 | PR | 사유 | 처음 확인 | 마지막 확인 | 경과 일수 |\n|---|---|---|---|---|---|---|\n")
 		for _, path := range paths {
 			e := h.Entries[path]
 			pr := "-"

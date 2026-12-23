@@ -256,8 +256,8 @@ func TestKeptWorktreeDocument(t *testing.T) {
 		"- 작성 시각: 2026-12-23T23:30:00Z\n",
 		"- 항목 수: 2\n",
 		"기록이 시작된 뒤",
-		"## node\n\n- `listed_at`: 2026-12-23T22:30:00Z\n",
-		"## second\n\n- `listed_at`: 2026-12-23T22:30:00Z\n",
+		"## 호스트 node\n\n- 마지막 전체 목록 확인(`listed_at`): 2026-12-23T22:30:00Z\n",
+		"## 호스트 second\n\n- 마지막 전체 목록 확인(`listed_at`): 2026-12-23T22:30:00Z\n",
 		"| /work/a.wt | wk/a\\|b | #7 | dirty | 2026-12-21T00:30:00Z | 2026-12-23T22:30:00Z | 2 |\n",
 		"| /work/b.wt | wk/x | - | not-judged | 2026-12-23T22:30:00Z | 2026-12-23T22:30:00Z | 0 |\n",
 	} {
