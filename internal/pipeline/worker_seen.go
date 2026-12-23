@@ -1,0 +1,137 @@
+package pipeline
+
+import (
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/mgh3326/mergewake/internal/fsutil"
+	"github.com/mgh3326/mergewake/internal/reap"
+)
+
+// The receipt log holds only changed rows, so it cannot say which worker
+// checkouts are still there: one deleted by hand gets no closing row. The
+// worker stage therefore keeps, per repository, what its listings last saw on
+// each host. No removal, row or cursor reads the file.
+
+// workerSeen is the file worker-worktrees-seen.json.
+type workerSeen struct {
+	Hosts map[string]workerSeenHost `json:"hosts"`
+}
+
+// workerSeenHost is one host's record. ListedAt is the last pass that listed
+// the host whole, so an old one marks a record not fully checked since.
+type workerSeenHost struct {
+	ListedAt time.Time                  `json:"listed_at"`
+	Entries  map[string]workerSeenEntry `json:"entries"`
+}
+
+// workerSeenEntry is one worker checkout, keyed by path: why it was kept and
+// since when. PR and JudgedAt are those of its last judgment.
+type workerSeenEntry struct {
+	Branch    string    `json:"branch"`
+	PR        int       `json:"pr,omitempty"`
+	Reason    string    `json:"reason"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	JudgedAt  time.Time `json:"judged_at,omitzero"`
+}
+
+// workerSighting is what one pass saw of one host.
+type workerSighting struct {
+	cands []workerCand
+	// whole marks a listing neither failed nor cut: a path it does not name is
+	// gone.
+	whole bool
+	// judged holds the row of every candidate judged, by path.
+	judged map[string]reapReceipt
+}
+
+// The reasons of a kept entry no row names.
+const (
+	workerSeenNotJudged   = "not-judged"
+	workerSeenWouldRemove = "would-remove"
+)
+
+// updateWorkerSeenHost applies one pass's sighting of a host to its record.
+func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Time) workerSeenHost {
+	now = now.UTC()
+	next := workerSeenHost{ListedAt: prev.ListedAt, Entries: map[string]workerSeenEntry{}}
+	if sight.whole {
+		next.ListedAt = now
+	} else {
+		maps.Copy(next.Entries, prev.Entries)
+	}
+	for _, c := range sight.cands {
+		rec, judged := sight.judged[c.path]
+		if judged && (rec.Result == "removed" || rec.Reason == "worktree-gone") {
+			delete(next.Entries, c.path)
+			continue
+		}
+		v, ok := prev.Entries[c.path]
+		if !ok || v.Branch != c.branch {
+			v = workerSeenEntry{Branch: c.branch, Reason: workerSeenNotJudged, FirstSeen: now}
+		}
+		v.LastSeen = now
+		if judged {
+			v.PR, v.Reason, v.JudgedAt = rec.PR, rec.Reason, now
+			if rec.Result == "would-remove" {
+				v.Reason = workerSeenWouldRemove
+			}
+		}
+		next.Entries[c.path] = v
+	}
+	return next
+}
+
+// updateWorkerSeen applies a pass to the whole file: each host it sighted is
+// updated, the others stay, and one neither in passHosts nor configured goes.
+func updateWorkerSeen(prev workerSeen, sights map[string]*workerSighting, passHosts []string, configured []reap.Host, now time.Time) workerSeen {
+	next := workerSeen{Hosts: map[string]workerSeenHost{}}
+	for name, h := range prev.Hosts {
+		if slices.Contains(passHosts, name) || slices.ContainsFunc(configured, func(c reap.Host) bool { return c.Name == name }) {
+			next.Hosts[name] = h
+		}
+	}
+	for name, sight := range sights {
+		next.Hosts[name] = updateWorkerSeenHost(prev.Hosts[name], *sight, now)
+	}
+	return next
+}
+
+func (s *Service) workerSeenPath(repo string) string {
+	return filepath.Join(s.state(repo), "worker-worktrees-seen.json")
+}
+
+// saveSeen folds what the pass saw into the seen file. A file that does not
+// decode is replaced; one an I/O error kept from being read is never written.
+// Either is reported, as is a failed write. Only a durable stage touches it.
+func (w *workerPass) saveSeen(hosts []*reapHost) error {
+	if !w.resumable {
+		return nil
+	}
+	path := w.s.workerSeenPath(w.r.Name)
+	defer lockPath(path)()
+	var prev workerSeen
+	// ReadJSON reports true once the bytes are read, so an error beside it is a
+	// decode error.
+	read, readErr := fsutil.ReadJSON(path, &prev)
+	if readErr != nil {
+		readErr = fmt.Errorf("worker worktrees: seen file: %w", readErr)
+		if !read {
+			return readErr
+		}
+		// A failed decode can leave a part behind: start from nothing.
+		prev = workerSeen{}
+	}
+	names := make([]string, len(hosts))
+	for i, hs := range hosts {
+		names[i] = hs.host.Name
+	}
+	if e := fsutil.WriteJSON(path, updateWorkerSeen(prev, w.seen, names, w.s.Config.Hosts, w.now)); e != nil {
+		return fmt.Errorf("worker worktrees: seen file: %w", e)
+	}
+	return readErr
+}

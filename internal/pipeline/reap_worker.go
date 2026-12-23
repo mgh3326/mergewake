@@ -58,7 +58,8 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 		return []error{e}
 	}
 	w := &workerPass{s: s, r: r, records: records, acting: acting, now: s.now(), after: after,
-		healthyCache: map[string]workerAnswer{}, ancestry: map[string]workerAnswer{}, resumable: durable}
+		healthyCache: map[string]workerAnswer{}, ancestry: map[string]workerAnswer{}, resumable: durable,
+		seen: map[string]*workerSighting{}}
 	var errs []error
 	var from workerCursor
 	if durable {
@@ -134,6 +135,9 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 	if e := w.saveCursor(from, next); e != nil {
 		errs = append(errs, e)
 	}
+	if e := w.saveSeen(hosts); e != nil {
+		errs = append(errs, e)
+	}
 	return errs
 }
 
@@ -170,6 +174,8 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, hostsLeft int, 
 	cancelList()
 	errs := found.errs
 	rows.Listed, rows.Candidates, rows.Partial = found.rows, len(found.cands), found.partial
+	sight := &workerSighting{cands: found.cands, whole: !found.failed && !found.partial, judged: map[string]reapReceipt{}}
+	w.seen[hs.host.Name] = sight
 
 	var inv *workerInventory
 	if len(found.cands) > 0 {
@@ -213,6 +219,7 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, hostsLeft int, 
 			return rows, errs
 		}
 		note(*rec)
+		sight.judged[c.path] = *rec
 		if rec.Result == "removed" || rec.Result == "would-remove" {
 			rows.Removed++
 			drain--
@@ -322,6 +329,8 @@ type workerPass struct {
 	// cursorReadFailed prevents a later budget stop from overwriting a cursor
 	// that could not be read due to an I/O error.
 	cursorReadFailed bool
+	// seen is what this pass saw of each host it listed (worker_seen.go).
+	seen map[string]*workerSighting
 }
 
 // workerAnswer is one cached GitHub answer: yes, no, or the error that left it
