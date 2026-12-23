@@ -230,15 +230,12 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				note(rec)
 				counts[hs.host.Name+"\x00"+kind]++
 			}
-			// unpushed handles a failed push check and reports whether the
-			// budget cut it: that ends the stage and leaves this candidate,
-			// with no row, to the next pass.
-			unpushed := func(err error) bool {
-				if !errors.Is(err, ErrReapRepoBudget) {
-					keep("pushed-check-unread")
-					if unread == nil {
-						unread = err
-					}
+			// cutCandidate handles a failed read whose stage budget ended. The
+			// candidate stays pending, with its cursor restored, and the caller
+			// ends this stage without writing a row or count.
+			cutCandidate := func(err error, operation string) bool {
+				cut := budgetCut(ctx, err, operation)
+				if !errors.Is(cut, ErrReapRepoBudget) {
 					return false
 				}
 				if hadPrior {
@@ -246,12 +243,24 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				} else {
 					delete(lastVisited, visit.host)
 				}
-				errs = append(errs, err)
+				errs = append(errs, cut)
 				budgetStopped = true
 				if hostIndex != 0 {
 					nextHost = visit.host
 				}
 				return true
+			}
+			// unpushed preserves the existing kept-row reason for a push check
+			// that fails while the stage still has budget.
+			unpushed := func(err error) bool {
+				if cutCandidate(err, "orphan pushed check") {
+					return true
+				}
+				keep("pushed-check-unread")
+				if unread == nil {
+					unread = err
+				}
+				return false
 			}
 			if entry.Locked {
 				keep("locked")
@@ -352,11 +361,17 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 			}
 			lastVisited[visit.host] = entry.Path
 			wt, e := hs.exec.Inspect(ctx, entry.Path)
+			if e != nil && cutCandidate(e, "worktree inspect") {
+				break
+			}
 			if e != nil || wt == nil || filepath.Clean(wt.Path) != filepath.Clean(entry.Path) || !strings.EqualFold(wt.Repo, r.Name) {
 				keep("worktree-identity-unknown")
 				continue
 			}
-			if ok, reason := orphanWorktreeClean(ctx, hs.exec, entry.Path, s.Config.ReapRegenerable(r)); !ok {
+			if ok, reason, readErr := orphanWorktreeClean(ctx, hs.exec, entry.Path, s.Config.ReapRegenerable(r)); !ok {
+				if readErr != nil && cutCandidate(readErr, "worktree status") {
+					break
+				}
 				keep(reason)
 				continue
 			}
@@ -373,6 +388,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 			}
 			old, e := orphanWorktreeOld(ctx, hs.exec, entry.Path, age, s.now())
 			if e != nil || !old {
+				if e != nil && cutCandidate(e, "worktree age") {
+					break
+				}
 				keep("younger-than-min-age-or-age-unknown")
 				continue
 			}
@@ -390,6 +408,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				continue
 			}
 			if reason := s.processInUse(ctx, entry.Path); reason != "" {
+				if reason == "process-scan-unavailable" && cutCandidate(ctx.Err(), "orphan process scan") {
+					break
+				}
 				keep(reason)
 				continue
 			}
@@ -400,11 +421,17 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				continue
 			}
 			fresh, e := hs.exec.Inspect(ctx, entry.Path)
+			if e != nil && cutCandidate(e, "worktree re-inspect") {
+				break
+			}
 			if e != nil || fresh == nil || filepath.Clean(fresh.Path) != filepath.Clean(wt.Path) || fresh.Head != wt.Head || fresh.Branch != wt.Branch || !strings.EqualFold(fresh.Repo, r.Name) {
 				keep("worktree-changed")
 				continue
 			}
-			if ok, reason := orphanWorktreeClean(ctx, hs.exec, entry.Path, s.Config.ReapRegenerable(r)); !ok {
+			if ok, reason, readErr := orphanWorktreeClean(ctx, hs.exec, entry.Path, s.Config.ReapRegenerable(r)); !ok {
+				if readErr != nil && cutCandidate(readErr, "worktree status recheck") {
+					break
+				}
 				keep(reason)
 				continue
 			}
@@ -419,6 +446,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				continue
 			}
 			if old, e := orphanWorktreeOld(ctx, hs.exec, entry.Path, age, s.now()); e != nil || !old {
+				if e != nil && cutCandidate(e, "worktree age recheck") {
+					break
+				}
 				keep("younger-than-min-age-or-age-unknown")
 				continue
 			}
@@ -434,6 +464,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				continue
 			}
 			if reason := s.processInUse(ctx, entry.Path); reason != "" {
+				if reason == "process-scan-unavailable" && cutCandidate(ctx.Err(), "orphan process scan recheck") {
+					break
+				}
 				keep(reason)
 				continue
 			}
@@ -655,23 +688,23 @@ func (s *Service) orphanReviewerPaths() (map[string]bool, error) {
 	return named, nil
 }
 
-func orphanWorktreeClean(ctx context.Context, ex reap.Exec, path string, globs []string) (bool, string) {
+func orphanWorktreeClean(ctx context.Context, ex reap.Exec, path string, globs []string) (bool, string, error) {
 	b, err := ex.Run(ctx, "git", "--no-optional-locks", "-C", path, "-c", "status.showUntrackedFiles=normal", "status", "--porcelain", "--ignored", "--untracked-files=normal", "-z")
 	if err != nil {
-		return false, "status-unreadable"
+		return false, "status-unreadable", err
 	}
 	for _, entry := range strings.Split(string(b), "\x00") {
 		if entry == "" {
 			continue
 		}
 		if !strings.HasPrefix(entry, "!! ") {
-			return false, "modified-file"
+			return false, "modified-file", nil
 		}
 		if !reap.Regenerable(globs, strings.TrimPrefix(entry, "!! ")) {
-			return false, "ignored-file-not-regenerable"
+			return false, "ignored-file-not-regenerable", nil
 		}
 	}
-	return true, ""
+	return true, "", nil
 }
 
 func orphanWorktreePushed(ctx context.Context, ex reap.Exec, path, head, branch, base string) (bool, error) {
