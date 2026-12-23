@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -25,6 +26,7 @@ var orphanHubNow = time.Unix(1_800_000_000, 0)
 
 type orphanHubNode struct {
 	root          string
+	inspectPath   string
 	list          []map[string]any
 	tree          map[string]any
 	evidence      map[string]any
@@ -36,7 +38,7 @@ type orphanHubNode struct {
 
 func cleanOrphanHubNode(root string) *orphanHubNode {
 	return &orphanHubNode{
-		root: root,
+		root: root, inspectPath: root + "/candidate",
 		list: []map[string]any{{"path": root + "/project"}, {"path": root + "/candidate", "branch": "feat/x"}},
 		tree: map[string]any{
 			"path": root + "/candidate", "branch": "feat/x", "head": "abcd",
@@ -99,7 +101,7 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 			}
 			write(map[string]any{"result": map[string]any{"worktrees": n.list}})
 		case "worktree.inspect":
-			want := map[string]any{"cwd": orphanHubPath, "evidence": map[string]any{"base": "main"}}
+			want := map[string]any{"cwd": n.inspectPath, "evidence": map[string]any{"base": "main"}}
 			if !reflect.DeepEqual(cmd.Args, want) {
 				t.Errorf("inspect args = %v, want %v", cmd.Args, want)
 			}
@@ -155,4 +157,161 @@ func TestOrphanWorktreeHubWouldRemove(t *testing.T) {
 		t.Fatalf("rows=%+v errors=%v, want one would-remove for %s", rows, errs, orphanHubPath)
 	}
 	f.assertCalls(t, "node worktree.list", "node worktree.inspect", "panes")
+}
+
+func TestOrphanWorktreeHubEvidenceVerdicts(t *testing.T) {
+	tests := []struct {
+		name, reason string
+		change       func(*orphanHubNode)
+		wantError    bool
+	}{
+		{name: "clean with process false"},
+		{name: "old node", reason: "host-evidence-unavailable", change: func(n *orphanHubNode) { n.inspectError = "invalid_args" }},
+		{name: "old hub", reason: "host-evidence-unavailable", change: func(n *orphanHubNode) { n.inspectError = "invalid_request" }},
+		{name: "inspect error", reason: "inspect-failed", wantError: true, change: func(n *orphanHubNode) { n.inspectError = "herdr_failed" }},
+		{name: "null worktree", reason: "worktree-identity-unknown", change: func(n *orphanHubNode) { n.tree = nil }},
+		{name: "different path", reason: "worktree-identity-unknown", change: func(n *orphanHubNode) { n.tree["path"] = "/other" }},
+		{name: "different repo", reason: "worktree-identity-unknown", change: func(n *orphanHubNode) { n.tree["origin_url"] = "https://github.com/example/other.git" }},
+		{name: "missing evidence", reason: "host-evidence-unavailable", change: func(n *orphanHubNode) { n.evidence = nil }},
+		{name: "error takes precedence", reason: "evidence-status-unreadable", change: func(n *orphanHubNode) {
+			n.evidence["error"] = "status-unreadable"
+			n.evidence["locked"] = true
+		}},
+		{name: "locked", reason: "locked", change: func(n *orphanHubNode) { n.evidence["locked"] = true }},
+		{name: "modified", reason: "modified-file", change: func(n *orphanHubNode) { n.evidence["modified"] = true }},
+		{name: "ignored truncated", reason: "ignored-list-truncated", change: func(n *orphanHubNode) { n.evidence["ignored_truncated"] = true }},
+		{name: "ignored not regenerable", reason: "ignored-file-not-regenerable", change: func(n *orphanHubNode) { n.evidence["ignored"] = []string{"local.env"} }},
+		{name: "ignored regenerable", change: func(n *orphanHubNode) { n.evidence["ignored"] = []string{"cache/"} }},
+		{name: "unmerged", reason: "commits-not-proven-pushed", change: func(n *orphanHubNode) { n.evidence["merged"] = false }},
+		{name: "upstream head matches", change: func(n *orphanHubNode) {
+			n.evidence["merged"], n.evidence["upstream"], n.evidence["upstream_head"] = false, "refs/remotes/origin/feat/x", "abcd"
+		}},
+		{name: "upstream head differs", reason: "commits-not-proven-pushed", change: func(n *orphanHubNode) {
+			n.evidence["merged"], n.evidence["upstream"], n.evidence["upstream_head"] = false, "refs/remotes/origin/feat/x", "dcba"
+		}},
+		{name: "detached and unmerged", reason: "commits-not-proven-pushed", change: func(n *orphanHubNode) {
+			n.list[1]["detached"], n.list[1]["branch"], n.tree["branch"] = true, "", ""
+			n.evidence["merged"] = false
+		}},
+		{name: "unknown age", reason: "younger-than-min-age-or-age-unknown", change: func(n *orphanHubNode) { n.evidence["touched_at"] = 0 }},
+		{name: "future timestamp", reason: "younger-than-min-age-or-age-unknown", change: func(n *orphanHubNode) { n.evidence["touched_at"] = orphanHubNow.Add(time.Hour).Unix() }},
+		{name: "exactly min age", reason: "younger-than-min-age-or-age-unknown", change: func(n *orphanHubNode) {
+			n.evidence["touched_at"] = orphanHubNow.Add(-config.OrphanWorktreeMinAgeDefault).Unix()
+		}},
+		{name: "process field absent", reason: "process-scan-unavailable", change: func(n *orphanHubNode) { delete(n.evidence, "process_in_use") }},
+		{name: "process uses tree", reason: "process-in-use", change: func(n *orphanHubNode) { n.evidence["process_in_use"] = true }},
+		{name: "pane scan fails", reason: "pane-scan-failed", wantError: true, change: func(n *orphanHubNode) { n.panesOK = false }},
+		{name: "pane uses tree", reason: "pane-in-use", change: func(n *orphanHubNode) { n.panes = []reap.Pane{{ID: "p1", Cwd: orphanHubPath}} }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n := cleanOrphanHubNode(orphanHubRoot)
+			if tc.change != nil {
+				tc.change(n)
+			}
+			f := newOrphanHubFixture(t, map[string]*orphanHubNode{"node": n})
+			rows, errs := f.sweep(context.Background(), false, false)
+			result := "would-remove"
+			calls := []string{"node worktree.list", "node worktree.inspect"}
+			if tc.reason != "" {
+				result = "kept"
+			}
+			if result == "would-remove" || tc.reason == "pane-scan-failed" || tc.reason == "pane-in-use" {
+				calls = append(calls, "panes")
+			}
+			if len(rows) != 1 || rows[0].Result != result || rows[0].Reason != tc.reason || (len(errs) != 0) != tc.wantError || len(errs) > 1 {
+				t.Fatalf("rows=%+v errors=%v, want %s %q (error=%v)", rows, errs, result, tc.reason, tc.wantError)
+			}
+			f.assertCalls(t, calls...)
+		})
+	}
+}
+
+func TestOrphanWorktreeHubActingOnlyRecordsWouldRemove(t *testing.T) {
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"node": cleanOrphanHubNode(orphanHubRoot)})
+	rows, errs := f.sweep(context.Background(), true, true)
+	if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "would-remove" {
+		t.Fatalf("rows=%+v errors=%v", rows, errs)
+	}
+	f.assertCalls(t, "node worktree.list", "node worktree.inspect", "panes")
+}
+
+func TestOrphanWorktreeHubPhysicalRoot(t *testing.T) {
+	const physical = "/physical/work"
+	for _, tc := range []struct {
+		name     string
+		clones   []string
+		wantRoot string
+	}{
+		{"one clone", []string{physical + "/project"}, physical},
+		{"no clone", nil, orphanHubRoot},
+		{"two clones", []string{physical + "/project", orphanHubRoot + "/project"}, orphanHubRoot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := cleanOrphanHubNode(orphanHubRoot)
+			n.list = []map[string]any{
+				{"path": physical + "/candidate", "branch": "feat/x"},
+				{"path": orphanHubPath, "branch": "feat/x"},
+				{"path": "/unrelated/other/project"},
+			}
+			for _, path := range tc.clones {
+				n.list = append(n.list, map[string]any{"path": path})
+			}
+			n.inspectPath = tc.wantRoot + "/candidate"
+			n.tree["path"] = n.inspectPath
+			f := newOrphanHubFixture(t, map[string]*orphanHubNode{"node": n})
+			rows, errs := f.sweep(context.Background(), false, false)
+			if len(errs) != 0 || len(rows) != 1 || rows[0].Worktree != n.inspectPath || rows[0].Result != "would-remove" {
+				t.Fatalf("rows=%+v errors=%v, want only %s", rows, errs, n.inspectPath)
+			}
+			f.assertCalls(t, "node worktree.list", "node worktree.inspect", "panes")
+		})
+	}
+}
+
+func TestOrphanWorktreeHubInspectErrorContinuesAtNextHost(t *testing.T) {
+	bad := cleanOrphanHubNode(orphanHubRoot)
+	bad.inspectError = "herdr_failed"
+	bad.list = append(bad.list, map[string]any{"path": "/work/later", "branch": "feat/y"})
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": bad, "b": cleanOrphanHubNode(orphanHubRoot)})
+	rows, errs := f.sweep(context.Background(), false, false)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "a orphan worktrees inspect") {
+		t.Fatalf("errors=%v, want one inspect error on a", errs)
+	}
+	if len(rows) != 2 || rows[0].Host != "a" || rows[0].Reason != "inspect-failed" || rows[1].Host != "b" || rows[1].Result != "would-remove" {
+		t.Fatalf("rows=%+v, want failed candidate on a and would-remove on b", rows)
+	}
+	f.assertCalls(t, "a worktree.list", "a worktree.inspect", "b worktree.list", "b worktree.inspect", "panes")
+}
+
+func TestOrphanWorktreeHubInspectShareCutRetriesCandidate(t *testing.T) {
+	n := cleanOrphanHubNode(orphanHubRoot)
+	var first sync.Once
+	n.beforeInspect = func(r *http.Request) {
+		first.Do(func() { <-r.Context().Done() })
+	}
+	n.list = append(n.list, map[string]any{"path": "/work/later", "branch": "feat/y"})
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": n, "b": cleanOrphanHubNode(orphanHubRoot)})
+	f.s.Config.Reap.OrphanWorktrees.PerHost = 1
+	prior := orphanWorktreeCursor{Hosts: map[string]string{"a": "/work/aaa"}}
+	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+		t.Fatal(err)
+	}
+	passDeadline := time.Now().Add(30 * time.Second)
+	parent := context.WithValue(context.Background(), reapBudgetKey{}, reapBudget{deadline: passDeadline, passDeadline: passDeadline})
+	ctx, cancel := reapStageUntil(parent, time.Now().Add(time.Second))
+	defer cancel()
+	rows, errs := f.sweep(ctx, false, true)
+	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+		t.Fatalf("rows=%+v errors=%v, want only a budget cut", rows, errs)
+	}
+	cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+	if err != nil || cursor.Hosts["a"] != prior.Hosts["a"] {
+		t.Fatalf("cursor=%+v err=%v, want last completed path unchanged", cursor, err)
+	}
+	f.assertCalls(t, "a worktree.list", "a worktree.inspect")
+	rows, errs = f.sweep(context.Background(), false, true)
+	if len(errs) != 0 || len(rows) != 2 || rows[0].Host != "a" || rows[0].Worktree != orphanHubPath || rows[0].Result != "would-remove" {
+		t.Fatalf("rows=%+v errors=%v, want candidate retried first", rows, errs)
+	}
 }
