@@ -114,6 +114,10 @@ func UnreadableReason(err error) (string, bool) {
 // The attachments and the task comment go to hk over HTTP with mergewake's
 // own hk credential (integrations.Handoffkeep), never through the hk CLI.
 type Archiver struct {
+	// BeforeRemove checks whether the source may still be deleted. It runs
+	// after publishing and on resume. Refusal preserves the published result.
+	BeforeRemove func(context.Context) error
+
 	Runner            reap.Runner
 	DriveDir          string
 	SSH               string
@@ -1843,6 +1847,11 @@ func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest
 	// no "--" is needed.
 	if !path.IsAbs(p.Dir) {
 		return res, fmt.Errorf("delete %s: not an absolute path", p.Dir)
+	}
+	if a.BeforeRemove != nil {
+		if err := a.BeforeRemove(ctx); err != nil {
+			return res, err
+		}
 	}
 	if _, err := a.on(ctx, p.host.SSH, "", "sh", "-c", `
 rm -rf "$1" || {

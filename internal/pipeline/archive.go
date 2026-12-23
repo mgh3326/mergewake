@@ -60,6 +60,23 @@ func (hs *reapHost) archiveInUse(root, job string) bool {
 	return false
 }
 
+// checkArchiveRemoval refreshes usage after publish, at the source delete boundary.
+func (hs *reapHost) checkArchiveRemoval(ctx context.Context, root, job string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := hs.refreshArchiveUsage(ctx); err != nil {
+		return fmt.Errorf("refresh: pane read: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if hs.archiveInUse(root, job) {
+		return &archive.Skip{Reason: "pane-live"}
+	}
+	return nil
+}
+
 // archiveRetry spaces retries of a job whose archive failed, so a persistent
 // hk or Drive outage costs one attempt per job per hour, not one per poll.
 const archiveRetry = time.Hour
@@ -123,6 +140,7 @@ func (s *Service) archiveRechecked(ctx context.Context, hs *reapHost, root, job 
 		rec.Result, rec.Reason = "skipped", "pane-live"
 		return
 	}
+	a.BeforeRemove = func(ctx context.Context) error { return hs.checkArchiveRemoval(ctx, root, job) }
 	res, e := a.Apply(ctx, p, s.now())
 	rec.Archive = res
 	if e != nil {
@@ -608,7 +626,13 @@ hosts:
 						countPendingEligible(jobIndex)
 						break hosts
 					}
-					row.Result, row.Reason = "skipped", "pane-scan-failed"
+					row.Result, row.Reason = "error", "refresh pane read: "+refreshErr.Error()
+					if errors.Is(ctx.Err(), context.Canceled) {
+						row.Reason = "caller cancelled during drop pane refresh: " + refreshErr.Error()
+						unscannedReasons[h.Name] = "caller cancelled during drop pane refresh"
+						unscannedStart = entered - 1
+						countPendingEligible(jobIndex)
+					}
 				} else if hs.archiveInUse(root, job) {
 					row.Result, row.Reason = "skipped", "pane-live"
 				} else if budgetSpent() {
@@ -703,6 +727,12 @@ hosts:
 							break hosts
 						}
 						row.Result, row.Reason = "skipped", "pane-scan-failed"
+						if errors.Is(ctx.Err(), context.Canceled) {
+							row.Result, row.Reason = "error", "caller cancelled during archive pane refresh: "+refreshErr.Error()
+							unscannedReasons[h.Name] = "caller cancelled during archive pane refresh"
+							unscannedStart = entered - 1
+							countPendingEligible(jobIndex)
+						}
 					} else if hs.archiveInUse(root, job) {
 						row.Result, row.Reason = "skipped", "pane-live"
 					} else if budgetSpent() {
@@ -712,9 +742,13 @@ hosts:
 						break hosts
 					} else {
 						timed.phase = "archive_apply"
-						// Once apply starts, let it finish its publish/delete boundary.
-						// Cancelling a remote rm mid-command can leave a partial tree
-						// with a published manifest and no durable archive row.
+						// Bound the liveness read by max_run. Once deletion starts,
+						// use the caller context so the run timer cannot interrupt rm.
+						var deleteRefreshErr error
+						a.BeforeRemove = func(context.Context) error {
+							deleteRefreshErr = hs.checkArchiveRemoval(runCtx, root, job)
+							return deleteRefreshErr
+						}
 						res, applyErr := a.Apply(ctx, p, now)
 						timed.phase = ""
 						if phaseErr := s.archivePhase(h.Name, "archive_apply", takePhase(timed, "archive_apply"), applyErr, o.DryRun); phaseErr != nil {
@@ -727,15 +761,22 @@ hosts:
 							if cancelled {
 								row.Result, row.Reason = "error", "caller cancelled during archive apply: "+applyErr.Error()
 							}
-							// A skip after publish leaves a half-archived job (manifest
-							// written, source still present); it must not read as routine.
-							if row.Result == "skipped" && res != nil && res.Manifest != "" && !res.Deleted {
+							// A post-publish conflict is an error. A live pane
+							// leaves the intact source eligible for later resume.
+							if row.Result == "skipped" && row.Reason != "pane-live" && res != nil && res.Manifest != "" && !res.Deleted {
 								row.Result, row.Reason = "error", applyErr.Error()
 							}
 						} else if len(res.Retained) != 0 {
 							row.Result, row.Reason = "archived-retained", retentionReason(res.Retained)
 						} else {
 							row.Result = "archived"
+						}
+						if deadlineErr(deleteRefreshErr) {
+							row.Result, row.Reason = "skipped", "pane-scan-failed"
+							stoppedOnBudget = true
+							unscannedReasons[h.Name] = "max_run deadline during archive delete pane refresh"
+							unscannedStart = entered - 1
+							countPendingEligible(jobIndex)
 						}
 						if applyErr != nil && errors.Is(ctx.Err(), context.Canceled) {
 							unscannedReasons[h.Name] = "caller cancelled during archive apply"
@@ -755,7 +796,7 @@ hosts:
 			if e := s.archiveNote(row, o.DryRun); e != nil {
 				errs = append(errs, e)
 			}
-			if errors.Is(ctx.Err(), context.Canceled) && unscannedStart >= 0 {
+			if stoppedOnBudget || errors.Is(ctx.Err(), context.Canceled) && unscannedStart >= 0 {
 				break hosts
 			}
 		}

@@ -60,8 +60,12 @@ func (e Exec) ArchiveUsage(ctx context.Context) (ArchiveUsage, error) {
 				if listing.kind == "tab" && row.Label != "" {
 					usage.Names = append(usage.Names, row.Label)
 				}
-				if listing.kind != "tab" && row.Cwd != "" {
-					usage.Cwds = append(usage.Cwds, row.Cwd)
+				if listing.kind != "tab" {
+					for _, cwd := range []string{row.Cwd, row.ForegroundCwd} {
+						if cwd != "" {
+							usage.Cwds = append(usage.Cwds, cwd)
+						}
+					}
 				}
 			}
 		}
@@ -73,9 +77,10 @@ func (e Exec) ArchiveUsage(ctx context.Context) (ArchiveUsage, error) {
 }
 
 type archiveSessionRow struct {
-	Name  string `json:"name"`
-	Cwd   string `json:"cwd"`
-	Label string `json:"label"`
+	Name          string `json:"name"`
+	Cwd           string `json:"cwd"`
+	Label         string `json:"label"`
+	ForegroundCwd string `json:"foreground_cwd"`
 }
 
 func archiveSessionRows(ctx context.Context, e Exec, session, kind, array string) ([]archiveSessionRow, error) {
