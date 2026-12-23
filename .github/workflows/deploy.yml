@@ -75,6 +75,10 @@ jobs:
             read -r -a packages <<< "$PACKAGES"
           fi
           listed=$(go list "${packages[@]}")
+          if [ -z "$listed" ]; then
+            echo "no packages to test" >&2
+            exit 1
+          fi
           pipeline="$(go list -m)/internal/pipeline"
           if [ "$PART" = rest ]; then
             selected=$(grep -v -x -F "$pipeline" <<< "$listed" || true)
