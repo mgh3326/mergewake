@@ -34,11 +34,11 @@ const (
 // The report's hk write and event run outside the pass budget, so together they
 // get the smaller of keptReportMax and a quarter of what the pass has left: a
 // hanging hk leaves the later stages their time. Under keptReportMin the report
-// waits for the next pass.
-const keptReportMax = 30 * time.Second
-
-// keptReportMin is a variable so a test can shorten it.
-var keptReportMin = 5 * time.Second
+// waits for the next pass. Tests shorten both.
+var (
+	keptReportMax = 30 * time.Second
+	keptReportMin = 5 * time.Second
+)
 
 // keptReportLimit is that deadline for a report starting on ctx; false means
 // the pass has too little left to report.

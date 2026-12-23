@@ -566,12 +566,14 @@ func (n keptNotifier) Notify(ctx context.Context, e integrations.Event) error {
 	return n.laneFailNotifier.Notify(ctx, e)
 }
 
-// A hanging hk write or event ends at the report's share of the budget, so the
-// reviewer sweep and liveness still run in the same pass.
+// A hanging hk write or event ends at the report's deadline, so the reviewer
+// sweep and liveness still run in the same pass.
 func TestKeptWorktreeReapHangingCall(t *testing.T) {
-	floor := keptReportMin
-	keptReportMin = 10 * time.Millisecond
-	t.Cleanup(func() { keptReportMin = floor })
+	// A short limit under a long budget: the hang is brief and the rest of the
+	// pass has room on a slow host. TestKeptWorktreeDeadline holds the quarter.
+	limit, floor := keptReportMax, keptReportMin
+	keptReportMax, keptReportMin = 200*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { keptReportMax, keptReportMin = limit, floor })
 	hang := func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -594,8 +596,8 @@ func TestKeptWorktreeReapHangingCall(t *testing.T) {
 			writeKeptJSON(t, f.s.workerSeenPath(testRepo.Name), workerSeen{Hosts: map[string]workerSeenHost{"node": {
 				ListedAt: first, Entries: map[string]workerSeenEntry{path: {Branch: "wk/a1", Reason: "job-active:claimed", FirstSeen: first, LastSeen: first}},
 			}}})
-			// The report gets at most a quarter of this.
-			f.s.Config.Reap.RepoBudget = "1s"
+			// Under the 30 s an unbounded report would take.
+			f.s.Config.Reap.RepoBudget = "10s"
 			writeKeptJSON(t, keptStatePath(f.s), keptWorktrees{Day: "2020-01-01", Listed: 1, Notified: map[string]time.Time{}})
 			before := keptBytes(t, keptStatePath(f.s))
 			label := reviewerLabelFor(401, 3*24*time.Hour)
