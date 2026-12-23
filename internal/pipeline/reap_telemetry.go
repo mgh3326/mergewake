@@ -387,6 +387,12 @@ func (o timedHubOps) Inspect(ctx context.Context, path string) (*reap.Worktree, 
 	o.measure("inspect", st)
 	return v, budgetCut(ctx, e, "worktree inspect")
 }
+func (o timedHubOps) InspectWithEvidence(ctx context.Context, path, base string) (*reap.Worktree, *reap.WorktreeEvidence, error) {
+	st := time.Now()
+	v, evidence, err := o.Ops.(reap.WorktreeEvidenceInspector).InspectWithEvidence(ctx, path, base)
+	o.measure("inspect", st)
+	return v, evidence, budgetCut(ctx, err, "worktree inspect")
+}
 func (o timedHubOps) Capture(ctx context.Context, p reap.Pane, dir string, since *time.Time, append bool) (reap.Capture, error) {
 	st := time.Now()
 	v, e := o.Ops.Capture(ctx, p, dir, since, append)

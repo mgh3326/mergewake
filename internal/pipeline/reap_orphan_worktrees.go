@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -165,6 +166,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 			}
 			continue
 		}
+		if hs.viaHub {
+			root = orphanHubWorkRoot(root, repoSegment(r.Name), entries)
+		}
 		resolvedMain := filepath.Join(root, repoSegment(r.Name))
 		candidates := make([]reap.Entry, 0, len(entries))
 		for _, entry := range entries {
@@ -207,10 +211,10 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				budgetStopped = true
 				break
 			}
-			lastVisited[visit.host] = entry.Path
 			kind := orphanWorktreeKind(entry)
 			rec := reapReceipt{Action: orphanWorktreeAction, Repo: r.Name, Host: hs.host.Name, Worktree: entry.Path, Branch: entry.Branch, Kind: kind}
 			keep := func(reason string) {
+				lastVisited[visit.host] = entry.Path
 				rec.Result, rec.Reason = "kept", reason
 				note(rec)
 				counts[hs.host.Name+"\x00"+kind]++
@@ -225,12 +229,53 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 			}
 			visited[visit.host]++
 			if hs.viaHub {
-				// Current node worktree.list exposes status summaries, but not the
-				// required no-lock status paths, filesystem mtimes, or fetch-free
-				// upstream refs. Keep until that evidence is available at the node.
-				keep("host-evidence-unavailable")
+				inspector, ok := hs.ops.(reap.WorktreeEvidenceInspector)
+				if !ok {
+					keep("host-evidence-unavailable")
+					continue
+				}
+				wt, evidence, err := inspector.InspectWithEvidence(ctx, entry.Path, r.Branch)
+				if err == nil {
+					err = budgetCut(ctx, ctx.Err(), "worktree inspect")
+				}
+				if errors.Is(err, ErrReapRepoBudget) {
+					errs = append(errs, err)
+					budgetStopped = true
+					nextHost = visit.host
+					break
+				}
+				if reap.UnsupportedArg(err) {
+					keep("host-evidence-unavailable")
+					continue
+				}
+				if err != nil {
+					keep("inspect-failed")
+					errs = append(errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s orphan worktrees inspect: %w", hs.host.Name, err)))
+					break
+				}
+				if reason := orphanHubEvidenceReason(r, entry, wt, evidence, s.Config.ReapRegenerable(r), age, s.now()); reason != "" {
+					keep(reason)
+					continue
+				}
+				// Reuse the candidate's identity if its exact cwd appears in the pane scan.
+				hs.trees[entry.Path] = wt
+				if err := hs.refreshPanes(ctx); err != nil {
+					errs = append(errs, fmt.Errorf("%s orphan worktrees pane scan: %w", hs.host.Name, err))
+					keep("pane-scan-failed")
+					continue
+				}
+				if hs.paneInUse(entry.Path) {
+					keep("pane-in-use")
+					continue
+				}
+				// Hub hosts only record would-remove, including in acting mode.
+				lastVisited[visit.host] = entry.Path
+				rec.Result = "would-remove"
+				note(rec)
+				counts[hs.host.Name+"\x00"+kind]++
 				continue
 			}
+			lastVisited[visit.host] = entry.Path
 			wt, e := hs.exec.Inspect(ctx, entry.Path)
 			if e != nil || wt == nil || filepath.Clean(wt.Path) != filepath.Clean(entry.Path) || !strings.EqualFold(wt.Repo, r.Name) {
 				keep("worktree-identity-unknown")
@@ -351,19 +396,70 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 	return errs
 }
 
+// orphanHubWorkRoot uses the clone's physical parent when the listing identifies it uniquely.
+func orphanHubWorkRoot(configured, repo string, entries []reap.Entry) string {
+	root := ""
+	for _, entry := range entries {
+		path := filepath.Clean(entry.Path)
+		parent := filepath.Dir(path)
+		if filepath.Base(path) != repo || filepath.Base(parent) != filepath.Base(configured) {
+			continue
+		}
+		if root != "" {
+			return configured
+		}
+		root = parent
+	}
+	if root == "" {
+		return configured
+	}
+	return root
+}
+
+func orphanHubEvidenceReason(r config.Repo, entry reap.Entry, wt *reap.Worktree, e *reap.WorktreeEvidence, globs []string, age time.Duration, now time.Time) string {
+	switch {
+	case wt == nil || filepath.Clean(wt.Path) != filepath.Clean(entry.Path) || !strings.EqualFold(wt.Repo, r.Name):
+		return "worktree-identity-unknown"
+	case e == nil:
+		return "host-evidence-unavailable"
+	case e.Error != "":
+		return "evidence-" + e.Error
+	case e.Locked:
+		return "locked"
+	case e.Modified:
+		return "modified-file"
+	case e.IgnoredTruncated:
+		return "ignored-list-truncated"
+	}
+	for _, path := range e.Ignored {
+		if !reap.Regenerable(globs, path) {
+			return "ignored-file-not-regenerable"
+		}
+	}
+	switch {
+	case !e.Merged && (entry.Detached || wt.Branch == "" || e.Upstream == "" || wt.Head == "" || e.UpstreamHead != wt.Head):
+		return "commits-not-proven-pushed"
+	case e.TouchedAt == 0 || now.Sub(time.Unix(e.TouchedAt, 0)) <= age:
+		return "younger-than-min-age-or-age-unknown"
+	case e.ProcessInUse == nil:
+		return "process-scan-unavailable"
+	case *e.ProcessInUse:
+		return "process-in-use"
+	}
+	return ""
+}
+
 // orphanResolvedRoot returns the host's work root as the host resolves it, once
 // per sweep. Local hosts expand symlinks in process; ssh hosts run `pwd -P`.
-// Hub hosts have no shell, so they keep the configured spelling: the stage
-// keeps every hub candidate as host-evidence-unavailable and never removes it.
+// Hub hosts use the configured spelling as a fallback when the clone listing
+// doesn't identify a unique physical root.
 func (hs *reapHost) orphanResolvedRoot(ctx context.Context) (string, error) {
 	if !hs.rootResolved {
 		hs.rootResolved = true
 		root := filepath.Clean(hs.host.WorkRoot)
 		switch {
 		case hs.viaHub:
-			// Hub hosts: no shell to resolve with. Candidates here are always kept
-			// as host-evidence-unavailable (see the viaHub branch in the visit loop),
-			// so the configured spelling is never used to remove anything.
+			// The clone listing can refine this root for each repository.
 			hs.rootPath = root
 		case hs.host.Local():
 			hs.rootPath, hs.rootErr = filepath.EvalSymlinks(root)
