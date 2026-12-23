@@ -1785,40 +1785,52 @@ func (a *Archiver) instance(ctx context.Context, ssh, dir string) (string, error
 	return fmt.Sprintf("%d:%d", ino, birth), nil
 }
 
-// remove deletes the job dir only when a re-listing shows it unchanged: a
-// file written after the plan was never archived.
-func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest) (*Result, error) {
-	if _, err := a.jobDir(ctx, p.host.SSH, p.Dir); err != nil {
-		return res, err
-	}
+// sourceUnchanged compares the job dir with the plan: the content of its
+// oversized and text files, then its listing outside checkouts. A difference is
+// *Skip{"job-changed"}.
+func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan) error {
 	if len(p.Oversized) > 0 {
 		current, err := a.hashes(ctx, p.host.SSH, p.Dir, filePaths(p.Oversized))
 		if err != nil {
-			return res, err
+			return err
 		}
 		for name, sum := range p.oversizedHashes {
 			if current[name] != sum {
-				return res, &Skip{"job-changed"}
+				return &Skip{"job-changed"}
 			}
 		}
 	}
 	if len(p.Text) > 0 {
 		current, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Text)
 		if err != nil {
-			return res, err
+			return err
 		}
 		for _, name := range p.Text {
 			if current[name] != snapshotSHA(p.textSnapshots[name]) {
-				return res, &Skip{"job-changed"}
+				return &Skip{"job-changed"}
 			}
 		}
 	}
 	again, err := a.list(ctx, p.host, p.Dir)
 	if err != nil {
-		return res, err
+		return err
 	}
 	if !sameOutsideCheckouts(again, p.entries, p.checkouts) {
-		return res, &Skip{"job-changed"}
+		return &Skip{"job-changed"}
+	}
+	return nil
+}
+
+// remove deletes the job dir only when it still matches the plan, compared
+// again directly before the delete: a file written after the plan was never
+// archived.
+func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest) (*Result, error) {
+	if _, err := a.jobDir(ctx, p.host.SSH, p.Dir); err != nil {
+		return res, err
+	}
+	// A job that already changed stops here, before any second publish.
+	if err := a.sourceUnchanged(ctx, p); err != nil {
+		return res, err
 	}
 	// Checkout state can change while the manifest is being published. Record
 	// the final state before deletion, while still applying the archive policy
@@ -1852,6 +1864,11 @@ func (a *Archiver) remove(ctx context.Context, p *Plan, res *Result, m *manifest
 		if err := a.BeforeRemove(ctx); err != nil {
 			return res, err
 		}
+	}
+	// BeforeRemove takes time (it can read every running session of the host)
+	// and the job can change meanwhile.
+	if err := a.sourceUnchanged(ctx, p); err != nil {
+		return res, err
 	}
 	if _, err := a.on(ctx, p.host.SSH, "", "sh", "-c", `
 rm -rf "$1" || {

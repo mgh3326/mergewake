@@ -686,7 +686,9 @@ runs the same plan and apply over a host's existing backlog: every job dir in
 `min_age`). It skips a job whose name matches an agent name or tab label, or
 whose directory contains a pane's cwd, in any running herdr session on that
 host. An unreadable session list, no running sessions, or an unreadable agent,
-pane, or tab list in any running session skips the whole host. Without
+pane, or tab list in any running session skips the whole host at the host's
+first scan; at a later re-read it keeps only that job. The job folder is
+compared with the plan again directly before it is deleted. Without
 `--apply` it only plans. Rows go to `<state_dir>/archive-jobs.jsonl` unless
 `--dry-run`. It needs no GitHub token.
 When `max_jobs_per_run` is positive, the oldest eligible jobs are processed up
