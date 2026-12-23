@@ -409,25 +409,69 @@ func (h HubHost) AllPanes(ctx context.Context) ([]Pane, error) {
 	return row.Panes, nil
 }
 
-// Inspect matches Exec.Inspect: nil for a path that is not a linked worktree.
-func (h HubHost) Inspect(ctx context.Context, cwd string) (*Worktree, error) {
-	var v struct {
-		Worktree *struct {
-			Path      string `json:"path"`
-			Branch    string `json:"branch"`
-			Head      string `json:"head"`
-			OriginURL string `json:"origin_url"`
-			Common    string `json:"common"`
-		} `json:"worktree"`
-	}
-	if err := h.Hub.Command(ctx, h.Machine, "worktree.inspect", map[string]string{"cwd": cwd}, &v); err != nil {
-		return nil, unreachableNode(h.Machine, err)
-	}
+// WorktreeEvidence is the node's read-only snapshot for orphan worktrees.
+type WorktreeEvidence struct {
+	Locked           bool     `json:"locked"`
+	Modified         bool     `json:"modified"`
+	Ignored          []string `json:"ignored"`
+	IgnoredTruncated bool     `json:"ignored_truncated"`
+	Merged           bool     `json:"merged"`
+	Upstream         string   `json:"upstream"`
+	UpstreamHead     string   `json:"upstream_head"`
+	TouchedAt        int64    `json:"touched_at"`
+	ProcessInUse     *bool    `json:"process_in_use"`
+	Error            string   `json:"error"`
+}
+
+// WorktreeEvidenceInspector is the optional node-backed evidence read.
+type WorktreeEvidenceInspector interface {
+	InspectWithEvidence(ctx context.Context, cwd, base string) (*Worktree, *WorktreeEvidence, error)
+}
+
+type worktreeInspectReply struct {
+	Worktree *struct {
+		Path      string `json:"path"`
+		Branch    string `json:"branch"`
+		Head      string `json:"head"`
+		OriginURL string `json:"origin_url"`
+		Common    string `json:"common"`
+	} `json:"worktree"`
+}
+
+func (v worktreeInspectReply) worktree() *Worktree {
 	if v.Worktree == nil {
-		return nil, nil
+		return nil
 	}
 	w := v.Worktree
-	return &Worktree{Path: w.Path, Branch: w.Branch, Head: w.Head, Repo: RepoFromRemote(w.OriginURL), Common: w.Common}, nil
+	return &Worktree{Path: w.Path, Branch: w.Branch, Head: w.Head, Repo: RepoFromRemote(w.OriginURL), Common: w.Common}
+}
+
+// Inspect matches Exec.Inspect: nil for a path that is not a linked worktree.
+func (h HubHost) Inspect(ctx context.Context, cwd string) (*Worktree, error) {
+	var v worktreeInspectReply
+	if err := h.inspect(ctx, cwd, nil, &v); err != nil {
+		return nil, err
+	}
+	return v.worktree(), nil
+}
+
+func (h HubHost) InspectWithEvidence(ctx context.Context, cwd, base string) (*Worktree, *WorktreeEvidence, error) {
+	var v struct {
+		worktreeInspectReply
+		Evidence *WorktreeEvidence `json:"evidence"`
+	}
+	if err := h.inspect(ctx, cwd, map[string]string{"base": base}, &v); err != nil {
+		return nil, nil, err
+	}
+	return v.worktree(), v.Evidence, nil
+}
+
+func (h HubHost) inspect(ctx context.Context, cwd string, evidence map[string]string, out any) error {
+	args := map[string]any{"cwd": cwd}
+	if evidence != nil {
+		args["evidence"] = evidence
+	}
+	return unreachableNode(h.Machine, h.Hub.Command(ctx, h.Machine, "worktree.inspect", args, out))
 }
 
 // WorktreeList reads one page of the worktrees of a common git dir (panewire's

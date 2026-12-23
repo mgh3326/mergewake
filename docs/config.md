@@ -450,11 +450,37 @@ Before a worktree is planned or removed, the pass requires all four checks:
 Unknown evidence keeps the worktree with a reason. Each considered path writes
 an `orphan-worktree` row with `would-remove` or `kept`; the `kind` is `exp`,
 `detached`, `branch`, `worker-owned`, or `other`. The CLI also prints counts by
-host and kind for routing-policy review before `act` is enabled. On panewire
-hosts the current `worktree.list` response does not provide the no-lock status
-paths, filesystem mtimes, or upstream refs needed for these checks, so those
-paths are recorded as kept with `host-evidence-unavailable` until the node
-command exposes that evidence. No host is enabled by this config default.
+host and kind for routing-policy review before `act` is enabled.
+
+On hub hosts, the stage uses the clone's listed physical path when it uniquely
+identifies the work root. For each eligible candidate it asks the node for
+`worktree.inspect` evidence with the repo's default branch. The answer supplies
+worktree identity, lock and modification status, ignored paths and truncation,
+merge and upstream state, the latest touch time, and process usage. The stage
+also checks the full pane list. Hub worktrees are never removed yet, even with
+`act: true`. Candidates that pass every guard produce `would-remove`.
+
+Hub candidates are kept with the first applicable reason:
+
+- `host-evidence-unavailable` when the hub or node refuses the evidence argument.
+- `inspect-failed` for other inspect errors. The stage reports one error for the
+  host and continues with the next host.
+- `worktree-identity-unknown` for a missing worktree, a path mismatch, or a
+  different repository.
+- `host-evidence-unavailable` when the response lacks evidence.
+- `evidence-<error>` when the node reports an evidence error.
+- `locked`, `modified-file`, `ignored-list-truncated`, or
+  `ignored-file-not-regenerable` for lock or status evidence.
+- `commits-not-proven-pushed` when neither merge nor an exact upstream tip
+  proves the candidate's HEAD. A detached worktree must be merged.
+- `younger-than-min-age-or-age-unknown` for a missing, future, or too recent
+  touch time.
+- `process-scan-unavailable` for a missing process result, or
+  `process-in-use` when a process uses the worktree.
+- `pane-scan-failed` when the pane scan fails, or `pane-in-use` when a pane
+  uses the worktree.
+
+The stage is disabled by default.
 
 #### Panewire transport
 
