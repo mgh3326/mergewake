@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,77 @@ type orphanDiscoveryRunner struct {
 	integrations.Exec
 	testFileChecks int
 }
+
+type cutOrphanReadRunner struct {
+	integrations.Exec
+	cancel context.CancelCauseFunc
+	read   string
+	cutAt  int
+	calls  int
+	done   bool
+}
+
+func (r *cutOrphanReadRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	match := false
+	switch r.read {
+	case "inspect":
+		match = command == "git" && slices.Contains(args, "--absolute-git-dir")
+	case "status":
+		match = command == "git" && slices.Contains(args, "status") && slices.Contains(args, "--porcelain")
+	case "age":
+		match = command == "tail" && slices.Contains(args, "-n")
+	}
+	if match && !r.done {
+		r.calls++
+		if r.cutAt == 0 {
+			r.cutAt = 1
+		}
+		if r.calls == r.cutAt {
+			r.done = true
+			r.cancel(ErrReapRepoBudget)
+			return nil, context.Canceled
+		}
+	}
+	return r.Exec.Run(ctx, command, args, input, dir)
+}
+
+type failedOrphanReadRunner struct {
+	integrations.Exec
+	read string
+}
+
+func (r failedOrphanReadRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	match := false
+	switch r.read {
+	case "inspect":
+		match = command == "git" && slices.Contains(args, "--absolute-git-dir")
+	case "status":
+		match = command == "git" && slices.Contains(args, "status") && slices.Contains(args, "--porcelain")
+	case "age":
+		match = command == "tail" && slices.Contains(args, "-n")
+	}
+	if match {
+		return nil, errors.New("synthetic read failure")
+	}
+	return r.Exec.Run(ctx, command, args, input, dir)
+}
+
+type modifiedThenBudgetRunner struct{ integrations.Exec }
+
+func (r modifiedThenBudgetRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
+	if command == "git" && slices.Contains(args, "status") && slices.Contains(args, "--porcelain") {
+		out, err := r.Exec.Run(ctx, command, args, input, dir)
+		if err == nil {
+			if cancel, ok := ctx.Value(orphanTestCancelKey{}).(context.CancelCauseFunc); ok {
+				cancel(ErrReapRepoBudget)
+			}
+		}
+		return out, err
+	}
+	return r.Exec.Run(ctx, command, args, input, dir)
+}
+
+type orphanTestCancelKey struct{}
 
 func (r *orphanDiscoveryRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
 	if command == "test" && len(args) > 0 && args[0] == "-f" {
@@ -217,8 +290,8 @@ func TestOrphanWorktreeStatusPinsUntrackedMode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.path, "notes"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if clean, reason := orphanWorktreeClean(context.Background(), f.hs.exec, f.path, nil); clean || reason != "modified-file" {
-		t.Fatalf("clean=%v reason=%q", clean, reason)
+	if clean, reason, err := orphanWorktreeClean(context.Background(), f.hs.exec, f.path, nil); clean || reason != "modified-file" || err != nil {
+		t.Fatalf("clean=%v reason=%q err=%v", clean, reason, err)
 	}
 }
 
@@ -475,6 +548,129 @@ func TestOrphanWorktreeBudgetBeforeVisitDoesNotAdvanceCursor(t *testing.T) {
 	}
 	if _, err := os.Stat(f.s.orphanWorktreeCursorPath(testRepo.Name)); !os.IsNotExist(err) {
 		t.Fatalf("unvisited candidate advanced cursor: %v", err)
+	}
+}
+
+func TestOrphanWorktreeReadBudgetCutsRestoreCursorAndRetry(t *testing.T) {
+	for _, read := range []string{"inspect", "status", "age", "process"} {
+		t.Run(read, func(t *testing.T) {
+			f := newOrphanFixture(t, "", false)
+			if read == "process" {
+				f.age(t, 30*24*time.Hour)
+			}
+			prior := orphanWorktreeCursor{Hosts: map[string]string{"local": filepath.Join(f.root, "zzzz")}, NextHost: "local"}
+			if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			var previousProcessEvidence func(context.Context, *Service) (procEvidence, error)
+			if read == "process" {
+				previousProcessEvidence = mergedProcessEvidence
+				mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) {
+					cancel(ErrReapRepoBudget)
+					return procEvidence{}, context.Canceled
+				}
+			} else {
+				f.hs.exec.Runner = &cutOrphanReadRunner{cancel: cancel, read: read}
+			}
+			var rows []reapReceipt
+			errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, read == "process", true, func(r reapReceipt) { rows = append(rows, r) })
+			if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+				t.Fatalf("cut %s: rows=%+v errors=%v, want no row and one budget error", read, rows, errs)
+			}
+			got, err := f.s.orphanWorktreeCursor(testRepo.Name)
+			if err != nil || !reflect.DeepEqual(got, prior) {
+				t.Fatalf("cut %s changed cursor: got=%+v err=%v, want %+v", read, got, err, prior)
+			}
+
+			if read == "process" {
+				mergedProcessEvidence = previousProcessEvidence
+			}
+			f.hs.exec.Runner = integrations.Exec{}
+			var retried []reapReceipt
+			if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			if len(retried) == 0 || filepath.Base(retried[0].Worktree) != filepath.Base(f.path) {
+				t.Fatalf("candidate was not judged first after cut: rows=%+v", retried)
+			}
+		})
+	}
+}
+
+func TestOrphanWorktreeReadFailuresWithBudgetRemainKeepRows(t *testing.T) {
+	for _, read := range []string{"inspect", "status", "age", "process"} {
+		t.Run(read, func(t *testing.T) {
+			f := newOrphanFixture(t, "", false)
+			if read == "age" || read == "process" {
+				f.age(t, 30*24*time.Hour)
+			}
+			want := map[string]string{
+				"inspect": "worktree-identity-unknown",
+				"status":  "status-unreadable",
+				"age":     "younger-than-min-age-or-age-unknown",
+				"process": "process-scan-unavailable",
+			}[read]
+			previous := mergedProcessEvidence
+			if read == "process" {
+				mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) {
+					return procEvidence{}, errors.New("synthetic process read failure")
+				}
+				defer func() { mergedProcessEvidence = previous }()
+			} else {
+				f.hs.exec.Runner = failedOrphanReadRunner{read: read}
+			}
+			var rows []reapReceipt
+			errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, read == "process", true, func(r reapReceipt) { rows = append(rows, r) })
+			if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != want {
+				t.Fatalf("failed %s read: rows=%+v errors=%v, want kept %q", read, rows, errs, want)
+			}
+		})
+	}
+}
+
+func TestOrphanWorktreeModifiedEvidenceWinsOverBudgetEndingAfterStatus(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	if err := os.WriteFile(filepath.Join(f.path, "modified"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	f.hs.exec.Runner = modifiedThenBudgetRunner{}
+	ctx = context.WithValue(ctx, orphanTestCancelKey{}, context.CancelCauseFunc(cancel))
+	var rows []reapReceipt
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != "modified-file" {
+		t.Fatalf("rows=%+v errors=%v, want modified-file evidence row", rows, errs)
+	}
+}
+
+func TestOrphanWorktreeActingRepeatedStatusCutLeavesCheckoutAndCursor(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	f.age(t, 30*24*time.Hour)
+	prior := orphanWorktreeCursor{Hosts: map[string]string{"local": filepath.Join(f.root, "zzzz")}, NextHost: "local"}
+	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	runner := &cutOrphanReadRunner{cancel: cancel, read: "status", cutAt: 2}
+	f.hs.exec.Runner = runner
+	previous := mergedProcessEvidence
+	mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) { return procEvidence{}, nil }
+	defer func() { mergedProcessEvidence = previous }()
+	var rows []reapReceipt
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { rows = append(rows, r) })
+	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+		t.Fatalf("rows=%+v errors=%v, want one budget error and no row", rows, errs)
+	}
+	if _, err := os.Stat(f.path); err != nil {
+		t.Fatalf("cut repeated check removed checkout: %v", err)
+	}
+	got, err := f.s.orphanWorktreeCursor(testRepo.Name)
+	if err != nil || !reflect.DeepEqual(got, prior) {
+		t.Fatalf("cursor=%+v err=%v, want %+v", got, err, prior)
 	}
 }
 

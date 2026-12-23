@@ -495,7 +495,7 @@ reap:
 
 When enabled, this stage runs after the worker, reviewer, orphan-checkout, and archive stages. It receives one quarter of the repo budget remaining at that point; each candidate checks the stage budget before inspection.
 
-When the budget ends during a host's inspection or push check, the next pass starts at that host, unless this pass already started there: then it starts at the next host, so one slow host cannot keep the others from being reached. The candidate that was cut gets no row and stays first in line on its host.
+When the budget ends during a host's inspection, status, age, process scan or push check, the next pass starts at that host, unless this pass already started there: then it starts at the next host, so one slow host cannot keep the others from being reached. The candidate whose read was cut gets no row and stays first in line on its host.
 
 Before a worktree is planned or removed, the pass requires all four checks:
 
