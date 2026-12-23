@@ -519,6 +519,13 @@ func (c *Client) OpenPulls(ctx context.Context, repo, branch string) ([]Pull, er
 	return list[Pull](ctx, c, route)
 }
 
+// OpenPullsByHead lists the open PRs from repo's own branch, whatever their
+// base.
+func (c *Client) OpenPullsByHead(ctx context.Context, repo, branch string) ([]Pull, error) {
+	owner, _, _ := strings.Cut(repo, "/")
+	return list[Pull](ctx, c, base(repo)+"/pulls?state=open&head="+url.QueryEscape(owner+":"+branch))
+}
+
 // ClosedPulls lists the most recently updated closed PRs against branch: one
 // page, which the Discord feed reads every pass for merges and closures.
 func (c *Client) ClosedPulls(ctx context.Context, repo, branch string) ([]Pull, error) {

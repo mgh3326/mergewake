@@ -526,6 +526,12 @@ func TestWorkerShareFailedReadIsNotASafetyReason(t *testing.T) {
 			}
 			return false, nil
 		}},
+		{"ancestry of the PR head, base holds it", "prhead", "ancestry-unread", func(_ context.Context, _, newer string) (bool, error) {
+			if newer == "prhead" {
+				return false, down
+			}
+			return true, nil
+		}},
 		{"ancestry of the base", "prhead", "ancestry-unread", func(_ context.Context, _, newer string) (bool, error) {
 			if newer == testRepo.Branch {
 				return false, down
@@ -745,6 +751,15 @@ func (c *cutReads) WatchRevert(ctx context.Context, _ string, n int, _ string) (
 	return c.recovery[n], nil
 }
 
+func (c *cutReads) OpenPullsByHead(ctx context.Context, repo, branch string) ([]github.Pull, error) {
+	if branch == "wk/a2" {
+		if err := c.cut(ctx, "open PR check"); err != nil {
+			return nil, err
+		}
+	}
+	return c.workerGH.OpenPullsByHead(ctx, repo, branch)
+}
+
 // cutAt runs a stage whose share ends inside a2's judgment and checks that a2
 // got no row and is where the next pass starts.
 func cutAt(t *testing.T, f *shareFix) []reapReceipt {
@@ -779,6 +794,7 @@ func TestWorkerShareAnyCutReadKeepsTheCandidate(t *testing.T) {
 		}},
 		{"merge commit", "completed", func(f *shareFix) { f.merged(42, "a2", headSHA, "") }},
 		{"revert check", "completed", func(f *shareFix) { f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA) }},
+		{"open PR check", "completed", func(f *shareFix) { f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA) }},
 		{"worktree inspect", "completed", func(f *shareFix) {
 			f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA)
 			f.hub.hangInspect = "/work/a2.wt"
@@ -849,5 +865,87 @@ func TestWorkerShareCutPaneListRecordsNothing(t *testing.T) {
 	}
 	if err := errors.Join(errs...); !errors.Is(err, ErrReapRepoBudget) {
 		t.Fatalf("errors %v, want the cut", err)
+	}
+}
+
+// openedPR is a PR opened from the job's branch.
+func openedPR(number int, job string) github.Pull {
+	p := workerPR(number, false, "")
+	p.State, p.Head.Ref = "open", "wk/"+job
+	return p
+}
+
+// A PR opened after the pass read its inventory still keeps the checkout, on the
+// merged path and on the unmerged one. The inventories are still read once, and
+// only a candidate about to go is asked about.
+func TestWorkerShareOpenPRAfterInventoryKeepsCheckout(t *testing.T) {
+	f := newShareFix(t)
+	want := f.add("node", "a1", "completed")
+	f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+	f.add("second", "b1", "completed")
+	f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
+	f.add("second", "b2", "completed")
+	f.add("second", "b3", "claimed")
+	// The inventory saw no open PR; GitHub holds two by the time of the removal.
+	f.gh.openByCall = [][]github.Pull{nil}
+	f.gh.open = []github.Pull{openedPR(50, "b1"), openedPR(51, "b2")}
+
+	rows, errs := f.stage(t, 5*time.Second)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if got := f.removed(); !slices.Equal(got, []string{want}) {
+		t.Fatalf("removed %v, want %s alone", got, want)
+	}
+	reasons := map[string]string{}
+	for _, r := range rows {
+		reasons[r.Job] = r.Result + " " + r.Reason
+	}
+	if reasons["b1"] != "skipped open-pr" || reasons["b2"] != "skipped open-pr" {
+		t.Fatalf("rows %v, want b1 and b2 skipped open-pr", reasons)
+	}
+	if f.gh.closedCalls != 1 || f.gh.openCalls != 1 {
+		t.Fatalf("closed reads %d, open reads %d, want one of each", f.gh.closedCalls, f.gh.openCalls)
+	}
+	if want := []string{"wk/a1", "wk/b1", "wk/b2"}; !slices.Equal(f.gh.headCalls, want) || f.gh.headCached != 0 {
+		t.Fatalf("head reads %v (%d from a cache), want %v past it", f.gh.headCalls, f.gh.headCached, want)
+	}
+}
+
+// noHeadGH is a client with no head query: the two methods of one name at one
+// depth leave neither in its method set.
+type noHeadGH struct {
+	*workerGH
+	hideHeadQuery
+}
+
+type hideHeadQuery struct{}
+
+func (hideHeadQuery) OpenPullsByHead() {}
+
+// A checkout whose open PRs cannot be read is not removed.
+func TestWorkerShareUnreadOpenPRKeepsCheckout(t *testing.T) {
+	down := errors.New("github down")
+	for _, tc := range []struct {
+		name string
+		want error
+		set  func(*shareFix)
+	}{
+		{"failed read", down, func(f *shareFix) { f.gh.headErr = down }},
+		{"no way to read", nil, func(f *shareFix) { f.s.GH = noHeadGH{workerGH: f.gh} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShareFix(t)
+			f.add("node", "a1", "completed")
+			f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+			tc.set(f)
+			rows, errs := f.stage(t, 5*time.Second)
+			if len(rows) != 1 || rows[0].Result != "skipped" || rows[0].Reason != "open-pr-unread" || len(f.removed()) != 0 {
+				t.Fatalf("rows %+v, removed %v, want a1 skipped open-pr-unread", rows, f.removed())
+			}
+			if err := errors.Join(errs...); !errors.Is(err, tc.want) {
+				t.Fatalf("errors %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

@@ -595,7 +595,45 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 			return keep(reason)
 		}
 	}
+	reason, cut := w.openSince(ctx, c.branch, errs)
+	if cut {
+		return nil
+	}
+	if reason != "" {
+		return keep(reason)
+	}
 	return w.remove(ctx, hs, c, &rec, errs)
+}
+
+// headPullLister asks GitHub for one branch's open PRs.
+type headPullLister interface {
+	OpenPullsByHead(context.Context, string, string) ([]github.Pull, error)
+}
+
+// Without the method nothing is removed, so the real client must keep it.
+var _ headPullLister = (*github.Client)(nil)
+
+// openSince reads branch's open PRs past the caches, right before a removal:
+// the inventory is read once per pass, and a PR can have opened since. It
+// returns as merged does.
+func (w *workerPass) openSince(ctx context.Context, branch string, errs *[]error) (reason string, cut bool) {
+	lister, ok := w.s.GH.(headPullLister)
+	if !ok {
+		return "open-pr-unread", false
+	}
+	open, e := lister.OpenPullsByHead(github.Uncached(ctx), w.r.Name, branch)
+	what := "open PR check " + branch
+	if cutRead(ctx, e, what, "open PR check", errs) {
+		return "", true
+	}
+	switch {
+	case e != nil:
+		*errs = append(*errs, fmt.Errorf("%s: %w", what, e))
+		return "open-pr-unread", false
+	case openBranches(open, w.r.Name)[branch]:
+		return "open-pr", false
+	}
+	return "", false
 }
 
 // paneUse names the pane evidence keeping path: the node's pane list includes
@@ -634,20 +672,15 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	// GitHub never got; it must never be removed, and the reason says so.
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
 		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
-		// A cut read is not followed by the base comparison: its answer, a
-		// cached one included, must not decide what this read did not.
-		if errors.Is(e, ErrReapRepoBudget) {
-			return "", true
-		}
-		if !ok {
-			onBase, baseErr := w.ancestor(ctx, c.head, w.r.Branch, errs)
-			ok, e = onBase, errors.Join(e, baseErr)
+		// The base is asked only once the PR head has answered no. A failed or
+		// cut read is not made good by the other comparison, cached or not.
+		if e == nil && !ok {
+			ok, e = w.ancestor(ctx, c.head, w.r.Branch, errs)
 		}
 		switch {
-		case ok:
 		case e != nil:
 			return unreadAnswer(e, "ancestry-unread")
-		default:
+		case !ok:
 			return "unpushed", false
 		}
 	}

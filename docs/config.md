@@ -403,6 +403,10 @@ A watch-verdict or ancestry read that fails never becomes `watch-pending` or
 `unpushed`: the row's reason is `verdict-unread` or `ancestry-unread`. When the
 budget cuts any read a candidate's judgment needs, there is no row, and the
 host's cursor stays at that candidate.
+
+The pass reads the PR inventories once, so right before a removal it asks GitHub
+again, past the caches, for open PRs from that branch. One found keeps the
+checkout with `open-pr`; a read that fails keeps it with `open-pr-unread`.
 A checkout whose only extra file is a disposable entry stays `skipped | dirty`
 until the node accepts `reap.disposable` (see the `disposable` key above). The
 row's `source` is `worktree-list` for a candidate only the listing reached.
