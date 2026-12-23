@@ -495,6 +495,8 @@ reap:
 
 When enabled, this stage runs after the worker, reviewer, orphan-checkout, and archive stages. It receives one quarter of the repo budget remaining at that point; each candidate checks the stage budget before inspection.
 
+예산이 호스트의 검사 또는 푸시 확인 중 끝나면, 다음 패스는 해당 호스트가 이번 패스의 시작 호스트가 아니었을 때만 그 호스트부터 시작합니다. 시작 호스트에서 끊기면 `NextHost`가 이미 가리키는 다음 호스트부터 시작하며, 후보별 `Hosts` 커서는 그대로 두어 끊긴 후보를 다시 판단합니다. 호스트가 하나뿐이면 다음 패스에서도 끊긴 후보부터 판단합니다.
+
 Before a worktree is planned or removed, the pass requires all four checks:
 
 1. `git --no-optional-locks status --porcelain --ignored` reports no modified

@@ -319,8 +319,60 @@ func TestOrphanWorktreeHubInspectShareCutRetriesCandidate(t *testing.T) {
 	}
 	f.assertCalls(t, "a worktree.list", "a worktree.inspect")
 	rows, errs = f.sweep(context.Background(), false, true)
-	if len(errs) != 0 || len(rows) != 2 || rows[0].Host != "a" || rows[0].Worktree != orphanHubPath || rows[0].Result != "would-remove" {
-		t.Fatalf("rows=%+v errors=%v, want candidate retried first", rows, errs)
+	if len(errs) != 0 || len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "a" || rows[1].Worktree != orphanHubPath || rows[1].Result != "would-remove" {
+		t.Fatalf("rows=%+v errors=%v, want b first and the cut candidate retried on a", rows, errs)
+	}
+}
+
+func TestOrphanWorktreeHubInspectCutRotatesHosts(t *testing.T) {
+	nodes := map[string]*orphanHubNode{}
+	for _, name := range []string{"a", "b", "c"} {
+		nodes[name] = cleanOrphanHubNode(orphanHubRoot)
+	}
+	nodes["a"].beforeInspect = func(r *http.Request) { <-r.Context().Done() }
+	f := newOrphanHubFixture(t, nodes)
+	for pass := 1; pass <= 4; pass++ {
+		ctx := orphanShare(t, 300*time.Millisecond)
+		rows, errs := f.sweep(ctx, false, true)
+		if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+			t.Fatalf("pass %d: errors=%v, want inspection budget cut", pass, errs)
+		}
+		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+		if err != nil || cursor.Hosts["a"] != "" {
+			t.Fatalf("pass %d: cursor=%+v err=%v, want a's candidate unchanged", pass, cursor, err)
+		}
+		if pass == 1 && cursor.NextHost != "b" {
+			t.Fatalf("pass %d: next host = %q, want b after a started this pass", pass, cursor.NextHost)
+		}
+		if pass == 2 && (len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "c") {
+			t.Fatalf("pass %d: rows=%+v, want rows for b and c before a is cut", pass, rows)
+		}
+	}
+}
+
+func TestOrphanWorktreeHubCutAfterEarlierHostStartsAtCutHost(t *testing.T) {
+	nodes := map[string]*orphanHubNode{
+		"a": cleanOrphanHubNode(orphanHubRoot),
+		"b": cleanOrphanHubNode(orphanHubRoot),
+		"c": cleanOrphanHubNode(orphanHubRoot),
+	}
+	nodes["b"].beforeInspect = func(r *http.Request) { <-r.Context().Done() }
+	f := newOrphanHubFixture(t, nodes)
+	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, orphanWorktreeCursor{NextHost: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, errs := f.sweep(orphanShare(t, 300*time.Millisecond), false, true)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) || len(rows) != 1 || rows[0].Host != "a" {
+		t.Fatalf("first pass: rows=%+v errors=%v, want a row then b cut", rows, errs)
+	}
+	cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+	if err != nil || cursor.NextHost != "b" {
+		t.Fatalf("cursor=%+v err=%v, want b after b was cut", cursor, err)
+	}
+	nodes["b"].beforeInspect = nil
+	rows, errs = f.sweep(context.Background(), false, true)
+	if len(errs) != 0 || len(rows) != 3 || rows[0].Host != "b" || rows[1].Host != "c" || rows[2].Host != "a" {
+		t.Fatalf("second pass: rows=%+v errors=%v, want b's cut candidate first", rows, errs)
 	}
 }
 

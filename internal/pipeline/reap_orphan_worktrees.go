@@ -248,7 +248,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				}
 				errs = append(errs, err)
 				budgetStopped = true
-				nextHost = visit.host
+				if hostIndex != 0 {
+					nextHost = visit.host
+				}
 				return true
 			}
 			if entry.Locked {
@@ -273,7 +275,9 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				if errors.Is(err, ErrReapRepoBudget) {
 					errs = append(errs, err)
 					budgetStopped = true
-					nextHost = visit.host
+					if hostIndex != 0 {
+						nextHost = visit.host
+					}
 					break
 				}
 				if reap.UnsupportedArg(err) {

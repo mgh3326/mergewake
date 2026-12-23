@@ -236,6 +236,34 @@ func TestOrphanWorktreeHubPushedCheckBudgetCut(t *testing.T) {
 	}
 }
 
+func TestOrphanWorktreeHubPushedCutRotatesHosts(t *testing.T) {
+	nodes := map[string]*orphanHubNode{
+		"a": detachedOrphanHubNode(),
+		"b": cleanOrphanHubNode(orphanHubRoot),
+		"c": cleanOrphanHubNode(orphanHubRoot),
+	}
+	f := newOrphanHubFixture(t, nodes)
+	gh := mergedOrphanGH()
+	gh.wait = true
+	f.s.GH = gh
+	for pass := 1; pass <= 4; pass++ {
+		rows, errs := f.sweep(orphanShare(t, 300*time.Millisecond), false, true)
+		if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+			t.Fatalf("pass %d: errors=%v, want pushed-check budget cut", pass, errs)
+		}
+		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+		if err != nil || cursor.Hosts["a"] != "" {
+			t.Fatalf("pass %d: cursor=%+v err=%v, want a's candidate unchanged", pass, cursor, err)
+		}
+		if pass == 1 && cursor.NextHost != "b" {
+			t.Fatalf("pass %d: next host = %q, want b after a started this pass", pass, cursor.NextHost)
+		}
+		if pass == 2 && (len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "c") {
+			t.Fatalf("pass %d: rows=%+v, want rows for b and c before a is cut", pass, rows)
+		}
+	}
+}
+
 // orphanShare is a stage context whose budget share ends after d.
 func orphanShare(t *testing.T, d time.Duration) context.Context {
 	t.Helper()
