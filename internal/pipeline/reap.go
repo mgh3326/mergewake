@@ -530,8 +530,8 @@ func (s *Service) reapScanHost(ctx context.Context, hub *reap.Hub, h reap.Host) 
 	return hs, errs
 }
 
-// agentTreesInspected reports whether every agent pane with a cwd has a tree
-// entry on hs, so a tolerated inspect error leaves the host incomplete.
+// agentTreesInspected reports whether every pane of the list with a cwd has a
+// tree entry on hs, so a tolerated inspect error leaves the host incomplete.
 func agentTreesInspected(hs *reapHost, panes []reap.Pane) bool {
 	for _, p := range panes {
 		if p.Cwd == "" {

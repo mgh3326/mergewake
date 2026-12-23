@@ -174,7 +174,10 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, hostsLeft int, 
 	cancelList()
 	errs := found.errs
 	rows.Listed, rows.Candidates, rows.Partial = found.rows, len(found.cands), found.partial
-	sight := &workerSighting{cands: found.cands, whole: !found.failed && !found.partial, judged: map[string]reapReceipt{}}
+	// A clone other than <work_root>/<repo> is known only from a pane's tree,
+	// so only a complete pane scan makes a listing whole.
+	scanned := !hs.usageUnknown && agentTreesInspected(hs, hs.panes) && agentTreesInspected(hs, hs.all)
+	sight := &workerSighting{cands: found.cands, whole: !found.failed && !found.partial && scanned, judged: map[string]reapReceipt{}}
 	w.seen[hs.host.Name] = sight
 
 	var inv *workerInventory

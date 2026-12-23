@@ -418,11 +418,13 @@ keyed by path, with its `branch`, `pr`, why it was kept (`reason`: the last
 judgment's in full, `would-remove`, or `not-judged` when no pass has judged it
 yet) and `first_seen`, `last_seen` and `judged_at`. `first_seen` stays while the
 path keeps its branch. An entry goes when the checkout is removed or found gone,
-or when a whole listing, one neither cut nor failed, no longer names it. A whole
-listing covers only the clones the pass knows (above), so an entry also goes
-once nothing names its clone: no pane is in it and it is not
-`<work_root>/<repo>`. `listed_at` moves only on a whole listing, so a stale one
-means the host was not fully listed since. The file is a record only: no
+or when a whole listing, one neither cut nor failed, no longer names it. A pass
+whose pane scan was incomplete (the full pane list was not read, or a pane's cwd
+could not be inspected) does not count as a full listing. A whole listing covers
+only the clones the pass knows (above), so an entry also goes once nothing names
+its clone: no pane is in it and it is not `<work_root>/<repo>`. `listed_at` moves
+only on a whole listing, so a stale one means the host was not fully listed
+since. The file is a record only: no
 removal, row or cursor reads it. A file that does not decode is replaced, one
 that cannot be read is left as it is, and either is one stage error, as is a
 failed write.

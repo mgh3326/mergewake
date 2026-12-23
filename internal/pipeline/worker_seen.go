@@ -42,8 +42,8 @@ type workerSeenEntry struct {
 // workerSighting is what one pass saw of one host.
 type workerSighting struct {
 	cands []workerCand
-	// whole marks a listing neither failed nor cut: a path it does not name is
-	// gone.
+	// whole marks a listing neither failed nor cut, over a complete pane scan:
+	// a path it does not name is gone.
 	whole bool
 	// judged holds the row of every candidate judged, by path.
 	judged map[string]reapReceipt
