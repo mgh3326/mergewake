@@ -82,6 +82,12 @@ type fakeReapHub struct {
 	// node-a row, so a test can place labels on more than one host.
 	moreNodes []any
 	onInspect func()
+	// prune is a machine's worktree.prune result; an ok answer with nothing
+	// pruned or kept when absent. pruneErr makes that machine answer a node error
+	// code, and onPrune runs first, as a slow node's answer would wait.
+	prune    map[string]any
+	pruneErr map[string]string
+	onPrune  func(machine string)
 }
 
 func (h *fakeReapHub) ops(op string) []map[string]any {
@@ -270,6 +276,18 @@ func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
 			}
 		case "job.done":
 			result = map[string]any{"outcome": "done"}
+		case "worktree.prune":
+			if h.onPrune != nil {
+				h.onPrune(machine)
+			}
+			if code := h.pruneErr[machine]; code != "" {
+				h.answerError(w, "worktree.prune", code)
+				return
+			}
+			result = map[string]any{"outcome": "ok", "pruned": []any{}, "kept": []any{}, "truncated": false}
+			if r := h.prune[machine]; r != nil {
+				result = r
+			}
 		case "pane.capture":
 			result = h.capture
 		case "pane.close":

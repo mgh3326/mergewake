@@ -1559,6 +1559,12 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		workerCtx, cancelWorker := reapStageShare(ctx, 2, 3)
 		errs = append(errs, s.reapWorkerWorktrees(workerCtx, r, hosts, records, acting, !o.DryRun, note)...)
 		cancelWorker()
+		// The registration prune takes one eighth of what is left after the worker
+		// stage, once a day per host (reap_prune.go); the reviewer sweep follows.
+		reapStage(ctx, "worktree registration prune")
+		pruneCtx, cancelPrune := reapStageShare(ctx, 1, 8)
+		errs = append(errs, s.reapRegistrationPrune(pruneCtx, r, hosts, acting, !o.DryRun, note)...)
+		cancelPrune()
 	}
 	reapStage(ctx, "reviewer sweep")
 	if e := reapBudgetCheck(ctx, "reviewer sweep, balance, orphan scan and archive"); e != nil {
