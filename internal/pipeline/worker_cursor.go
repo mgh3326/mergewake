@@ -20,9 +20,11 @@ import (
 // the repo's state, so a daemon restart does not restart the order.
 
 // workerCursor is, per host, the candidate path its judging stopped before. A
-// host with no entry starts from the front.
+// host with no entry starts from the front. First names the host the next pass
+// starts with, one that lost its turn; empty keeps the configured order.
 type workerCursor struct {
 	Hosts map[string]string `json:"hosts,omitempty"`
+	First string            `json:"first,omitempty"`
 }
 
 // UnmarshalJSON also reads the one-entry form, {"host","path"}, written before
@@ -30,13 +32,14 @@ type workerCursor struct {
 func (c *workerCursor) UnmarshalJSON(b []byte) error {
 	var v struct {
 		Hosts map[string]string `json:"hosts"`
+		First string            `json:"first"`
 		Host  string            `json:"host"`
 		Path  string            `json:"path"`
 	}
 	if e := json.Unmarshal(b, &v); e != nil {
 		return e
 	}
-	c.Hosts = v.Hosts
+	c.Hosts, c.First = v.Hosts, v.First
 	if v.Host != "" && v.Path != "" {
 		c.stopAt(v.Host, v.Path)
 	}
@@ -54,7 +57,9 @@ func (c *workerCursor) stopAt(host, path string) {
 // clear drops host's entry: its candidates were judged through.
 func (c *workerCursor) clear(host string) { delete(c.Hosts, host) }
 
-func (c workerCursor) clone() workerCursor { return workerCursor{Hosts: maps.Clone(c.Hosts)} }
+func (c workerCursor) clone() workerCursor {
+	return workerCursor{Hosts: maps.Clone(c.Hosts), First: c.First}
+}
 
 func (s *Service) workerCursorPath(repo string) string {
 	return filepath.Join(s.state(repo), "worker-worktree-cursor.json")
@@ -83,7 +88,7 @@ func resumeWorkerCands(cands []workerCand, from string) []workerCand {
 // an I/O error kept from being read is never written. Only a durable stage
 // writes: a dry run leaves the order alone.
 func (w *workerPass) saveCursor(from, next workerCursor) error {
-	if !w.resumable || w.cursorReadFailed || (!w.unreadable && maps.Equal(from.Hosts, next.Hosts)) {
+	if !w.resumable || w.cursorReadFailed || (!w.unreadable && from.First == next.First && maps.Equal(from.Hosts, next.Hosts)) {
 		return nil
 	}
 	if e := w.s.saveWorkerStageCursor(w.r.Name, next); e != nil {

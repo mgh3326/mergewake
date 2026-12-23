@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -46,9 +47,11 @@ type workerRows struct {
 
 // reapWorkerWorktrees is one repo's worker-worktree pass over every host, one
 // host at a time: list it, judge its candidates, then the next. Each host's time
-// is the stage time left divided by the hosts left, so a slow host never uses
-// another's share. durable reports that this pass writes its rows: only then is
-// the stage's resume cursor read and saved (worker_cursor.go).
+// is the stage time left divided by the hosts left, so a slow listing or read
+// never uses another's share; a guarded removal can, and then the next pass
+// starts at the host that lost its turn. durable reports that this pass writes
+// its rows: only then is the stage's resume cursor read and saved
+// (worker_cursor.go).
 func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts []*reapHost, records *passJobRecords, acting, durable bool, note func(reapReceipt)) []error {
 	after, e := config.OptionalDuration(s.Config.Reap.WorktreeAfter)
 	if e != nil {
@@ -69,7 +72,7 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 		}
 	}
 	next := from.clone()
-	order := workerHostOrder(s.Config, hosts)
+	order := startHostsAt(workerHostOrder(s.Config, hosts), from.First)
 	// Only a host the hub can list takes time, so only those divide it.
 	left := 0
 	for _, hs := range order {
@@ -77,13 +80,20 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 			left++
 		}
 	}
-	for _, hs := range order {
-		if e := reapBudgetCheck(ctx, "worker worktree discovery and cleanup"); e != nil {
-			errs = append(errs, e)
-			break
+	// first is the first host this pass leaves without its turn: the one after
+	// a removal that outlasted its host's share, or one the stage did not reach.
+	// The next pass starts there.
+	var first string
+	for i, hs := range order {
+		e := reapBudgetCheck(ctx, "worker worktree discovery and cleanup")
+		if e == nil {
+			e = budgetCut(ctx, ctx.Err(), "worker worktree discovery")
 		}
-		if e := budgetCut(ctx, ctx.Err(), "worker worktree discovery"); e != nil {
+		if e != nil {
 			errs = append(errs, e)
+			if at := slices.IndexFunc(order[i:], workerListable); first == "" && at >= 0 {
+				first = order[i+at].host.Name
+			}
 			break
 		}
 		rows := workerRows{Kept: map[string]int{}}
@@ -103,6 +113,9 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 					Worktree: t.Path, Cwd: t.Path, Branch: t.Branch, Result: "skipped", Reason: "hub-required", Source: workerSource})
 			}
 		default:
+			if w.overran && first == "" {
+				first = hs.host.Name
+			}
 			var hostErrs []error
 			rows, hostErrs = w.reapHost(ctx, hs, left, &next, note)
 			errs = append(errs, hostErrs...)
@@ -117,10 +130,21 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 			errs = append(errs, e)
 		}
 	}
+	next.First = first
 	if e := w.saveCursor(from, next); e != nil {
 		errs = append(errs, e)
 	}
 	return errs
+}
+
+// startHostsAt rotates order to begin with the named host; an empty or unknown
+// name leaves it as it is.
+func startHostsAt(order []*reapHost, name string) []*reapHost {
+	i := slices.IndexFunc(order, func(hs *reapHost) bool { return hs.host.Name == name })
+	if i <= 0 {
+		return order
+	}
+	return slices.Concat(order[i:], order[:i])
 }
 
 // workerListable reports whether the pass lists hs: it was scanned, and the hub
@@ -287,6 +311,9 @@ type workerPass struct {
 	// a failed read; inventoryRead keeps them to one read.
 	inv           *workerInventory
 	inventoryRead bool
+	// overran marks that a guarded removal of this pass ended after its host's
+	// share: it runs on its own bound, so it can take the later hosts' time.
+	overran bool
 	// resumable marks a durable stage: only it reads and records the resume
 	// cursor (worker_cursor.go).
 	resumable bool
@@ -558,13 +585,13 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 		if reason != "" {
 			return keep(reason)
 		}
-	case p != nil:
-		// A closed-unmerged PR or none at all: the job has to be over.
-		if reason := w.unmerged(ctx, hs, c, p); reason != "" {
-			return keep(reason)
-		}
 	default:
-		if reason := w.unmerged(ctx, hs, c, nil); reason != "" {
+		// A closed-unmerged PR or none at all: the job has to be over.
+		reason, cut := w.unmerged(ctx, hs, c, p, errs)
+		if cut {
+			return nil
+		}
+		if reason != "" {
 			return keep(reason)
 		}
 	}
@@ -586,7 +613,7 @@ func paneUse(hs *reapHost, path string) string {
 // merged is the merged-PR rule: the merge is followed by a watch verdict that
 // is healthy, or by a revert whose own follow-up is green. It returns a keep
 // reason, or "" when the checkout may go; cut reports that the budget cut a
-// watch-verdict or ancestry read, so there is no reason to give.
+// read, so there is no reason to give.
 func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
 	var mergedAt *time.Time
 	if p.MergedAt != nil {
@@ -607,6 +634,11 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	// GitHub never got; it must never be removed, and the reason says so.
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
 		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
+		// A cut read is not followed by the base comparison: its answer, a
+		// cached one included, must not decide what this read did not.
+		if errors.Is(e, ErrReapRepoBudget) {
+			return "", true
+		}
 		if !ok {
 			onBase, baseErr := w.ancestor(ctx, c.head, w.r.Branch, errs)
 			ok, e = onBase, errors.Join(e, baseErr)
@@ -622,9 +654,12 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	mergeSHA := p.MergeCommitSHA
 	if mergeSHA == "" {
 		fp, e := w.s.GH.Pull(github.Uncached(ctx), w.r.Name, p.Number)
+		if cutRead(ctx, e, fmt.Sprintf("PR %d merge commit", p.Number), "merge commit read", errs) {
+			return "", true
+		}
 		switch {
 		case e != nil:
-			*errs = append(*errs, fmt.Errorf("PR %d merge commit: %w", p.Number, budgetCut(ctx, e, "merge commit read")))
+			*errs = append(*errs, fmt.Errorf("PR %d merge commit: %w", p.Number, e))
 			return "merge-commit-unknown", false
 		case fp.MergeCommitSHA == "":
 			return "merge-commit-unknown", false
@@ -638,8 +673,11 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		return "revert-check-unavailable", false
 	}
 	recovery, e := watcher.WatchRevert(ctx, w.r.Name, p.Number, mergeSHA)
+	if cutRead(ctx, e, fmt.Sprintf("PR %d revert check", p.Number), "revert check", errs) {
+		return "", true
+	}
 	if e != nil {
-		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, budgetCut(ctx, e, "revert check")))
+		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
 		return "revert-check-failed", false
 	}
 	if recovery != nil {
@@ -684,41 +722,47 @@ func unreadAnswer(e error, reason string) (string, bool) {
 
 // unmerged is the closed-unmerged and no-PR rule: the hk job encoded by
 // wk/<job> on this host must be terminal. A PR binding another job refuses the
-// checkout instead of standing in for the branch's own job.
-func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull) string {
+// checkout instead of standing in for the branch's own job. It returns as
+// merged does.
+func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
 	job := c.job
 	if job == "" || !reap.ValidJobName(job) {
-		return "job-unknown"
+		return "job-unknown", false
 	}
 	if p != nil {
 		b, e := w.s.reapBind(ctx, w.r, *p)
+		if cutRead(ctx, e, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
+			return "", true
+		}
 		switch {
 		case e != nil:
-			return "job-binding-error"
+			return "job-binding-error", false
 		case b.Job != "" && b.Job != job:
-			return "job-conflict"
+			return "job-conflict", false
 		}
 	}
 	if w.records == nil {
-		return "job-unreadable"
+		return "job-unreadable", false
 	}
 	rec, e := w.records.job(ctx, job)
 	switch {
 	case errors.Is(e, integrations.ErrJobNotFound):
-		return "job-unknown"
+		return "job-unknown", false
+	case cutRead(ctx, e, "job "+job, "hk job lookup", errs):
+		return "", true
 	case e != nil:
-		return "job-unreadable"
+		return "job-unreadable", false
 	}
 	if !jobOnHost(rec, hs.host, c.branch) {
-		return "job-elsewhere"
+		return "job-elsewhere", false
 	}
 	if !terminalJobState(rec.State) {
 		if rec.State == "" {
-			return "job-active:unknown"
+			return "job-active:unknown", false
 		}
-		return "job-active:" + rec.State
+		return "job-active:" + rec.State, false
 	}
-	return ""
+	return "", false
 }
 
 // jobOnHost reports whether the job record names this host and this checkout's
@@ -745,7 +789,8 @@ func terminalJobState(state string) bool {
 // remove is the one removal path: re-read the pane list, revalidate the whole
 // candidate identity through the node, then ask the node's guarded removal
 // with the disposable list. A refusal is a row with its reason; nothing is
-// deleted here, so a refused removal leaves the checkout, draft included.
+// deleted here, so a refused removal leaves the checkout, draft included. A
+// budget cut in either read returns nil, as in evaluate.
 func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
 	keep := func(reason string) *reapReceipt {
 		rec.Result, rec.Reason = "skipped", reason
@@ -764,6 +809,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	// The pane list is a stale snapshot by now; a worker spawned into the
 	// checkout after discovery must stop the removal.
 	if e := hs.refreshPanes(ctx); e != nil {
+		if cutRead(ctx, e, hs.host.Name+" pane list", "pane list", errs) {
+			return nil
+		}
 		*errs = append(*errs, fmt.Errorf("%s pane list: %w", hs.host.Name, e))
 		rec.Error = receiptError(e)
 		return keep("pane-scan-failed")
@@ -774,6 +822,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	// Bind the policy to the checkout the node is about to act on: the same
 	// origin, common dir, path, branch and head that discovery proved.
 	wt, e := hs.ops.Inspect(ctx, c.path)
+	if cutRead(ctx, e, fmt.Sprintf("%s %s", hs.host.Name, c.path), "worktree inspect", errs) {
+		return nil
+	}
 	switch {
 	case e != nil:
 		*errs = append(*errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, e)))
@@ -787,6 +838,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	}
 	result, e := remover.WorktreeRemoveDisposable(ctx, c.path, c.head, w.r.Branch,
 		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, false)
+	if ctx.Err() != nil {
+		w.overran = true
+	}
 	if e != nil {
 		*errs = append(*errs, hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, e)))
 		rec.Error = receiptError(e)
@@ -823,16 +877,24 @@ func (w *workerPass) healthy(ctx context.Context, sha string, errs *[]error) (bo
 // wrapping ErrReapRepoBudget and is not cached: a later host has its own share.
 func (w *workerPass) answer(ctx context.Context, cache map[string]workerAnswer, key string, v workerAnswer, what, operation string, errs *[]error) (bool, error) {
 	if v.err != nil {
-		cut := repoBudgetFailure(ctx, v.err)
-		e := budgetCut(ctx, v.err, operation)
-		*errs = append(*errs, fmt.Errorf("%s: %w", what, e))
-		if cut {
+		if cutRead(ctx, v.err, what, operation, errs) {
 			return false, ErrReapRepoBudget
 		}
+		*errs = append(*errs, fmt.Errorf("%s: %w", what, v.err))
 		v.ok = false
 	}
 	cache[key] = v
 	return v.ok, v.err
+}
+
+// cutRead reports whether e is a read the budget ended, and records the cut.
+// Such a read established nothing, so nothing is decided on it.
+func cutRead(ctx context.Context, e error, what, operation string, errs *[]error) bool {
+	if e == nil || !repoBudgetFailure(ctx, e) {
+		return false
+	}
+	*errs = append(*errs, fmt.Errorf("%s: %w", what, budgetCut(ctx, e, operation)))
+	return true
 }
 
 // watchCovers reports whether a watch verdict on main covers sha: the last
