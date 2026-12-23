@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -690,14 +691,21 @@ func orphanWorktreePushed(ctx context.Context, ex reap.Exec, path, head, branch,
 	return strings.TrimSpace(string(got)) == head, nil
 }
 
+// orphanWorktreeOld reports whether nothing in the checkout changed within age.
+// logs/HEAD counts by the time of its last entry: git gc rewrites the file of
+// every linked worktree, even when no entry expires, so its mtime says when the
+// clone was last collected. The index, HEAD and the root count by mtime.
 func orphanWorktreeOld(ctx context.Context, ex reap.Exec, path string, age time.Duration, now time.Time) (bool, error) {
 	gitdir, err := ex.Run(ctx, "git", "--no-optional-locks", "-C", path, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return false, err
 	}
 	gd := strings.TrimSpace(string(gitdir))
-	paths := []string{filepath.Join(gd, "index"), filepath.Join(gd, "HEAD"), filepath.Join(gd, "logs", "HEAD"), path}
-	newest := time.Time{}
+	paths := []string{filepath.Join(gd, "index"), filepath.Join(gd, "HEAD"), path}
+	newest, err := orphanReflogTime(ctx, ex, filepath.Join(gd, "logs", "HEAD"))
+	if err != nil {
+		return false, err
+	}
 	for _, p := range paths {
 		out, e := ex.Run(ctx, "stat", "-c", "%Y", p)
 		if e != nil {
@@ -716,4 +724,26 @@ func orphanWorktreeOld(ctx context.Context, ex reap.Exec, path string, age time.
 		}
 	}
 	return now.Sub(newest) > age, nil
+}
+
+// orphanReflogTime is the time of the reflog's last entry, or the zero time for
+// an empty file. An entry is "<old> <new> <name> <<email>> <unix seconds> <zone>",
+// then a tab and the message when there is one. The read goes through ex, so it
+// also serves ssh hosts.
+func orphanReflogTime(ctx context.Context, ex reap.Exec, path string) (time.Time, error) {
+	out, err := ex.Run(ctx, "tail", "-n", "1", path)
+	if err != nil || len(out) == 0 {
+		return time.Time{}, err
+	}
+	ident, _, _ := strings.Cut(strings.TrimSuffix(string(out), "\n"), "\t")
+	fields := strings.Fields(ident)
+	// The email before the seconds and the zone after them keep a cut line's
+	// other numbers from passing as a time.
+	if n := len(fields); n >= 5 && strings.HasSuffix(fields[n-3], ">") && strings.ContainsAny(fields[n-1][:1], "+-") {
+		// 40 bits keeps time.Unix from wrapping a huge value into the past.
+		if sec, err := strconv.ParseUint(fields[n-2], 10, 40); err == nil {
+			return time.Unix(int64(sec), 0), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%s: last entry has no valid time", path)
 }

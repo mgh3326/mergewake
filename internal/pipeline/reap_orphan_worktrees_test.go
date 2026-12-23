@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -94,15 +96,34 @@ func runGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
+// age makes the checkout look unused for age: every reflog entry carries that
+// time, and so do the four paths' mtimes.
 func (f orphanFixture) age(t *testing.T, age time.Duration) {
 	t.Helper()
-	gitdir := strings.TrimSpace(string(mustRunGit(t, f.path, "rev-parse", "--absolute-git-dir")))
 	stamp := time.Now().Add(-age)
-	for _, path := range []string{filepath.Join(gitdir, "index"), filepath.Join(gitdir, "HEAD"), filepath.Join(gitdir, "logs", "HEAD"), f.path} {
+	reflog := f.gitPath(t, "logs", "HEAD")
+	b, err := os.ReadFile(reflog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = reflogEntryTime.ReplaceAll(b, fmt.Appendf(nil, "> %d $1", stamp.Unix()))
+	if err := os.WriteFile(reflog, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.gitPath(t, "index"), f.gitPath(t, "HEAD"), reflog, f.path} {
 		if err := os.Chtimes(path, stamp, stamp); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+var reflogEntryTime = regexp.MustCompile(`> \d+ ([+-]\d{4})`)
+
+// gitPath is a path inside the linked worktree's gitdir.
+func (f orphanFixture) gitPath(t *testing.T, elem ...string) string {
+	t.Helper()
+	gitdir := strings.TrimSpace(string(mustRunGit(t, f.path, "rev-parse", "--absolute-git-dir")))
+	return filepath.Join(append([]string{gitdir}, elem...)...)
 }
 
 func mustRunGit(t *testing.T, dir string, args ...string) []byte {
@@ -628,5 +649,131 @@ func TestOrphanWorktreeKeepsWhenProcessUsesCheckout(t *testing.T) {
 	}
 	if _, err := os.Stat(f.path); err != nil {
 		t.Fatalf("worktree removed while process used it: %v", err)
+	}
+}
+
+func TestOrphanWorktreeGitGCDoesNotRestartAge(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	// A global gc.reflogExpire=never would make gc leave the reflogs alone.
+	gitRunAt(t, f.main, "config", "gc.reflogExpire", "90.days")
+	f.age(t, 30*24*time.Hour)
+	before, _, errs := runOrphanFixture(f, false)
+	if len(errs) != 0 || len(before) != 1 || before[0].Result != "would-remove" {
+		t.Fatalf("before gc: rows=%#v errors=%v", before, errs)
+	}
+	reflog := f.gitPath(t, "logs", "HEAD")
+	gitRunAt(t, f.main, "gc", "--quiet")
+	info, err := os.Stat(reflog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(info.ModTime()) > time.Hour {
+		t.Fatalf("gc did not rewrite the linked worktree's logs/HEAD (mtime %s): the test proves nothing", info.ModTime())
+	}
+	after, _, errs := runOrphanFixture(f, false)
+	if len(errs) != 0 || !reflect.DeepEqual(after, before) {
+		t.Fatalf("after gc: rows=%#v errors=%v, want %#v", after, errs, before)
+	}
+}
+
+func TestOrphanWorktreeYoungReflogEntryKeeps(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	f.age(t, 30*24*time.Hour)
+	reflog := f.gitPath(t, "logs", "HEAD")
+	info, err := os.Stat(reflog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(reflog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = reflogEntryTime.ReplaceAll(b, fmt.Appendf(nil, "> %d $1", time.Now().Add(-time.Hour).Unix()))
+	if err := os.WriteFile(reflog, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(reflog, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, errs := runOrphanFixture(f, false)
+	if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != "younger-than-min-age-or-age-unknown" {
+		t.Fatalf("rows=%#v errors=%v", rows, errs)
+	}
+}
+
+func TestOrphanWorktreeReflogLastEntryTime(t *testing.T) {
+	const ids = "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 "
+	const old = 1700000000
+	future := time.Now().Add(24 * time.Hour).Unix()
+	tests := []struct {
+		name    string
+		content string
+		missing bool
+		want    int64 // 0 is no time
+		wantErr bool
+	}{
+		{name: "normal", content: ids + "Test <t@example.invalid> 1700000000 +0900\tcheckout: moving\n", want: old},
+		{name: "message with spaces and digits", content: ids + "Test <t@example.invalid> 1700000000 -0700\tcommit: fix 1800000000 +0000 and > 5\n", want: old},
+		{name: "no message", content: ids + "Test <t@example.invalid> 1700000000 +0000\n", want: old},
+		{name: "name with spaces", content: ids + "A Longer Name 2 <t@example.invalid> 1700000000 +0000\treset: moving\n", want: old},
+		{name: "only the last entry counts", content: ids + fmt.Sprintf("Test <t@example.invalid> %d +0000\ta\n", future) + ids + "Test <t@example.invalid> 1700000000 +0000\tb\n", want: old},
+		{name: "future", content: ids + fmt.Sprintf("Test <t@example.invalid> %d +0000\ta\n", future), want: future},
+		{name: "empty file"},
+		{name: "missing file", missing: true, wantErr: true},
+		{name: "line without a time", content: ids + "Test <t@example.invalid>\tcheckout: moving\n", wantErr: true},
+		{name: "cut inside the ident", content: ids + "Agent 5 <t@example.invalid>", wantErr: true},
+		{name: "time beyond time.Unix", content: ids + "Test <t@example.invalid> 9223372036854775807 +0000\n", wantErr: true},
+		{name: "blank last line", content: ids + "Test <t@example.invalid> 1700000000 +0000\n\n", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOrphanFixture(t, "", false)
+			f.age(t, 30*24*time.Hour)
+			reflog := f.gitPath(t, "logs", "HEAD")
+			if tc.missing {
+				if err := os.Remove(reflog); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(reflog, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := orphanReflogTime(context.Background(), f.hs.exec, reflog)
+			want := time.Time{}
+			if tc.want != 0 {
+				want = time.Unix(tc.want, 0)
+			}
+			if (err != nil) != tc.wantErr || !got.Equal(want) {
+				t.Fatalf("time=%v err=%v, want %v err=%v", got, err, want, tc.wantErr)
+			}
+			result, reason := "would-remove", ""
+			if tc.wantErr || tc.want == future {
+				result, reason = "kept", "younger-than-min-age-or-age-unknown"
+			}
+			rows, _, errs := runOrphanFixture(f, false)
+			if len(errs) != 0 || len(rows) != 1 || rows[0].Result != result || rows[0].Reason != reason {
+				t.Fatalf("rows=%#v errors=%v, want %s %q", rows, errs, result, reason)
+			}
+		})
+	}
+}
+
+func TestOrphanWorktreeOneYoungMtimeKeeps(t *testing.T) {
+	for _, name := range []string{"index", "HEAD", "root"} {
+		t.Run(name, func(t *testing.T) {
+			f := newOrphanFixture(t, "", false)
+			f.age(t, 30*24*time.Hour)
+			path := f.path
+			if name != "root" {
+				path = f.gitPath(t, name)
+			}
+			stamp := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(path, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			rows, _, errs := runOrphanFixture(f, false)
+			if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != "younger-than-min-age-or-age-unknown" {
+				t.Fatalf("rows=%#v errors=%v", rows, errs)
+			}
+		})
 	}
 }

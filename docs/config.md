@@ -490,7 +490,7 @@ reap:
 | --- | --- | --- |
 | `enabled` | `false` | Runs the orphan worktree listing and inspection stage. When false, the stage does no work and uses no budget. |
 | `act` | `false` | Enables removal for candidates that pass every guard. It also requires the top-level `reap.act: true` and an acting reap invocation. |
-| `min_age` | `14d` | Minimum age based on the newest mtime among the linked worktree's git index, `HEAD`, `logs/HEAD`, and top-level directory. Accepts Go durations and whole days. |
+| `min_age` | `14d` | Minimum age of the newest of the linked worktree's git index, `HEAD` and top-level directory mtimes and the time of the last `logs/HEAD` entry. A hub host's candidates are aged by the node's `touched_at`, whose rule the node owns. Accepts Go durations and whole days. |
 | `per_host` | `20` | Maximum candidates considered per host and repo pass. A persisted rotating cursor advances between passes. |
 
 When enabled, this stage runs after the worker, reviewer, orphan-checkout, and archive stages. It receives one quarter of the repo budget remaining at that point; each candidate checks the stage budget before inspection.
@@ -502,8 +502,13 @@ Before a worktree is planned or removed, the pass requires all four checks:
 2. Its `HEAD` is an ancestor of the fetch-free `origin/<default branch>` ref,
    or its configured upstream ref resolves to the exact `HEAD` commit. A
    detached checkout can also be proven by a merged PR (below).
-3. The newest of the gitdir `index`, `HEAD`, `logs/HEAD`, and worktree root
-   mtimes is older than `min_age`.
+3. The newest of the gitdir `index`, `HEAD` and worktree root mtimes and the
+   time of the last `logs/HEAD` entry is older than `min_age`. The file's mtime
+   does not count, because `git gc` rewrites `logs/HEAD` of every linked
+   worktree. An empty `logs/HEAD` gives no time, and the other three decide; a
+   missing or unreadable file, or a last line without a valid time, keeps the
+   worktree. This is the rule for the daemon's own host and ssh hosts. On hub
+   hosts the node's `touched_at` is the time, and the node owns its rule.
 4. A fresh full pane-cwd scan finds no pane using the path; acting passes
    repeat that scan immediately before `git worktree remove`.
 
