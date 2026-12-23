@@ -425,9 +425,27 @@ only the clones the pass knows (above), so an entry also goes once nothing names
 its clone: no pane is in it and it is not `<work_root>/<repo>`. `listed_at` moves
 only on a whole listing, so a stale one means the host was not fully listed
 since. The file is a record only: no
-removal, row or cursor reads it. A file that does not decode is replaced, one
-that cannot be read is left as it is, and either is one stage error, as is a
-failed write.
+removal, row or cursor reads it, and only the kept-worktree report below does. A
+file that does not decode is replaced, one that cannot be read is left as it is,
+and either is one stage error, as is a failed write.
+
+Once a UTC day, a whole-repository pass that is acting (`reap.act` on, no dry run
+or shadow) reports that record: it overwrites the hk note
+`mergewake/kept-worktrees/<owner>-<name>` with every kept entry, per host and
+oldest first, and then, when some checkout is newly overdue, sends one `info`
+event to the repository's `lane` (the desk when it has none) with the two counts
+and the document's key, and no path or host. Newly overdue means `first_seen` is
+at least 48 h ago, `last_seen` at most 24 h ago (an older one is listed but may be
+gone), `reason` is not `open-pr` (an open PR's checkout is meant to be there; it
+is announced if it stays after the PR closes) and the same path and `first_seen`
+were not announced before. `first_seen` counts from when the record began, not
+from when the checkout was made. `kept-worktrees.json` in the repository's state
+holds the last `day` reported, the number of entries (`listed`) and the announced
+entries (`notified`). With nothing kept, the document says so once, after a day
+that listed something. The file moves only once the document and the event are
+done, so a failed one is tried again on the next pass. A state file that does not
+decode is one stage error and the report starts from nothing; one that cannot be
+read is one stage error and nothing is written or sent.
 
 Once a day per hub host, a whole-repository pass also prunes the stale worktree
 registrations a deleted checkout leaves in its clone, which git otherwise keeps
