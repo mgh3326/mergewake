@@ -203,6 +203,13 @@ type WorktreeLister interface {
 	WorktreeList(ctx context.Context, common, cursor string) (WorktreePage, error)
 }
 
+// StatusFreeLister reads one page of a common git dir's worktrees without the
+// node's status probes. Each row's Status.Error says the status was not read,
+// so Clean is false for every row.
+type StatusFreeLister interface {
+	WorktreeListWithoutStatus(ctx context.Context, common, cursor string) (WorktreePage, error)
+}
+
 // maxListPages bounds a listing so a node that keeps answering a cursor cannot
 // hold the sweep: 100 rows a page is far beyond any host's worktree count.
 const maxListPages = 200
@@ -221,10 +228,21 @@ func ListWorktrees(ctx context.Context, l WorktreeLister, common string) ([]List
 // the list: when a page read fails because ctx has ended, the rows of the pages
 // already read come back with the error. Every other error returns no rows.
 func ListWorktreesPartial(ctx context.Context, l WorktreeLister, common string) ([]ListedWorktree, error) {
+	return listPages(ctx, l.WorktreeList, common)
+}
+
+// ListWorktreesPartialWithoutStatus is ListWorktreesPartial over the status-free
+// read: the same pages and the same partial-list rule, with rows that carry no
+// status.
+func ListWorktreesPartialWithoutStatus(ctx context.Context, l StatusFreeLister, common string) ([]ListedWorktree, error) {
+	return listPages(ctx, l.WorktreeListWithoutStatus, common)
+}
+
+func listPages(ctx context.Context, read func(ctx context.Context, common, cursor string) (WorktreePage, error), common string) ([]ListedWorktree, error) {
 	var all []ListedWorktree
 	cursor := ""
 	for page := 0; page < maxListPages; page++ {
-		p, err := l.WorktreeList(ctx, common, cursor)
+		p, err := read(ctx, common, cursor)
 		if err != nil {
 			if ctx.Err() != nil {
 				return all, err

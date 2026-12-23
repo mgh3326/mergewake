@@ -150,7 +150,7 @@ func startHostsAt(order []*reapHost, name string) []*reapHost {
 // workerListable reports whether the pass lists hs: it was scanned, and the hub
 // gives its registered-worktree view.
 func workerListable(hs *reapHost) bool {
-	_, ok := hs.ops.(reap.WorktreeLister)
+	_, ok := hs.ops.(reap.StatusFreeLister)
 	return ok && hs.viaHub && !hs.failed
 }
 
@@ -377,7 +377,7 @@ type workerListing struct {
 // the identity proof of a guessed clone.
 func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note func(reapReceipt)) workerListing {
 	var out workerListing
-	lister, ok := hs.ops.(reap.WorktreeLister)
+	lister, ok := hs.ops.(reap.StatusFreeLister)
 	if !ok {
 		return out
 	}
@@ -410,7 +410,7 @@ func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note f
 		if out.partial {
 			break
 		}
-		rows, e := reap.ListWorktreesPartial(listCtx, lister, clone.common)
+		rows, e := reap.ListWorktreesPartialWithoutStatus(listCtx, lister, clone.common)
 		if e != nil {
 			switch {
 			case listCtx.Err() != nil:
