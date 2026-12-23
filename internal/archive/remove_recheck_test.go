@@ -3,13 +3,17 @@ package archive
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/reap"
 )
 
@@ -131,12 +135,14 @@ func (r *failSourceRead) Run(ctx context.Context, name string, args []string, in
 	return r.Runner.Run(ctx, name, args, input, dir)
 }
 
-func TestRemoveKeepsSourceWhenSecondComparisonCannotRead(t *testing.T) {
-	hashing := func(file string) func(string, string) bool {
-		return func(script, input string) bool {
-			return script == hashScript && slices.Contains(strings.Split(input, "\x00"), "./"+file)
-		}
+// hashing selects the hash read that lists file.
+func hashing(file string) func(string, string) bool {
+	return func(script, input string) bool {
+		return script == hashScript && slices.Contains(strings.Split(input, "\x00"), "./"+file)
 	}
+}
+
+func TestRemoveKeepsSourceWhenSecondComparisonCannotRead(t *testing.T) {
 	reading := func(want string) func(string, string) bool {
 		return func(script, _ string) bool { return script == want }
 	}
@@ -175,18 +181,18 @@ func TestRemoveKeepsSourceWhenSecondComparisonCannotRead(t *testing.T) {
 	}
 }
 
-// afterSourceRead runs hook once, right after the first run of script that
-// follows arming.
+// afterSourceRead runs hook once, right after the first read that match selects
+// once armed.
 type afterSourceRead struct {
 	reap.Runner
-	armed  bool
-	script string
-	hook   func()
+	armed bool
+	match func(script, input string) bool
+	hook  func()
 }
 
 func (r *afterSourceRead) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
 	out, err := r.Runner.Run(ctx, name, args, input, dir)
-	if err == nil && r.armed && name == "sh" && len(args) > 1 && args[1] == r.script {
+	if err == nil && r.armed && name == "sh" && len(args) > 1 && r.match(args[1], input) {
 		r.armed = false
 		r.hook()
 	}
@@ -201,7 +207,7 @@ func TestRemoveAsksBeforeRemoveAgainAfterComparing(t *testing.T) {
 			e := setup(t)
 			a, p, dir := recheckPlan(t, e, mode == "resume")
 			open := false
-			runner := &afterSourceRead{Runner: e.run, script: hashScript, hook: func() { open = true }}
+			runner := &afterSourceRead{Runner: e.run, match: hashing("data.bin"), hook: func() { open = true }}
 			a.Runner = runner
 			a.BeforeRemove = func(context.Context) error {
 				if open {
@@ -231,8 +237,8 @@ func TestRemoveKeepsSourceWrittenAfterItsComparison(t *testing.T) {
 			a, p, dir := recheckPlan(t, e, false)
 			data := filepath.Join(dir, "data.bin")
 			change := func() { rewriteSameMetadata(t, data, "DATA\n") }
-			// The listing is the last read of the comparison.
-			runner := &afterSourceRead{Runner: e.run, script: listScript, hook: change}
+			// The hashes of the copied files are the last read of the comparison.
+			runner := &afterSourceRead{Runner: e.run, match: hashing("data.bin"), hook: change}
 			a.Runner = runner
 			asked := 0
 			a.BeforeRemove = func(context.Context) error {
@@ -275,9 +281,9 @@ func TestRemoveIgnoresCheckoutWritesBeforeDelete(t *testing.T) {
 	}
 	asked := 0
 	a.BeforeRemove = func(context.Context) error {
-		if asked++; asked == 2 {
-			write(t, tracked, "edited while the job was compared\n")
-		}
+		asked++
+		write(t, tracked, fmt.Sprintf("edited during call %d\n", asked))
+		write(t, filepath.Join(filepath.Dir(tracked), fmt.Sprintf("built-%d.txt", asked)), "new in the checkout\n")
 		return nil
 	}
 	res, err := a.Apply(context.Background(), p, time.Now())
@@ -314,5 +320,154 @@ func TestRemoveComparesSourceAgainWithoutBeforeRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(late); err != nil {
 		t.Fatalf("late file lost: %v", err)
+	}
+}
+
+// Only what lies inside a checkout is left out of the comparison: the checkout
+// itself must still be the same directory at the delete.
+func TestRemoveKeepsSourceWithReplacedCheckout(t *testing.T) {
+	asFile := func(t *testing.T, checkout string) string {
+		write(t, checkout, "output\n")
+		return checkout
+	}
+	asDir := func(t *testing.T, checkout string) string {
+		write(t, filepath.Join(checkout, "output.txt"), "output\n")
+		return filepath.Join(checkout, "output.txt")
+	}
+	for _, tc := range []struct {
+		name    string
+		during  int // the BeforeRemove call that replaces the checkout
+		replace func(*testing.T, string) string
+	}{
+		{"file during the first BeforeRemove", 1, asFile},
+		{"directory during the first BeforeRemove", 1, asDir},
+		{"file during the second BeforeRemove", 2, asFile},
+		{"directory during the second BeforeRemove", 2, asDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			dir := filepath.Join(e.jobs, "wk-recheck-replaced")
+			checkout := filepath.Join(dir, "wt")
+			write(t, filepath.Join(checkout, ".git", "HEAD"), "ref: refs/heads/main\n")
+			write(t, filepath.Join(dir, "brief.md"), "# brief\n")
+			write(t, filepath.Join(dir, "events", "00001-job.task_link.json"), `{"payload":{"task_id":2402}}`)
+			finishJob(t, dir)
+			a := archiver(e, "")
+			p, err := a.Plan(context.Background(), reap.Host{Name: "h1", Jobs: e.jobs}, "wk-recheck-replaced")
+			if err != nil || len(p.checkouts) != 1 {
+				t.Fatalf("plan=%+v err=%v", p, err)
+			}
+			asked, output := 0, ""
+			a.BeforeRemove = func(context.Context) error {
+				if asked++; asked == tc.during {
+					// Moved away, not removed: the old inode stays taken.
+					if err := os.Rename(checkout, filepath.Join(e.jobs, "moved-checkout")); err != nil {
+						t.Fatal(err)
+					}
+					output = tc.replace(t, checkout)
+				}
+				return nil
+			}
+			res, err := a.Apply(context.Background(), p, time.Now())
+			var s *Skip
+			if !errors.As(err, &s) || s.Reason != "job-changed" || res == nil || res.Deleted {
+				t.Fatalf("res=%+v err=%v", res, err)
+			}
+			if got, err := os.ReadFile(output); err != nil || string(got) != "output\n" {
+				t.Fatalf("new output lost: %q %v", got, err)
+			}
+		})
+	}
+}
+
+// refusePipeHash fails a hash read that would open a named pipe, which in a
+// real run blocks until someone writes to it.
+type refusePipeHash struct {
+	reap.Runner
+	pipe string
+}
+
+func (r refusePipeHash) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
+	if name == "sh" && len(args) > 1 && hashing(filepath.Base(r.pipe))(args[1], input) {
+		if info, err := os.Lstat(r.pipe); err == nil && info.Mode()&os.ModeNamedPipe != 0 {
+			return nil, errors.New("hash read would block on a named pipe")
+		}
+	}
+	return r.Runner.Run(ctx, name, args, input, dir)
+}
+
+func TestRemoveDoesNotOpenFileReplacedByPipe(t *testing.T) {
+	e := setup(t)
+	a, p, dir := recheckPlan(t, e, false)
+	pipe := filepath.Join(dir, "data.bin")
+	a.Runner = refusePipeHash{Runner: e.run, pipe: pipe}
+	a.BeforeRemove = func(context.Context) error {
+		if err := os.Remove(pipe); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(pipe, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}
+	res, err := a.Apply(context.Background(), p, time.Now())
+	var s *Skip
+	if !errors.As(err, &s) || s.Reason != "job-changed" || res == nil || res.Deleted {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
+
+// capStateOutput fails the metadata reading as the production runner does when
+// a command prints more than its limit, here a small one.
+type capStateOutput struct{ reap.Runner }
+
+func (r capStateOutput) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
+	out, err := r.Runner.Run(ctx, name, args, input, dir)
+	if err == nil && name == "sh" && len(args) > 1 && args[1] == stateScript && len(out) > 1024 {
+		return nil, integrations.ErrOutputLimit
+	}
+	return out, err
+}
+
+func TestRemoveMetadataReadingDoesNotGrowWithTheJob(t *testing.T) {
+	e := setup(t)
+	a, p, dir := recheckPlan(t, e, false)
+	for i := range 100 {
+		write(t, filepath.Join(dir, ".gocache", fmt.Sprintf("entry-%03d", i)), "cached\n")
+	}
+	p, err := a.Plan(context.Background(), p.host, p.Job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Runner = capStateOutput{e.run}
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if err != nil || res == nil || !res.Deleted {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
+
+// A metadata reading that could not stat every entry is an error, not a digest
+// of the rest.
+func TestStateScriptFailsOnPartialReading(t *testing.T) {
+	realStat, err := exec.LookPath("stat")
+	if err != nil {
+		t.Skip("stat not available")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "stat"), []byte(statShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ARCHIVE_TEST_REAL_STAT", realStat)
+	t.Setenv("ARCHIVE_TEST_VANISH", "")
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "bad.txt"), "bad\n")
+	t.Setenv("ARCHIVE_TEST_FAIL", "")
+	if out, err := exec.Command("sh", "-c", stateScript, "sh", dir).Output(); err != nil || len(strings.Fields(string(out))) != 2 {
+		t.Fatalf("digest = %q, %v", out, err)
+	}
+	t.Setenv("ARCHIVE_TEST_FAIL", "./bad.txt")
+	if out, err := exec.Command("sh", "-c", stateScript, "sh", dir).Output(); err == nil {
+		t.Fatalf("partial reading gave a digest: %q", out)
 	}
 }
