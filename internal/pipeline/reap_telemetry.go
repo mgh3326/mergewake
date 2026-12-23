@@ -429,6 +429,13 @@ func (o timedHubOps) WorktreeListWithoutStatus(ctx context.Context, common, curs
 	o.measure("worktree-list", st)
 	return v, budgetCut(ctx, e, "worktree list")
 }
+
+// WorktreeRemove and WorktreeRemoveDisposable run on a mutation context, not
+// the repository budget, as WorktreePrune does: a budget that ends while the
+// removal runs does not drop the node's answer. The error is the node's answer
+// as it is, not a budget cut, so a node that cannot be reached stays a host
+// skip with its reason and the callers classify it; a budget that ended is
+// still seen by the caller through the context's cause.
 func (o timedHubOps) WorktreeRemove(ctx context.Context, cwd, head, base string, regenerable []string, detached bool) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
 	mutationCtx, cancel := reap.MutationContext(ctx)
@@ -437,7 +444,7 @@ func (o timedHubOps) WorktreeRemove(ctx context.Context, cwd, head, base string,
 		WorktreeRemove(context.Context, string, string, string, []string, bool) (reap.WorktreeRemoveResult, error)
 	}).WorktreeRemove(mutationCtx, cwd, head, base, regenerable, detached)
 	o.measure("worktree-remove", st)
-	return v, budgetCut(ctx, e, "guarded worktree removal")
+	return v, e
 }
 func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, base string, regenerable, disposable []string, detached bool) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
@@ -447,7 +454,7 @@ func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, ba
 		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
 	}).WorktreeRemoveDisposable(mutationCtx, cwd, head, base, regenerable, disposable, detached)
 	o.measure("worktree-remove", st)
-	return v, budgetCut(ctx, e, "guarded worktree removal")
+	return v, e
 }
 
 // WorktreePrune runs on a mutation context, not the repository budget: a

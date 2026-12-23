@@ -40,6 +40,9 @@ type fakeReapHub struct {
 	removeOutcome string
 	removeDetail  string
 	removeErr     string
+	// removeNodeErr makes worktree.remove answer a node error code on that
+	// machine only, so one host's removal fails while the others answer.
+	removeNodeErr map[string]string
 	commands      []map[string]any
 	// detached cwds are linked worktrees at wtHead with no branch (reviewer
 	// checkouts); dropClosed and dropRemoved make a closed pane leave the
@@ -328,6 +331,10 @@ func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
 			// node_worktree.go worktree.remove).
 			if h.removeErr != "" {
 				h.answerError(w, "worktree.remove", h.removeErr)
+				return
+			}
+			if code := h.removeNodeErr[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/nodes/"), "/command")]; code != "" {
+				h.answerError(w, "worktree.remove", code)
 				return
 			}
 			args := body["args"].(map[string]any)
