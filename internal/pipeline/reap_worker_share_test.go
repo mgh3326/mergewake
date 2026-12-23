@@ -404,17 +404,43 @@ func TestWorkerShareReadsTheOneEntryCursor(t *testing.T) {
 	}
 }
 
+// A dry run is cut like any pass and writes no cursor.
+func TestWorkerShareDryRunWritesNoCursor(t *testing.T) {
+	f, jobs := stallFix(t)
+	hub, err := f.s.reapHub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hosts []*reapHost
+	for _, h := range f.s.Config.Hosts {
+		hs, _ := f.s.reapScanHost(context.Background(), hub, h)
+		hosts = append(hosts, hs)
+	}
+	f.s.reapWorkerWorktrees(budgetCtx(t, 400*time.Millisecond), testRepo, hosts, newPassJobRecords(jobs), false, false,
+		func(reapReceipt) {})
+	if got := jobs.pass(); len(got) != 4 {
+		t.Fatalf("read %v, want both hosts cut after two", got)
+	}
+	if _, err := os.Stat(f.s.workerCursorPath(testRepo.Name)); !os.IsNotExist(err) {
+		t.Fatalf("a dry run wrote the cursor: %v", err)
+	}
+}
+
 // A skipped host keeps its entry while the host judged through drops its own.
 func TestWorkerShareSkippedHostKeepsItsEntry(t *testing.T) {
 	f := newShareFix(t)
 	f.add("node", "a1", "claimed")
+	f.add("second", "b1", "claimed")
 	f.writeCursor(t, `{"hosts":{"node":"/work/a1.wt","second":"/b/b1.wt"}}`)
 	hub, err := f.s.reapHub()
 	if err != nil {
 		t.Fatal(err)
 	}
 	listed, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[0])
-	skipped := &reapHost{host: f.s.Config.Hosts[1], failed: true, trees: map[string]*reap.Worktree{}}
+	// A host that failed mid-pass still holds its hub operations: it is not
+	// listed all the same.
+	skipped, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[1])
+	skipped.failed = true
 	errs := f.s.reapWorkerWorktrees(context.Background(), testRepo, []*reapHost{listed, skipped},
 		newPassJobRecords(f.sink), true, true, func(reapReceipt) {})
 	if len(errs) != 0 {
@@ -422,6 +448,11 @@ func TestWorkerShareSkippedHostKeepsItsEntry(t *testing.T) {
 	}
 	if got, want := f.cursorEntries(t), map[string]string{"second": "/b/b1.wt"}; !maps.Equal(got, want) {
 		t.Fatalf("cursor %v, want %v", got, want)
+	}
+	for _, l := range f.hub.ops("worktree.list") {
+		if l["common"] == "/b/project/.git" {
+			t.Fatalf("the skipped host was listed: %v", l)
+		}
 	}
 }
 
@@ -484,6 +515,18 @@ func TestWorkerShareFailedReadIsNotASafetyReason(t *testing.T) {
 				t.Fatalf("removed %v", got)
 			}
 		})
+	}
+}
+
+// A head that neither the PR head nor the base contains is local work: it stays.
+func TestWorkerShareLocalWorkStaysUnpushed(t *testing.T) {
+	f := unreadFix(t, "prhead", func(context.Context, string, string) (bool, error) { return false, nil })
+	rows, errs := f.stage(t, budgetCtx(t, 5*time.Second))
+	if len(errs) != 0 || len(rows) != 2 || rows[1].Reason != "unpushed" {
+		t.Fatalf("rows %+v, errors %v, want a2 unpushed", rows, errs)
+	}
+	if got := f.removed(); len(got) != 0 {
+		t.Fatalf("removed %v", got)
 	}
 }
 
