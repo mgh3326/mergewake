@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/fsutil"
@@ -91,22 +92,24 @@ func (g watchedMergedNoticeGH) Pull(ctx context.Context, repo string, pr int) (g
 }
 
 func TestDeferNoticeMergedAttemptLeavesTimeForNextWatch(t *testing.T) {
-	s, g, n, r, now := mergedDeferNoticeSetup(t)
-	s.GH = watchedMergedNoticeGH{g}
-	s.Notifier = &mergedNoticeNotifier{ackNotifier: n, hang: "-7-"}
-	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
-	for _, pr := range []int{7, 8} {
-		watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
-		if err := fsutil.WriteJSON(s.deferNoticeLedgerFile(r.Name, pr), deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		s, g, n, r, now := mergedDeferNoticeSetup(t)
+		s.GH = watchedMergedNoticeGH{g}
+		s.Notifier = &mergedNoticeNotifier{ackNotifier: n, hang: "-7-"}
+		g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+		for _, pr := range []int{7, 8} {
+			watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
+			if err := fsutil.WriteJSON(s.deferNoticeLedgerFile(r.Name, pr), deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
-	defer cancel()
-	s.FeedPRs(ctx, r, nil, Options{})
-	if events := deferNoticeEvents(n); len(events) != 1 || !strings.Contains(events[0].ID, "-8-") {
-		t.Fatalf("want the second watch to send in the same pass, got %+v", events)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
+		defer cancel()
+		s.FeedPRs(ctx, r, nil, Options{})
+		if events := deferNoticeEvents(n); len(events) != 1 || !strings.Contains(events[0].ID, "-8-") {
+			t.Fatalf("want the second watch to send in the same pass, got %+v", events)
+		}
+	})
 }
 
 type pagedMergedNoticeGH struct {
