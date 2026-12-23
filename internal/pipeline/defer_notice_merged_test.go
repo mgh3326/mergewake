@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -218,64 +219,68 @@ func (n *deferNoticeBudgetNotifier) Notify(ctx context.Context, _ integrations.E
 }
 
 func TestDeferNoticeMergedPreservesParentDeadline(t *testing.T) {
-	s, g, n, r, now := mergedDeferNoticeSetup(t)
-	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
-	blocked := &deferNoticeBudgetNotifier{}
-	s.Notifier = blocked
+	synctest.Test(t, func(t *testing.T) {
+		s, g, n, r, now := mergedDeferNoticeSetup(t)
+		g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+		blocked := &deferNoticeBudgetNotifier{}
+		s.Notifier = blocked
 
-	deadline := time.Now().Add(deferNoticeEnqueueReserve + 400*time.Millisecond)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-	s.FeedPRs(ctx, r, nil, Options{})
-	if !blocked.deadline.After(time.Now()) || !blocked.deadline.Before(deadline) {
-		t.Fatalf("notifier deadline=%v, want a live deadline before the parent deadline %v", blocked.deadline, deadline)
-	}
-	if ctx.Err() != nil || decisionRows(s, r, "defer-notice-failed") != 1 {
-		t.Fatalf("parent context error=%v, failure audits=%d", ctx.Err(), decisionRows(s, r, "defer-notice-failed"))
-	}
-	led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
-	if err != nil || led.Swept || led.RetryAt.IsZero() {
-		t.Fatalf("failed notice ledger=%+v err=%v", led, err)
-	}
+		deadline := time.Now().Add(deferNoticeEnqueueReserve + 400*time.Millisecond)
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		s.FeedPRs(ctx, r, nil, Options{})
+		if !blocked.deadline.After(time.Now()) || !blocked.deadline.Before(deadline) {
+			t.Fatalf("notifier deadline=%v, want a live deadline before the parent deadline %v", blocked.deadline, deadline)
+		}
+		if ctx.Err() != nil || decisionRows(s, r, "defer-notice-failed") != 1 {
+			t.Fatalf("parent context error=%v, failure audits=%d", ctx.Err(), decisionRows(s, r, "defer-notice-failed"))
+		}
+		led, err := loadDeferNoticeLedger(s.deferNoticeLedgerFile(r.Name, 7))
+		if err != nil || led.Swept || led.RetryAt.IsZero() {
+			t.Fatalf("failed notice ledger=%+v err=%v", led, err)
+		}
 
-	nearlyDone, nearCancel := context.WithTimeout(context.Background(), time.Second)
-	defer nearCancel()
-	s.Notifier = n
-	s.FeedPRs(nearlyDone, r, nil, Options{})
-	if g.pullCalls != 1 || g.closedCalls != 1 || len(deferNoticeEvents(n)) != 0 {
-		t.Fatal("started merged notice work within the enqueue reserve")
-	}
-	*now = led.RetryAt
-	s.FeedPRs(context.Background(), r, nil, Options{})
-	if g.pullCalls != 2 || g.closedCalls != 2 || len(deferNoticeEvents(n)) != 1 {
-		t.Fatal("unfinished merged notice was not retried from the existing listing")
-	}
+		nearlyDone, nearCancel := context.WithTimeout(context.Background(), time.Second)
+		defer nearCancel()
+		s.Notifier = n
+		s.FeedPRs(nearlyDone, r, nil, Options{})
+		if g.pullCalls != 1 || g.closedCalls != 1 || len(deferNoticeEvents(n)) != 0 {
+			t.Fatal("started merged notice work within the enqueue reserve")
+		}
+		*now = led.RetryAt
+		s.FeedPRs(context.Background(), r, nil, Options{})
+		if g.pullCalls != 2 || g.closedCalls != 2 || len(deferNoticeEvents(n)) != 1 {
+			t.Fatal("unfinished merged notice was not retried from the existing listing")
+		}
+	})
 }
 
 func TestDeferNoticeMergedWatchBacksOffAfterTimeout(t *testing.T) {
-	s, g, n, r, now := mergedDeferNoticeSetup(t)
-	notifier := &mergedNoticeNotifier{ackNotifier: n, hang: "-7-"}
-	s.Notifier = notifier
-	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
-	path := s.deferNoticeLedgerFile(r.Name, 7)
-	watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
-	if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
-	defer cancel()
-	s.FeedPRs(ctx, r, nil, Options{})
-	led, err := loadDeferNoticeLedger(path)
-	if err != nil || led.Watch == nil || !led.RetryAt.Equal(now.Add(deferNoticeInterval)) || !led.Watch.NextAt.Equal(led.RetryAt) {
-		t.Fatalf("backoff ledger=%+v err=%v", led, err)
-	}
-	*now = now.Add(time.Minute)
-	retryCtx, cancelRetry := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
-	defer cancelRetry()
-	s.FeedPRs(retryCtx, r, nil, Options{})
-	if notifier.hungCalls != 1 {
-		t.Fatalf("notifier called %d times, want one attempt during backoff", notifier.hungCalls)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s, g, n, r, now := mergedDeferNoticeSetup(t)
+		notifier := &mergedNoticeNotifier{ackNotifier: n, hang: "-7-"}
+		s.Notifier = notifier
+		g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+		path := s.deferNoticeLedgerFile(r.Name, 7)
+		watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
+		if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
+		defer cancel()
+		s.FeedPRs(ctx, r, nil, Options{})
+		led, err := loadDeferNoticeLedger(path)
+		if err != nil || led.Watch == nil || !led.RetryAt.Equal(now.Add(deferNoticeInterval)) || !led.Watch.NextAt.Equal(led.RetryAt) {
+			t.Fatalf("backoff ledger=%+v err=%v", led, err)
+		}
+		*now = now.Add(time.Minute)
+		retryCtx, cancelRetry := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+400*time.Millisecond)
+		defer cancelRetry()
+		s.FeedPRs(retryCtx, r, nil, Options{})
+		if notifier.hungCalls != 1 {
+			t.Fatalf("notifier called %d times, want one attempt during backoff", notifier.hungCalls)
+		}
+	})
 }
 
 func TestDeferNoticeMergedRetryAfterListingDropsPull(t *testing.T) {
@@ -338,68 +343,72 @@ func TestDeferNoticeMergedUsesPartialClosedListing(t *testing.T) {
 }
 
 func TestDeferNoticeMergedDiscoveryLeavesTimeForDueWatch(t *testing.T) {
-	s, g, n, r, now := mergedDeferNoticeSetup(t)
-	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
-	var discoveryErr error
-	var discoveryStart time.Time
-	var discoveryDeadline time.Time
-	var hasDiscoveryDeadline bool
-	s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
-		discoveryStart = time.Now()
-		discoveryDeadline, hasDiscoveryDeadline = ctx.Deadline()
-		if events := deferNoticeEvents(n); len(events) != 1 {
-			t.Errorf("events=%d at discovery start, want the due watch notice already sent", len(events))
+	synctest.Test(t, func(t *testing.T) {
+		s, g, n, r, now := mergedDeferNoticeSetup(t)
+		g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+		var discoveryErr error
+		var discoveryStart time.Time
+		var discoveryDeadline time.Time
+		var hasDiscoveryDeadline bool
+		s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
+			discoveryStart = time.Now()
+			discoveryDeadline, hasDiscoveryDeadline = ctx.Deadline()
+			if events := deferNoticeEvents(n); len(events) != 1 {
+				t.Errorf("events=%d at discovery start, want the due watch notice already sent", len(events))
+			}
+			<-ctx.Done()
+			discoveryErr = ctx.Err()
+			return nil, discoveryErr
+		}}
+		path := s.deferNoticeLedgerFile(r.Name, g.pull.Number)
+		watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
+		if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
+			t.Fatal(err)
 		}
-		<-ctx.Done()
-		discoveryErr = ctx.Err()
-		return nil, discoveryErr
-	}}
-	path := s.deferNoticeLedgerFile(r.Name, g.pull.Number)
-	watch := &deferNoticeWatch{Until: now.Add(time.Hour), NextAt: *now}
-	if err := fsutil.WriteJSON(path, deferNoticeLedger{Swept: true, Watch: watch}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+1200*time.Millisecond)
-	defer cancel()
-	s.FeedPRs(ctx, r, nil, Options{})
+		ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+1200*time.Millisecond)
+		defer cancel()
+		s.FeedPRs(ctx, r, nil, Options{})
 
-	parentDeadline, _ := ctx.Deadline()
-	sweepDeadline := parentDeadline.Add(-deferNoticeEnqueueReserve)
-	minimumDiscoveryReserve := (sweepDeadline.Sub(discoveryStart) / 4) - 20*time.Millisecond
-	if !hasDiscoveryDeadline || !discoveryDeadline.Before(sweepDeadline) || sweepDeadline.Sub(discoveryDeadline) < minimumDiscoveryReserve {
-		t.Fatalf("discovery deadline %v leaves %v before sweep deadline %v; want at least %v", discoveryDeadline, sweepDeadline.Sub(discoveryDeadline), sweepDeadline, minimumDiscoveryReserve)
-	}
-	if !time.Now().Before(parentDeadline.Add(-deferNoticeEnqueueReserve)) {
-		t.Fatal("sweep consumed the enqueue reserve")
-	}
-	if !errors.Is(discoveryErr, context.DeadlineExceeded) {
-		t.Fatalf("discovery error=%v, want deadline exceeded", discoveryErr)
-	}
-	if events := deferNoticeEvents(n); len(events) != 1 {
-		t.Fatalf("events=%d after discovery timed out, want one notice from the due watch", len(events))
-	}
+		parentDeadline, _ := ctx.Deadline()
+		sweepDeadline := parentDeadline.Add(-deferNoticeEnqueueReserve)
+		minimumDiscoveryReserve := (sweepDeadline.Sub(discoveryStart) / 4) - 20*time.Millisecond
+		if !hasDiscoveryDeadline || !discoveryDeadline.Before(sweepDeadline) || sweepDeadline.Sub(discoveryDeadline) < minimumDiscoveryReserve {
+			t.Fatalf("discovery deadline %v leaves %v before sweep deadline %v; want at least %v", discoveryDeadline, sweepDeadline.Sub(discoveryDeadline), sweepDeadline, minimumDiscoveryReserve)
+		}
+		if !time.Now().Before(parentDeadline.Add(-deferNoticeEnqueueReserve)) {
+			t.Fatal("sweep consumed the enqueue reserve")
+		}
+		if !errors.Is(discoveryErr, context.DeadlineExceeded) {
+			t.Fatalf("discovery error=%v, want deadline exceeded", discoveryErr)
+		}
+		if events := deferNoticeEvents(n); len(events) != 1 {
+			t.Fatalf("events=%d after discovery timed out, want one notice from the due watch", len(events))
+		}
+	})
 }
 
 func TestDeferNoticeMergedDiscoveryUsesRemainingBudget(t *testing.T) {
-	s, g, n, r, _ := mergedDeferNoticeSetup(t)
-	g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
-	s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
-		timer := time.NewTimer(500 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			return g.closed, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}}
-	ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+800*time.Millisecond)
-	defer cancel()
-	s.FeedPRs(ctx, r, nil, Options{})
+	synctest.Test(t, func(t *testing.T) {
+		s, g, n, r, _ := mergedDeferNoticeSetup(t)
+		g.issueComments = []github.IssueComment{deferBlock(501, "r101 defer hk 101")}
+		s.GH = &mergedDeferNoticeLister{g, func(ctx context.Context) ([]github.Pull, error) {
+			timer := time.NewTimer(500 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return g.closed, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}}
+		ctx, cancel := context.WithTimeout(context.Background(), deferNoticeEnqueueReserve+800*time.Millisecond)
+		defer cancel()
+		s.FeedPRs(ctx, r, nil, Options{})
 
-	if events := deferNoticeEvents(n); len(events) != 1 {
-		t.Fatalf("events=%d, want one first-sight notice in the same sweep", len(events))
-	}
+		if events := deferNoticeEvents(n); len(events) != 1 {
+			t.Fatalf("events=%d, want one first-sight notice in the same sweep", len(events))
+		}
+	})
 }
 
 func TestDeferNoticeMergedPartialListingKeepsUnattemptedPull(t *testing.T) {
