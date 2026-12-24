@@ -567,6 +567,8 @@ func TestOrphanWorktreeReadBudgetCutsRestoreCursorAndRetry(t *testing.T) {
 			var previousProcessEvidence func(context.Context, *Service) (procEvidence, error)
 			if read == "process" {
 				previousProcessEvidence = mergedProcessEvidence
+				// Restored even when a later assertion stops this subtest.
+				t.Cleanup(func() { mergedProcessEvidence = previousProcessEvidence })
 				mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) {
 					cancel(ErrReapRepoBudget)
 					return procEvidence{}, context.Canceled
