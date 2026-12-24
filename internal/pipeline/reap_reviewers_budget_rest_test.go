@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
@@ -97,12 +98,15 @@ func requireErrorRow(t *testing.T, f *reviewerFix, err error, prefix string) {
 // The job-record read of a reviewer the repo budget cuts is a budget hold; a
 // real read failure is still an error row.
 func TestReapReviewerJobReadBudgetCutIsAHold(t *testing.T) {
-	f := newStuckFix(t)
-	f.addReviewer(f.label, "w1:p5")
-	f.passAfter(t, 0)
-	f.s.Sink = &hangingJobSink{jobSink: f.sink, hang: true}
-	f.s.Config.Reap.RepoBudget = "1s"
-	requireBudgetHold(t, f.reviewerFix, f.passAt(t, 30*time.Minute))
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newStuckFix(t)
+		f.addReviewer(f.label, "w1:p5")
+		f.passAfter(t, 0)
+		f.s.Sink = &hangingJobSink{jobSink: f.sink, hang: true}
+		f.s.Config.Reap.RepoBudget = "1s"
+		requireBudgetHold(t, f.reviewerFix, f.passAt(t, 30*time.Minute))
+	})
 }
 
 func TestReapReviewerJobReadFailureIsStillAnErrorRow(t *testing.T) {
@@ -197,10 +201,13 @@ func TestReapReviewerAbandonPaneReadFailureIsStillAnErrorRow(t *testing.T) {
 // The panewire close of a spawned reviewer job: a budget cut is a hold; a
 // node failure is still an error row.
 func TestReapReviewerAbandonCloseBudgetCutIsAHold(t *testing.T) {
-	f := spawnedMergedFix(t)
-	f.s.Runner = budgetCloseRunner{scriptRunner: f.run, hang: true}
-	f.s.Config.Reap.RepoBudget = "1s"
-	requireBudgetHold(t, f, f.reap(t, 0, Options{}))
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := spawnedMergedFix(t)
+		f.s.Runner = budgetCloseRunner{scriptRunner: f.run, hang: true}
+		f.s.Config.Reap.RepoBudget = "1s"
+		requireBudgetHold(t, f, f.reap(t, 0, Options{}))
+	})
 }
 
 func TestReapReviewerAbandonCloseFailureIsStillAnErrorRow(t *testing.T) {
@@ -212,12 +219,15 @@ func TestReapReviewerAbandonCloseFailureIsStillAnErrorRow(t *testing.T) {
 // The panewire close of a stuck reviewer job (pane gone, 7h old): a budget cut
 // is a hold; a node failure is still an error row.
 func TestReapReviewerStuckCloseBudgetCutIsAHold(t *testing.T) {
-	f := newStuckJobFix(t, 7*time.Hour)
-	f.passAfter(t, 0)
-	f.clearPanes()
-	f.s.Runner = budgetCloseRunner{scriptRunner: f.run, hang: true}
-	f.s.Config.Reap.RepoBudget = "1s"
-	requireBudgetHold(t, f.reviewerFix, f.passAt(t, 30*time.Minute))
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newStuckJobFix(t, 7*time.Hour)
+		f.passAfter(t, 0)
+		f.clearPanes()
+		f.s.Runner = budgetCloseRunner{scriptRunner: f.run, hang: true}
+		f.s.Config.Reap.RepoBudget = "1s"
+		requireBudgetHold(t, f.reviewerFix, f.passAt(t, 30*time.Minute))
+	})
 }
 
 func TestReapReviewerStuckCloseFailureIsStillAnErrorRow(t *testing.T) {

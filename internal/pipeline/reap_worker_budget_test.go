@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/integrations"
@@ -59,35 +60,41 @@ func budgetWorkerFix(t *testing.T, workers int, budget string, step time.Duratio
 // rest of the pass to the reviewer sweep that follows it, so a reviewer label
 // is still swept in the same pass.
 func TestWorkerStageBudgetLeavesReviewerSweepTime(t *testing.T) {
-	f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
-	label := reviewerLabelFor(12, time.Hour)
-	f.addReviewer(label, "w1:p5")
-	_ = f.reap(t, 0, Options{})
-	if got := len(f.s.Sink.(*slowJobSink).read); got == 24 {
-		t.Fatalf("the worker stage read every candidate: it did not fill its share of the budget")
-	}
-	for _, r := range f.rows(t) {
-		if r.Label == label {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
+		label := reviewerLabelFor(12, time.Hour)
+		f.addReviewer(label, "w1:p5")
+		_ = f.reap(t, 0, Options{})
+		if got := len(f.s.Sink.(*slowJobSink).read); got == 24 {
+			t.Fatalf("the worker stage read every candidate: it did not fill its share of the budget")
 		}
-	}
-	t.Fatalf("reviewer sweep was not reached in a pass whose worker stage was budget-cut; rows: %v", rowSummary(f.rows(t)))
+		for _, r := range f.rows(t) {
+			if r.Label == label {
+				return
+			}
+		}
+		t.Fatalf("reviewer sweep was not reached in a pass whose worker stage was budget-cut; rows: %v", rowSummary(f.rows(t)))
+	})
 }
 
 // A budget-cut worker stage resumes after the candidate its last pass stopped
 // at, so every worker worktree is reached within a bounded number of passes.
 // Without that, the same first candidates use the budget on every pass.
 func TestWorkerStageBudgetCutReachesEveryCandidate(t *testing.T) {
-	const workers, passes = 24, 6
-	f := budgetWorkerFix(t, workers, "600ms", 50*time.Millisecond)
-	read := f.s.Sink.(*slowJobSink).read
-	for pass := 1; pass <= passes; pass++ {
-		_ = f.reap(t, 0, Options{})
-		if len(read) == workers {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		const workers, passes = 24, 6
+		f := budgetWorkerFix(t, workers, "600ms", 50*time.Millisecond)
+		read := f.s.Sink.(*slowJobSink).read
+		for pass := 1; pass <= passes; pass++ {
+			_ = f.reap(t, 0, Options{})
+			if len(read) == workers {
+				return
+			}
 		}
-	}
-	t.Fatalf("%d of %d worker candidates reached in %d budget-cut passes", len(read), workers, passes)
+		t.Fatalf("%d of %d worker candidates reached in %d budget-cut passes", len(read), workers, passes)
+	})
 }
 
 // cutGH answers the watch-verdict ancestry read only when the repo budget ends
@@ -110,24 +117,27 @@ func (g *cutGH) Ancestor(ctx context.Context, _ string, _, _ string) (bool, erro
 // A GitHub read that the budget cuts short inside the worker stage is a budget
 // stop, not a failure: the pass must not report it as one.
 func TestWorkerStageGitHubReadCutByBudgetIsNotAFailure(t *testing.T) {
-	s, _, _ := workerFixture(t, workerPR(40, true, "abc123"))
-	gh := &cutGH{workerGH: s.GH.(*workerGH)}
-	s.GH = gh
-	if err := os.MkdirAll(s.state(testRepo.Name), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// A verdict on another commit makes the watch check ask GitHub for ancestry.
-	if err := os.WriteFile(filepath.Join(s.state(testRepo.Name), "last-green"), []byte("deadbeef\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s.Config.Reap.RepoBudget = "400ms"
-	err := s.Reap(context.Background(), testRepo, 0, Options{})
-	if !gh.asked {
-		t.Fatal("the watch verdict never asked GitHub; the budget did not reach the worker stage")
-	}
-	// The cut may end the pass (a budget stop) or only the worker stage's
-	// share, after which the pass completes; either way it is not a failure.
-	if ReapNonBudgetErrors(err) != nil {
-		t.Fatalf("a GitHub read cut by the budget counted as a failure: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		s, _, _ := workerFixture(t, workerPR(40, true, "abc123"))
+		gh := &cutGH{workerGH: s.GH.(*workerGH)}
+		s.GH = gh
+		if err := os.MkdirAll(s.state(testRepo.Name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// A verdict on another commit makes the watch check ask GitHub for ancestry.
+		if err := os.WriteFile(filepath.Join(s.state(testRepo.Name), "last-green"), []byte("deadbeef\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s.Config.Reap.RepoBudget = "400ms"
+		err := s.Reap(context.Background(), testRepo, 0, Options{})
+		if !gh.asked {
+			t.Fatal("the watch verdict never asked GitHub; the budget did not reach the worker stage")
+		}
+		// The cut may end the pass (a budget stop) or only the worker stage's
+		// share, after which the pass completes; either way it is not a failure.
+		if ReapNonBudgetErrors(err) != nil {
+			t.Fatalf("a GitHub read cut by the budget counted as a failure: %v", err)
+		}
+	})
 }

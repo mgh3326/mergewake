@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
@@ -174,53 +175,59 @@ func (f *shareFix) writeCursor(t *testing.T, raw string) {
 // A host whose listing never answers uses its own share of the stage only: the
 // next host is listed and its removable worktree goes in the same pass.
 func TestWorkerShareHungListingDoesNotStopTheNextHost(t *testing.T) {
-	f := newShareFix(t)
-	f.add("node", "a1", "completed")
-	f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
-	want := f.add("second", "b1", "completed")
-	f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
-	f.hub.hangList = map[string]string{"node-a": ""}
-	f.s.Config.Reap.RepoBudget = "1500ms"
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newShareFix(t)
+		f.add("node", "a1", "completed")
+		f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+		want := f.add("second", "b1", "completed")
+		f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
+		f.hub.hangList = map[string]string{"node-a": ""}
+		f.s.Config.Reap.RepoBudget = "1500ms"
 
-	err := f.s.Reap(context.Background(), testRepo, 0, Options{})
-	if ReapNonBudgetErrors(err) != nil {
-		t.Fatalf("a listing the share cut counted as a failure: %v", err)
-	}
-	if got := f.removed(); !slices.Equal(got, []string{want}) {
-		t.Fatalf("removed %v, want %s", got, want)
-	}
+		err := f.s.Reap(context.Background(), testRepo, 0, Options{})
+		if ReapNonBudgetErrors(err) != nil {
+			t.Fatalf("a listing the share cut counted as a failure: %v", err)
+		}
+		if got := f.removed(); !slices.Equal(got, []string{want}) {
+			t.Fatalf("removed %v, want %s", got, want)
+		}
+	})
 }
 
 // A listing cut after its first page still judges that page, says so in the
 // summary, and clears the host's cursor entry once the page is judged through.
 func TestWorkerSharePartialListingIsJudged(t *testing.T) {
-	f := newShareFix(t)
-	want := f.add("node", "a1", "completed")
-	f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
-	f.add("node", "a2", "completed")
-	f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA)
-	f.hub.listPage = 2 // the main checkout and a1
-	f.hub.hangList = map[string]string{"node-a": "2"}
-	f.s.Config.Reap.RepoBudget = "1500ms"
-	f.writeCursor(t, `{"host":"node","path":"/work/a1.wt"}`)
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newShareFix(t)
+		want := f.add("node", "a1", "completed")
+		f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+		f.add("node", "a2", "completed")
+		f.merged(42, "a2", headSHA, mergedPull.MergeCommitSHA)
+		f.hub.listPage = 2 // the main checkout and a1
+		f.hub.hangList = map[string]string{"node-a": "2"}
+		f.s.Config.Reap.RepoBudget = "1500ms"
+		f.writeCursor(t, `{"host":"node","path":"/work/a1.wt"}`)
 
-	err := f.s.Reap(context.Background(), testRepo, 0, Options{})
-	if ReapNonBudgetErrors(err) != nil {
-		t.Fatalf("a listing the share cut counted as a failure: %v", err)
-	}
-	if got := f.removed(); !slices.Equal(got, []string{want}) {
-		t.Fatalf("removed %v, want %s", got, want)
-	}
-	line := f.summary(t, "node")
-	if line["listing"] != "partial" || line["listed"] != float64(2) || line["candidates"] != float64(1) {
-		t.Fatalf("summary %v, want listing partial, listed 2, candidates 1", line)
-	}
-	if other := f.summary(t, "second"); other == nil || other["listing"] != nil || other["listed"] != float64(1) {
-		t.Fatalf("second host summary %v, want a full listing of one row", other)
-	}
-	if got := f.cursorEntries(t); len(got) != 0 {
-		t.Fatalf("cursor %v, want the judged host's entry cleared", got)
-	}
+		err := f.s.Reap(context.Background(), testRepo, 0, Options{})
+		if ReapNonBudgetErrors(err) != nil {
+			t.Fatalf("a listing the share cut counted as a failure: %v", err)
+		}
+		if got := f.removed(); !slices.Equal(got, []string{want}) {
+			t.Fatalf("removed %v, want %s", got, want)
+		}
+		line := f.summary(t, "node")
+		if line["listing"] != "partial" || line["listed"] != float64(2) || line["candidates"] != float64(1) {
+			t.Fatalf("summary %v, want listing partial, listed 2, candidates 1", line)
+		}
+		if other := f.summary(t, "second"); other == nil || other["listing"] != nil || other["listed"] != float64(1) {
+			t.Fatalf("second host summary %v, want a full listing of one row", other)
+		}
+		if got := f.cursorEntries(t); len(got) != 0 {
+			t.Fatalf("cursor %v, want the judged host's entry cleared", got)
+		}
+	})
 }
 
 // A listing that failed, rather than being cut, keeps the host's cursor entry.

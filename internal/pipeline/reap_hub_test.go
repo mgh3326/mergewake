@@ -170,7 +170,15 @@ func (h *fakeReapHub) answerError(w http.ResponseWriter, op, code string) {
 }
 
 func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(h.handler(t))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// handler answers the hub's node commands for t. serve puts it on a socket;
+// a test in a synctest bubble reaches it in process through memHub.
+func (h *fakeReapHub) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer svc-token" || r.Header.Get("X-Panewire-Machine-ID") != "svc-mergewake" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -373,9 +381,61 @@ func (h *fakeReapHub) serve(t *testing.T) *httptest.Server {
 			result = answer
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": "cmd-1", "machine": machine, "op": body["op"], "result": result})
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
+}
+
+// inProcessHub is set while a test in a synctest bubble runs (useInProcessHub).
+var inProcessHub bool
+
+// memHubOrigin is the origin of a fake hub reached in process; no socket listens there.
+const memHubOrigin = "https://hub.in-process.test"
+
+// useInProcessHub makes this test's hubs in process. A socket that the bubble's
+// goroutines wait on keeps the bubble's fake clock from moving, so hubSvc sends
+// the hub's requests through http.DefaultTransport instead.
+func useInProcessHub(t *testing.T) {
+	t.Helper()
+	inProcessHub = true
+	t.Cleanup(func() { inProcessHub = false })
+}
+
+// hubOrigin is the origin a test's hub client calls. In process, the client's
+// transport (http.DefaultTransport, since the hub client sets none) is memHub
+// for this hub, restored at cleanup.
+func hubOrigin(t *testing.T, hub *fakeReapHub) string {
+	t.Helper()
+	if !inProcessHub {
+		return hub.serve(t).URL
+	}
+	saved := http.DefaultTransport
+	http.DefaultTransport = memHub{handler: hub.handler(t)}
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	return memHubOrigin
+}
+
+// memHub is a fake hub's handler as an http.RoundTripper. The handler runs on
+// its own goroutine; when the request's context ends first, RoundTrip returns
+// that context's error, as a socket read cut by the client's budget does.
+type memHub struct{ handler http.Handler }
+
+func (m memHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		if req.Body != nil {
+			defer req.Body.Close()
+		}
+		m.handler.ServeHTTP(rec, req)
+	}()
+	select {
+	case <-served:
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+	res := rec.Result()
+	res.Request = req
+	return res, nil
 }
 
 func newFakeReapHub() *fakeReapHub {
@@ -393,7 +453,7 @@ func newFakeReapHub() *fakeReapHub {
 // answers for the hub host, so any ssh or local command for it fails the pass.
 func hubSvc(t *testing.T, hub *fakeReapHub, run *scriptRunner, hosts ...reap.Host) (*Service, *strings.Builder) {
 	t.Helper()
-	server := hub.serve(t)
+	origin := hubOrigin(t, hub)
 	dir := t.TempDir()
 	token := filepath.Join(dir, "svc-mergewake.env")
 	if err := os.WriteFile(token, []byte("HUB_MACHINE_ID=svc-mergewake\nHUB_TOKEN=svc-token\n"), 0o600); err != nil {
@@ -401,7 +461,7 @@ func hubSvc(t *testing.T, hub *fakeReapHub, run *scriptRunner, hosts ...reap.Hos
 	}
 	c := repoConfig(dir)
 	c.Reap.Transport = config.ReapTransportPanewire
-	c.Reap.Hub = config.ReapHub{URL: server.URL, TokenFile: token}
+	c.Reap.Hub = config.ReapHub{URL: origin, TokenFile: token}
 	c.Hosts = append([]reap.Host{{Name: "node", SSH: "ops@node.example", Machine: "node-a"}}, hosts...)
 	var out strings.Builder
 	s := &Service{Config: c, GH: &reapGH{}, Runner: run, Sink: &fakeSink{}, Notifier: &fakeNotifier{}, Out: &out}
