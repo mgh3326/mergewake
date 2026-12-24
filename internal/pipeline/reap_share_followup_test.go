@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/integrations"
@@ -18,14 +19,17 @@ import (
 // orphan scan and archive that all finish inside the last third, is a pass that
 // completed: the share cut is local to the stage, not the pass's budget stop.
 func TestWorkerShareCutIsNotThePassStop(t *testing.T) {
-	f := budgetWorkerFix(t, 24, "3s", 100*time.Millisecond)
-	err := f.reap(t, 0, Options{})
-	if got := len(f.s.Sink.(*slowJobSink).read); got == 24 {
-		t.Fatalf("the worker stage read every candidate: its share never cut it, so the test proves nothing")
-	}
-	if errors.Is(err, ErrReapRepoBudget) {
-		t.Fatalf("a pass whose worker share was cut and whose later stages finished returned a budget stop: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := budgetWorkerFix(t, 24, "3s", 100*time.Millisecond)
+		err := f.reap(t, 0, Options{})
+		if got := len(f.s.Sink.(*slowJobSink).read); got == 24 {
+			t.Fatalf("the worker stage read every candidate: its share never cut it, so the test proves nothing")
+		}
+		if errors.Is(err, ErrReapRepoBudget) {
+			t.Fatalf("a pass whose worker share was cut and whose later stages finished returned a budget stop: %v", err)
+		}
+	})
 }
 
 // A job read the worker stage's share cut is not cached for the pass: the
@@ -147,21 +151,24 @@ func TestWorkerCursorIOErrorPreservesFileOnCompletedStage(t *testing.T) {
 // The budget cuts the worker stage mid-order, so the stage has a position to
 // save over the unreadable file. Preservation is what keeps the symlink.
 func TestWorkerCursorIOErrorPreservesFile(t *testing.T) {
-	f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
-	path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
-	if err := os.Symlink(path, path); err != nil {
-		t.Fatal(err)
-	}
-	err := f.reap(t, 0, Options{})
-	if err == nil || !strings.Contains(err.Error(), "worker worktrees: resume cursor") {
-		t.Fatalf("worker cursor I/O error was not reported: %v", err)
-	}
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("worker cursor path changed after I/O error: info=%v err=%v", info, err)
-	}
-	if got := len(f.s.Sink.(*slowJobSink).read); got == 0 || got == 24 {
-		t.Fatalf("worker stage did not run and cut mid-stage: read %d candidates", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
+		path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
+		if err := os.Symlink(path, path); err != nil {
+			t.Fatal(err)
+		}
+		err := f.reap(t, 0, Options{})
+		if err == nil || !strings.Contains(err.Error(), "worker worktrees: resume cursor") {
+			t.Fatalf("worker cursor I/O error was not reported: %v", err)
+		}
+		if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("worker cursor path changed after I/O error: info=%v err=%v", info, err)
+		}
+		if got := len(f.s.Sink.(*slowJobSink).read); got == 0 || got == 24 {
+			t.Fatalf("worker stage did not run and cut mid-stage: read %d candidates", got)
+		}
+	})
 }
 
 func TestReviewerCursorIOErrorPreservesFile(t *testing.T) {
@@ -185,42 +192,48 @@ func TestReviewerCursorIOErrorPreservesFile(t *testing.T) {
 // The budget then cuts the worker candidate loop, so the cursor has changed and
 // would be saved.
 func TestWorkerCursorIOErrorPreservesFileOnBudgetCut(t *testing.T) {
-	f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
-	path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
-	if err := os.Symlink(path, path); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.reap(t, 0, Options{})
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("worker cursor path changed after I/O error and budget cut: info=%v err=%v", info, err)
-	}
-	if got := len(f.s.Sink.(*slowJobSink).read); got == 0 || got == 24 {
-		t.Fatalf("worker stage did not run and cut mid-stage: read %d candidates", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := budgetWorkerFix(t, 24, "600ms", 50*time.Millisecond)
+		path := filepath.Join(f.s.state(testRepo.Name), "worker-worktree-cursor.json")
+		if err := os.Symlink(path, path); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.reap(t, 0, Options{})
+		if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("worker cursor path changed after I/O error and budget cut: info=%v err=%v", info, err)
+		}
+		if got := len(f.s.Sink.(*slowJobSink).read); got == 0 || got == 24 {
+			t.Fatalf("worker stage did not run and cut mid-stage: read %d candidates", got)
+		}
+	})
 }
 
 // A slow job lookup makes the real reviewer sweep hit its repository budget
 // between labels, where stopAt would otherwise replace the unreadable cursor.
 func TestReviewerCursorIOErrorPreservesFileOnBudgetCut(t *testing.T) {
-	f := newReviewerFix(t)
-	for i := 12; i < 32; i++ {
-		f.addReviewer(reviewerLabelFor(i, time.Hour), fmt.Sprintf("w%d:p5", i))
-	}
-	const budget = "2s"
-	f.s.Config.Reap.RepoBudget = budget
-	slow := &slowJobSink{jobSink: f.sink, step: 500 * time.Millisecond, read: map[string]bool{}}
-	f.s.Sink = slow
-	path := filepath.Join(f.s.state(testRepo.Name), "reviewer-sweep-cursor.json")
-	if err := os.Symlink(path, path); err != nil {
-		t.Fatal(err)
-	}
-	_ = f.reap(t, 0, Options{})
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("reviewer cursor path changed after I/O error and budget cut: info=%v err=%v", info, err)
-	}
-	if len(slow.read) < 2 || len(slow.read) == 20 {
-		t.Fatalf("reviewer stage did not run and cut mid-stage: read %d labels", len(slow.read))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newReviewerFix(t)
+		for i := 12; i < 32; i++ {
+			f.addReviewer(reviewerLabelFor(i, time.Hour), fmt.Sprintf("w%d:p5", i))
+		}
+		const budget = "2s"
+		f.s.Config.Reap.RepoBudget = budget
+		slow := &slowJobSink{jobSink: f.sink, step: 500 * time.Millisecond, read: map[string]bool{}}
+		f.s.Sink = slow
+		path := filepath.Join(f.s.state(testRepo.Name), "reviewer-sweep-cursor.json")
+		if err := os.Symlink(path, path); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.reap(t, 0, Options{})
+		if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("reviewer cursor path changed after I/O error and budget cut: info=%v err=%v", info, err)
+		}
+		if len(slow.read) < 2 || len(slow.read) == 20 {
+			t.Fatalf("reviewer stage did not run and cut mid-stage: read %d labels", len(slow.read))
+		}
+	})
 }
 
 func writeCorrupt(t *testing.T, path string) {
