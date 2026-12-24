@@ -427,9 +427,14 @@ func (s *Service) reviewStalled(ctx context.Context, r config.Repo, pr github.Pu
 	return lane, via, true, nil
 }
 
-func (s *Service) baseDropStalled(ctx context.Context, r config.Repo, pr github.Pull, detail string, since time.Time) (string, string, bool, error) {
+// baseDropStalled tells the owner lane once that a base-drop check is held
+// and why. A cause with a way out (baseDropWayOut) does not clear by itself,
+// so it is told on the first pass; any other cause only once the hold
+// outlasts reviewStallAfter. cause is the token after base_drop_unverified:.
+func (s *Service) baseDropStalled(ctx context.Context, r config.Repo, pr github.Pull, cause, detail string, since time.Time) (string, string, bool, error) {
+	way, neverClears := baseDropWayOut(cause, r.Branch)
 	waited := s.now().Sub(since)
-	if waited <= reviewStallAfter {
+	if !neverClears && waited <= reviewStallAfter {
 		return "", "", false, nil
 	}
 	sent, err := loadSentKeys(filepath.Join(s.state(r.Name), "pr-notify-sent"), 255)
@@ -447,7 +452,12 @@ func (s *Service) baseDropStalled(ctx context.Context, r config.Repo, pr github.
 	if len(detail) > 300 {
 		detail = detail[:300]
 	}
-	text := fmt.Sprintf("[mergewake] STALLED %s#%d head=%s | internal base-change verification failed for %s: %s | lane=%s via %s", r.Name, pr.Number, short7(pr.Head.SHA), waited.Round(time.Minute), detail, lane, via)
+	var text string
+	if neverClears {
+		text = fmt.Sprintf("[mergewake] STALLED %s#%d head=%s | internal base-change verification failed (cause=%s, does not clear by itself): %s | way out: %s | lane=%s via %s", r.Name, pr.Number, short7(pr.Head.SHA), cause, detail, way, lane, via)
+	} else {
+		text = fmt.Sprintf("[mergewake] STALLED %s#%d head=%s | internal base-change verification failed for %s (cause=%s): %s | lane=%s via %s", r.Name, pr.Number, short7(pr.Head.SHA), waited.Round(time.Minute), cause, detail, lane, via)
+	}
 	reportCtx, cancel := reportContext(ctx)
 	defer cancel()
 	if err = s.Notifier.Notify(reportCtx, integrations.Event{ID: fmt.Sprintf("mergewake-base-drop-stalled-%s-%d-%s-%d", r.Name, pr.Number, pr.Head.SHA, since.UnixNano()), Text: text, Lane: lane, Type: eventType("blocked")}); err != nil {

@@ -752,8 +752,10 @@ func TestBaseDropLargeDiffIsOperatorWait(t *testing.T) {
 	if err := s.NotifyPR(context.Background(), r, 7, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if n.count != 0 {
-		t.Fatalf("base fault reused an old review wait clock: %+v", n.events)
+	// blame_limit never clears on an unchanged head, so the operator lane hears
+	// of it on the first pass, not after the review wait's clock.
+	if n.count != 1 || n.events[0].Lane != s.ownerLane(r) || !strings.Contains(n.events[0].Text, "cause=blame_limit") {
+		t.Fatalf("blame_limit hold was not told on its first pass: %+v", n.events)
 	}
 	now = now.Add(reviewStallAfter + time.Minute)
 	g.findings = 1
@@ -785,7 +787,7 @@ func TestBaseDropStallUsesOwnerLane(t *testing.T) {
 	r.Lane = "repo-operator"
 	pr := github.Pull{Number: 7, Head: github.Ref{SHA: shaA}}
 	since := s.now().Add(-reviewStallAfter - time.Minute)
-	_, _, sent, err := s.baseDropStalled(context.Background(), r, pr, "fetch unavailable", since)
+	_, _, sent, err := s.baseDropStalled(context.Background(), r, pr, "fetch", "fetch unavailable", since)
 	if err != nil || !sent {
 		t.Fatalf("owner alert sent=%t err=%v", sent, err)
 	}
