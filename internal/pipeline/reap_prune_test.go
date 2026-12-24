@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/reap"
@@ -317,30 +316,27 @@ func TestRegistrationPruneDamagedStateFile(t *testing.T) {
 // Acceptance 7: a budget that ends while the prune call runs: the call still
 // finishes and its rows are written; the budget then stops the next host.
 func TestRegistrationPruneBudgetEndsDuringCall(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		useInProcessHub(t)
-		f := newShareFix(t)
-		f.useDay(pruneDay)
-		f.hub.prune = map[string]any{"node-a": map[string]any{"outcome": "ok", "pruned": []string{"/work/a.wt"}, "kept": []any{}, "truncated": false}}
-		f.hub.onPrune = func(machine string) {
-			if machine == "node-a" {
-				time.Sleep(300 * time.Millisecond)
-			}
+	f := newShareFix(t)
+	f.useDay(pruneDay)
+	f.hub.prune = map[string]any{"node-a": map[string]any{"outcome": "ok", "pruned": []string{"/work/a.wt"}, "kept": []any{}, "truncated": false}}
+	f.hub.onPrune = func(machine string) {
+		if machine == "node-a" {
+			time.Sleep(300 * time.Millisecond)
 		}
-		hosts := f.scan(t)
-		ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
-		rows, errs := f.prune(ctx, hosts, true, true)
+	}
+	hosts := f.scan(t)
+	ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+	rows, errs := f.prune(ctx, hosts, true, true)
 
-		if got := pruneRows(rows, "node"); !slices.Equal(got, []string{"pruned|/work/a.wt|"}) {
-			t.Fatalf("rows %v, want the answered pruned row", got)
-		}
-		if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
-			t.Fatalf("errs %v, want the one budget stop", errs)
-		}
-		if n := len(f.hub.ops("worktree.prune")); n != 1 {
-			t.Fatalf("calls %d, want only node-a before the budget stopped", n)
-		}
-	})
+	if got := pruneRows(rows, "node"); !slices.Equal(got, []string{"pruned|/work/a.wt|"}) {
+		t.Fatalf("rows %v, want the answered pruned row", got)
+	}
+	if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+		t.Fatalf("errs %v, want the one budget stop", errs)
+	}
+	if n := len(f.hub.ops("worktree.prune")); n != 1 {
+		t.Fatalf("calls %d, want only node-a before the budget stopped", n)
+	}
 }
 
 // The stage is wired into a whole-repository pass: a shadow pass asks each hub
@@ -397,30 +393,27 @@ func slowNodeA(f *shareFix) {
 // change node-a's answer. A node_lost answer is one host error and the budget
 // stop is the second error; node-a is not settled, so the next pass asks it again.
 func TestRegistrationPruneLateNodeErrorIsItsOwnAnswer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		useInProcessHub(t)
-		f := newShareFix(t)
-		f.useDay(pruneDay)
-		f.hub.pruneErr = map[string]string{"node-a": "node_lost"}
-		slowNodeA(f)
-		hosts := f.scan(t)
-		ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
-		_, errs := f.prune(ctx, hosts, true, true)
-		// node-a's answer is the host skip of host "node" (machine node-a) with the
-		// node's reason, and the budget stop is the second error.
-		var skip *hostSkipError
-		if len(errs) != 2 || !errors.As(errs[0], &skip) || skip.skip != (HostSkip{Host: "node", Reason: "node_lost"}) ||
-			!strings.Contains(errs[0].Error(), "node-a") || !errors.Is(errs[1], ErrReapRepoBudget) {
-			t.Fatalf("errs %v, want node-a's node_lost host skip then the budget stop", errs)
-		}
+	f := newShareFix(t)
+	f.useDay(pruneDay)
+	f.hub.pruneErr = map[string]string{"node-a": "node_lost"}
+	slowNodeA(f)
+	hosts := f.scan(t)
+	ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+	_, errs := f.prune(ctx, hosts, true, true)
+	// node-a's answer is the host skip of host "node" (machine node-a) with the
+	// node's reason, and the budget stop is the second error.
+	var skip *hostSkipError
+	if len(errs) != 2 || !errors.As(errs[0], &skip) || skip.skip != (HostSkip{Host: "node", Reason: "node_lost"}) ||
+		!strings.Contains(errs[0].Error(), "node-a") || !errors.Is(errs[1], ErrReapRepoBudget) {
+		t.Fatalf("errs %v, want node-a's node_lost host skip then the budget stop", errs)
+	}
 
-		f.hub.onPrune = nil
-		before := len(f.pruneCalls(pruneClone))
-		f.prune(context.Background(), hosts, true, true)
-		if n := len(f.pruneCalls(pruneClone)) - before; n != 1 {
-			t.Fatalf("next pass made %d node-a calls, want 1", n)
-		}
-	})
+	f.hub.onPrune = nil
+	before := len(f.pruneCalls(pruneClone))
+	f.prune(context.Background(), hosts, true, true)
+	if n := len(f.pruneCalls(pruneClone)) - before; n != 1 {
+		t.Fatalf("next pass made %d node-a calls, want 1", n)
+	}
 }
 
 // Late answer, settled class: invalid_args and an unknown command are settled for
@@ -437,29 +430,26 @@ func TestRegistrationPruneLateSettledAnswerIsNotAnError(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				useInProcessHub(t)
-				f := newShareFix(t)
-				f.useDay(pruneDay)
-				f.hub.pruneErr = map[string]string{"node-a": c.code}
-				if c.status != 0 {
-					f.hub.errStatus = map[string]int{"worktree.prune": c.status}
-				}
-				slowNodeA(f)
-				hosts := f.scan(t)
-				ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
-				_, errs := f.prune(ctx, hosts, true, true)
-				if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
-					t.Fatalf("errs %v, want the budget stop only", errs)
-				}
+			f := newShareFix(t)
+			f.useDay(pruneDay)
+			f.hub.pruneErr = map[string]string{"node-a": c.code}
+			if c.status != 0 {
+				f.hub.errStatus = map[string]int{"worktree.prune": c.status}
+			}
+			slowNodeA(f)
+			hosts := f.scan(t)
+			ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+			_, errs := f.prune(ctx, hosts, true, true)
+			if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+				t.Fatalf("errs %v, want the budget stop only", errs)
+			}
 
-				f.hub.onPrune = nil
-				before := len(f.pruneCalls(pruneClone))
-				f.prune(context.Background(), hosts, true, true)
-				if n := len(f.pruneCalls(pruneClone)) - before; n != 0 {
-					t.Fatalf("next pass made %d node-a calls, want 0: settled for the day", n)
-				}
-			})
+			f.hub.onPrune = nil
+			before := len(f.pruneCalls(pruneClone))
+			f.prune(context.Background(), hosts, true, true)
+			if n := len(f.pruneCalls(pruneClone)) - before; n != 0 {
+				t.Fatalf("next pass made %d node-a calls, want 0: settled for the day", n)
+			}
 		})
 	}
 }
@@ -483,31 +473,28 @@ func pruneStateField(t *testing.T, f *shareFix, key string) (any, bool) {
 // The next pass calls it before node-a, and a pass that reaches the end leaves no
 // first in the state file.
 func TestRegistrationPruneFirstHostResumesAfterBudgetStop(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		useInProcessHub(t)
-		f := newShareFix(t)
-		f.useDay(pruneDay)
-		f.hub.pruneErr = map[string]string{"node-a": "node_lost"}
-		slowNodeA(f)
-		hosts := f.scan(t)
-		ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
-		f.prune(ctx, hosts, true, true)
-		if v, ok := pruneStateField(t, f, "first"); !ok || v != "second" {
-			t.Fatalf("after the budget stop first = %v (present %v), want second", v, ok)
-		}
+	f := newShareFix(t)
+	f.useDay(pruneDay)
+	f.hub.pruneErr = map[string]string{"node-a": "node_lost"}
+	slowNodeA(f)
+	hosts := f.scan(t)
+	ctx := reap.WithMutationParent(budgetCtx(t, 150*time.Millisecond), context.Background())
+	f.prune(ctx, hosts, true, true)
+	if v, ok := pruneStateField(t, f, "first"); !ok || v != "second" {
+		t.Fatalf("after the budget stop first = %v (present %v), want second", v, ok)
+	}
 
-		f.hub.onPrune = nil
-		f.hub.pruneErr = nil
-		before := len(f.hub.ops("worktree.prune"))
-		f.prune(context.Background(), hosts, true, true)
-		got := f.hub.ops("worktree.prune")[before:]
-		if len(got) != 2 || got[0]["common"] != "/b/project/.git" || got[1]["common"] != pruneClone {
-			t.Fatalf("next pass calls %#v, want second host then node-a", got)
-		}
-		if v, ok := pruneStateField(t, f, "first"); ok {
-			t.Fatalf("after a pass that reached the end first = %v, want absent", v)
-		}
-	})
+	f.hub.onPrune = nil
+	f.hub.pruneErr = nil
+	before := len(f.hub.ops("worktree.prune"))
+	f.prune(context.Background(), hosts, true, true)
+	got := f.hub.ops("worktree.prune")[before:]
+	if len(got) != 2 || got[0]["common"] != "/b/project/.git" || got[1]["common"] != pruneClone {
+		t.Fatalf("next pass calls %#v, want second host then node-a", got)
+	}
+	if v, ok := pruneStateField(t, f, "first"); ok {
+		t.Fatalf("after a pass that reached the end first = %v, want absent", v)
+	}
 }
 
 // Rows: on whole-repository passes the real note writes every acting pruned row,
