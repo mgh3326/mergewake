@@ -143,8 +143,10 @@ func (s *Service) localDiff(ctx context.Context, r config.Repo, pr github.Pull) 
 // rule. A path git calls binary in the base's net change since the fork point is
 // never blamed and counts no lines: wholeFileDropped judges it by mode and blob
 // id. A path with no net change that an introduced commit marks binary has
-// nothing to lose (hk 10407). The verdict is cached for an unchanged base/head
-// pair.
+// nothing to lose (hk 10407). Git reads the attributes behind that verdict from
+// a commit, never from the checked-out tree: the second parent for the net
+// change, the commit itself for its own diff. The verdict is cached for an
+// unchanged base/head pair.
 func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr github.Pull) ([]string, error) {
 	root := config.Expand(r.Root)
 	if root == "" || s.Runner == nil || pr.Head.SHA == "" || pr.Base.SHA == "" {
@@ -269,9 +271,28 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			}
 			return headPath, basePath, nil
 		}
+		// firstName is the first parent's name for a path of the merge, or "" when
+		// the merge did not rename it. The first parent may hold a file under
+		// another name: the merge can rename it following either side. A rename is
+		// a rename however much of the file was rewritten, so the threshold is low.
+		var firstParentRenames map[string]string
+		firstName := func(mergePath string) (string, error) {
+			if firstParentRenames == nil {
+				renamesFromFirst, err := git("diff-tree", "--find-renames=10%", "--no-commit-id", "--name-status", "-z", "-r", parents[1], merge)
+				if err != nil {
+					return "", fmt.Errorf("read renames from merge %s to its first parent: %w", merge, err)
+				}
+				firstParentRenames = map[string]string{}
+				for old, renamed := range renamedPaths(renamesFromFirst) {
+					firstParentRenames[renamed] = old
+				}
+			}
+			return firstParentRenames[mergePath], nil
+		}
+		catchUp := &catchUpMerge{first: parents[1], second: parents[2], merge: merge, head: pr.Head.SHA, base: pr.Base.SHA, firstName: firstName, pathsAfter: pathsAfter}
 		// netBinary holds git's binary verdict for each path the base changed
 		// since the fork point.
-		netChanges, err := readChangedPaths(git, forkPoint, parents[2])
+		netChanges, err := readChangedPaths(git, parents[2], forkPoint, parents[2])
 		if err != nil {
 			return nil, fmt.Errorf("read base-branch changes for merge %s: %w", merge, err)
 		}
@@ -289,15 +310,20 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			return nil, fmt.Errorf("list commits introduced by merge %s: %w", merge, err)
 		}
 		introduced := nonemptyLines(introducedText)
-		if len(introduced) > baseDropCommitLimit-len(commitChanges) {
+		// A commit an earlier merge already brought in does not count again.
+		unread := 0
+		for _, commit := range introduced {
+			if _, seen := commitChanges[commit]; !seen {
+				unread++
+			}
+		}
+		if unread > baseDropCommitLimit-len(commitChanges) {
 			return nil, &baseDropUnverified{cause: "history_limit", err: fmt.Errorf("base history exceeds %d commits", baseDropCommitLimit)}
 		}
 		// Every commit's paths are read before any path is judged: one commit's
 		// binary mark settles a path with no net change. unseen is the commits no
-		// earlier merge brought in; the text rule reads only those. binaryPaths
-		// are judged per merge, each with the newest commit that changed it.
-		var unseen, binaryPaths []string
-		newestCommit := map[string]string{}
+		// earlier merge brought in; the text rule reads only those.
+		var unseen []string
 		markedBinary := map[string]bool{}
 		for _, commit := range introduced {
 			changes, seen := commitChanges[commit]
@@ -311,7 +337,7 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 				if len(commitParents) > 1 {
 					revisions = []string{commitParents[1], commit}
 				}
-				changes, err = readChangedPaths(git, revisions...)
+				changes, err = readChangedPaths(git, commit, revisions...)
 				if err != nil {
 					return nil, fmt.Errorf("read changed paths for %s: %w", commit, err)
 				}
@@ -322,9 +348,24 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 				if change.binary {
 					markedBinary[change.path] = true
 				}
-				if netBinary[change.path] && newestCommit[change.path] == "" {
-					newestCommit[change.path] = commit
-					binaryPaths = append(binaryPaths, change.path)
+			}
+		}
+		// binaryPaths are judged per merge, each with the newest commit that
+		// changed it. Newest is by ancestry: commit dates, which order the list
+		// above, can be skewed.
+		var binaryPaths []string
+		newestCommit := map[string]string{}
+		if slices.ContainsFunc(netChanges, func(change changedPath) bool { return change.binary }) {
+			ancestryText, err := field("rev-list", "--topo-order", parents[2], "^"+forkPoint)
+			if err != nil {
+				return nil, fmt.Errorf("order commits introduced by merge %s: %w", merge, err)
+			}
+			for _, commit := range nonemptyLines(ancestryText) {
+				for _, change := range commitChanges[commit] {
+					if netBinary[change.path] && newestCommit[change.path] == "" {
+						newestCommit[change.path] = commit
+						binaryPaths = append(binaryPaths, change.path)
+					}
 				}
 			}
 		}
@@ -333,7 +374,7 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			if renamed, ok := renames[path]; ok {
 				mergePath = renamed
 			}
-			dropped, err := wholeFileDropped(git, wholeFile{path: path, mergePath: mergePath, second: parents[2], merge: merge, head: pr.Head.SHA, base: pr.Base.SHA}, pathsAfter)
+			dropped, err := wholeFileDropped(git, catchUp, path, mergePath)
 			if err != nil {
 				return nil, fmt.Errorf("check binary file %s at merge %s: %w", path, merge, err)
 			}
@@ -382,7 +423,7 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 		// A per-commit check would miss a lost copy when two commits added the
 		// same text and the merge kept the other one (hk 7904). Only after that
 		// check is a missing copy attributed to the commits that added it.
-		var firstParentRenames, forkRenames map[string]string
+		var forkRenames map[string]string
 		for _, path := range addedPaths {
 			adds := addedByPath[path]
 			need := map[string]int{}
@@ -418,22 +459,13 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 				}
 				return nil
 			}
-			// The first parent may hold the file under another name: the merge
-			// can rename it following either side. A rename is a rename however
-			// much of the file was rewritten, so the threshold is low.
 			firstParentPath := mergePath
 			renamedFromFirst := false
-			if firstParentRenames == nil {
-				renamesFromFirst, err := git("diff-tree", "--find-renames=10%", "--no-commit-id", "--name-status", "-z", "-r", parents[1], merge)
-				if err != nil {
-					return nil, fmt.Errorf("read renames from merge %s to its first parent: %w", merge, err)
-				}
-				firstParentRenames = map[string]string{}
-				for old, renamed := range renamedPaths(renamesFromFirst) {
-					firstParentRenames[renamed] = old
-				}
+			renamed, err := firstName(mergePath)
+			if err != nil {
+				return nil, err
 			}
-			if renamed, ok := firstParentRenames[mergePath]; ok {
+			if renamed != "" {
 				firstParentPath = renamed
 				renamedFromFirst = true
 			}
@@ -759,9 +791,10 @@ type changedPath struct {
 
 // readChangedPaths lists the paths one diff-tree of revisions changes. Renames
 // are not paired. Binary is git's own verdict, .gitattributes included: numstat
-// counts such a change as "-" "-".
-func readChangedPaths(git func(...string) (string, error), revisions ...string) ([]changedPath, error) {
-	args := []string{"diff-tree", "--no-commit-id", "--no-ext-diff", "--no-renames", "-r", "--numstat", "-z"}
+// counts such a change as "-" "-". The attributes are read from
+// attributeRevision (--attr-source, git 2.41 or newer).
+func readChangedPaths(git func(...string) (string, error), attributeRevision string, revisions ...string) ([]changedPath, error) {
+	args := []string{"--attr-source=" + attributeRevision, "diff-tree", "--no-commit-id", "--no-ext-diff", "--no-renames", "-r", "--numstat", "-z"}
 	numstat, err := git(append(args, revisions...)...)
 	if err != nil {
 		return nil, err
@@ -780,50 +813,117 @@ func readChangedPaths(git func(...string) (string, error), revisions ...string) 
 	return changes, nil
 }
 
-// wholeFile is one binary file the base changed, as one catch-up merge saw it.
-// path is its name at the merge's second parent and mergePath its name in the
-// merge.
-type wholeFile struct {
-	path      string
-	mergePath string
-	second    string
-	merge     string
-	head      string
-	base      string
+// catchUpMerge is what the whole-file rule reads about one catch-up merge: the
+// revisions, and the rename lookups it shares with the text rule.
+type catchUpMerge struct {
+	first, second, merge, head, base string
+
+	firstName  func(mergePath string) (string, error)
+	pathsAfter func(mergePath string) (headPath, basePath string, err error)
+	// added caches addedEntries by revision.
+	added map[string]map[string]bool
 }
 
 // wholeFileDropped reports whether the merge lost the second parent's copy of a
-// binary file. The copy is its mode and blob id. It is not a drop when the
-// second parent has no file there, when the merge or the PR head has that copy,
-// or when the current base no longer does. A failed read is an error.
-func wholeFileDropped(git func(...string) (string, error), f wholeFile, pathsAfter func(string) (string, string, error)) (bool, error) {
-	want, err := blobEntry(git, f.second, f.path)
+// binary file, named path there and mergePath in the merge. A copy is its mode
+// and blob id. It is not a drop when the second parent has no file there; when
+// the merge holds that copy, or holds neither it nor the first parent's copy
+// (git or a person combined both sides); when the PR head has that copy; or
+// when the current base no longer does. A failed read is an error.
+func wholeFileDropped(git func(...string) (string, error), c *catchUpMerge, path, mergePath string) (bool, error) {
+	want, err := blobEntry(git, c.second, path)
 	if err != nil || want == "" {
 		return false, err
 	}
-	holds := func(revision string, paths ...string) (bool, error) {
-		for _, path := range slices.Compact(paths) {
-			entry, err := blobEntry(git, revision, path)
-			if err != nil {
-				return false, err
+	// entries lists the files revision has at paths.
+	entries := func(revision string, paths ...string) ([]string, error) {
+		var found []string
+		for i, p := range paths {
+			if p == "" || slices.Contains(paths[:i], p) {
+				continue
 			}
-			if entry == want {
-				return true, nil
+			entry, err := blobEntry(git, revision, p)
+			if err != nil {
+				return nil, err
+			}
+			if entry != "" {
+				found = append(found, entry)
 			}
 		}
-		return false, nil
+		return found, nil
 	}
-	if kept, err := holds(f.merge, f.path, f.mergePath); err != nil || kept {
+	merged, err := entries(c.merge, path, mergePath)
+	if err != nil || slices.Contains(merged, want) {
 		return false, err
 	}
-	headPath, basePath, err := pathsAfter(f.mergePath)
+	// A merge with no file there lost the base's change; so did one that kept
+	// the first parent's copy.
+	if len(merged) > 0 {
+		firstPath, err := c.firstName(mergePath)
+		if err != nil {
+			return false, err
+		}
+		kept, err := entries(c.first, path, mergePath, firstPath)
+		if err != nil {
+			return false, err
+		}
+		if !slices.ContainsFunc(merged, func(entry string) bool { return slices.Contains(kept, entry) }) {
+			return false, nil
+		}
+	}
+	headPath, basePath, err := c.pathsAfter(mergePath)
 	if err != nil {
 		return false, err
 	}
-	if carried, err := holds(f.head, f.path, headPath); err != nil || carried {
+	// holds reports whether revision has the copy: at the path, at its renamed
+	// path, or at any path where the second parent did not have it, so that an
+	// identical file elsewhere is not taken for this one.
+	holds := func(revision, renamed string) (bool, error) {
+		found, err := entries(revision, path, renamed)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(found, want) {
+			return true, nil
+		}
+		added, ok := c.added[revision]
+		if !ok {
+			added, err = addedEntries(git, c.second, revision)
+			if err != nil {
+				return false, err
+			}
+			if c.added == nil {
+				c.added = map[string]map[string]bool{}
+			}
+			c.added[revision] = added
+		}
+		return added[want], nil
+	}
+	if carried, err := holds(c.head, headPath); err != nil || carried {
 		return false, err
 	}
-	return holds(f.base, f.path, basePath)
+	return holds(c.base, basePath)
+}
+
+// addedEntries is the mode and blob id of every file revision holds at a path
+// where from holds something else or nothing.
+func addedEntries(git func(...string) (string, error), from, revision string) (map[string]bool, error) {
+	diff, err := git("diff-tree", "--no-commit-id", "--no-renames", "--no-abbrev", "-r", "--raw", "-z", from, revision)
+	if err != nil {
+		return nil, fmt.Errorf("read files %s adds to %s: %w", revision, from, err)
+	}
+	added := map[string]bool{}
+	// Each change is ":<old mode> <new mode> <old id> <new id> <status>", then
+	// its path, both NUL-terminated.
+	records := strings.Split(diff, "\x00")
+	for i := 0; i+1 < len(records); i += 2 {
+		fields := strings.Fields(records[i])
+		if len(fields) != 5 {
+			return nil, fmt.Errorf("unexpected raw diff record %q", records[i])
+		}
+		added[fields[1]+" "+fields[3]] = true
+	}
+	return added, nil
 }
 
 // blobEntry is the mode and blob id of the file at path in revision, or "" when

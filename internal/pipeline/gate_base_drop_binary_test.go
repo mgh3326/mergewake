@@ -21,6 +21,10 @@ func binaryBody(version int) string {
 	return "\x00" + strings.Repeat("shared payload\n", 100) + fmt.Sprintf("version %d\n", version)
 }
 
+// unrelatedBody is a binary file's content too unlike binaryBody's for git to
+// pair the two across a rename.
+var unrelatedBody = "\x00" + strings.Repeat("entirely other bytes\n", 100)
+
 // historyRepo is a source repository a base-drop test writes its history on. It
 // starts on main at the fork point, with the branch feature at the same commit.
 type historyRepo struct {
@@ -73,6 +77,15 @@ func (r historyRepo) change(path, content string) string {
 	r.t.Helper()
 	r.write(path, content)
 	return r.commit("change " + path)
+}
+
+// makeExecutable sets path's mode on the current branch and commits it.
+func (r historyRepo) makeExecutable(path string) string {
+	r.t.Helper()
+	if err := os.Chmod(filepath.Join(r.dir, path), 0700); err != nil {
+		r.t.Fatal(err)
+	}
+	return r.commit("make " + path + " executable")
 }
 
 // mergeKeeping merges main into feature, taking what the base brought.
@@ -204,6 +217,18 @@ func TestBaseDropBinaryFiles(t *testing.T) {
 		r.mergeDropping()
 		return []string{added}
 	}
+	// addedTwice changes asset.bin and adds a second file with the same bytes,
+	// then merges the PR's old tree and restores only the second file.
+	addedTwice := func(r historyRepo) string {
+		r.write("asset.bin", binaryBody(1))
+		r.write("copy.bin", binaryBody(1))
+		added := r.commit("base changes the file and adds a copy")
+		r.mergeDropping()
+		r.git("checkout", "main", "--", "copy.bin")
+		r.commit("restore the copy only")
+		return added
+	}
+	const lines = "one\ntwo\nthree\nfour\nfive\n"
 	for _, tc := range []struct {
 		name  string
 		files map[string]string
@@ -250,6 +275,63 @@ func TestBaseDropBinaryFiles(t *testing.T) {
 			r.git("switch", "main")
 			r.git("mv", "asset.bin", "final.bin")
 			r.commit("base renames the file")
+			return []string{changed}
+		}},
+		{name: "head carries an unrelated rewrite under a new name: no drop", build: func(r historyRepo) []string {
+			r.change("asset.bin", unrelatedBody)
+			r.mergeDropping()
+			r.git("checkout", "main", "--", "asset.bin")
+			r.git("mv", "asset.bin", "moved.bin")
+			r.commit("restore the base's copy under a new name")
+			return nil
+		}},
+		{name: "current base rewrote it wholly, then renamed it: drop", build: func(r historyRepo) []string {
+			changed := r.change("asset.bin", unrelatedBody)
+			r.mergeDropping()
+			r.git("switch", "main")
+			r.git("mv", "asset.bin", "final.bin")
+			r.commit("base renames the file")
+			return []string{changed}
+		}},
+		{name: "head has only an identical copy the base also had: drop", build: func(r historyRepo) []string {
+			return []string{addedTwice(r)}
+		}},
+		{name: "current base has only an identical copy it already had: no drop", build: func(r historyRepo) []string {
+			addedTwice(r)
+			r.git("switch", "main")
+			r.change("asset.bin", binaryBody(2))
+			return nil
+		}},
+		{name: "merge combines both sides of a -diff text file: no drop",
+			files: map[string]string{".gitattributes": "*.dat -diff\n", "data.dat": lines},
+			build: func(r historyRepo) []string {
+				r.change("data.dat", lines+"base line\n")
+				r.git("switch", "feature")
+				r.change("data.dat", "feature line\n"+lines)
+				r.mergeKeeping()
+				return nil
+			}},
+		{name: "base changes only the mode, the PR the content, merged cleanly: no drop", build: func(r historyRepo) []string {
+			r.makeExecutable("asset.bin")
+			r.git("switch", "feature")
+			r.change("asset.bin", binaryBody(1))
+			r.mergeKeeping()
+			return nil
+		}},
+		{name: "base changes only the mode, the merge keeps the first parent's entry: drop", build: func(r historyRepo) []string {
+			mode := r.makeExecutable("asset.bin")
+			r.mergeDropping()
+			return []string{mode}
+		}},
+		{name: "base renames and changes it, the merge keeps the PR's content under the new name: drop", build: func(r historyRepo) []string {
+			r.git("mv", "asset.bin", "moved.bin")
+			changed := r.change("moved.bin", binaryBody(2))
+			r.git("switch", "feature")
+			r.change("asset.bin", binaryBody(1))
+			// The two content changes conflict; the resolution below is by hand.
+			_ = exec.Command("git", "-C", r.dir, "merge", "--no-ff", "--no-commit", "main").Run()
+			r.git("rm", "-q", "-f", "--ignore-unmatch", "asset.bin")
+			r.change("moved.bin", binaryBody(1))
 			return []string{changed}
 		}},
 		{name: "base deleted it: no drop", build: func(r historyRepo) []string {
@@ -332,30 +414,200 @@ func TestBaseDropReportsTextBesideKeptBinary(t *testing.T) {
 	}
 }
 
-// blobReadFailure fails the nth read of path's tree entry.
-func blobReadFailure(path string, nth int) func(*realGitRunner) integrations.Runner {
-	reads := 0
-	return func(r *realGitRunner) integrations.Runner {
-		return gitErrRunner{Runner: r, err: errors.New("unreadable object"), fails: func(args []string) bool {
-			if !slices.Contains(args, "ls-tree") || args[len(args)-1] != ":(literal)"+path {
-				return false
+// The checked-out tree does not decide which rule a path gets: the
+// .gitattributes of the compared commits does.
+func TestBaseDropReadsAttributesFromTheCommits(t *testing.T) {
+	const fork = "one\ntwo\nthree\nfour\nfive\n"
+	const baseLine = fork + "base line\n"
+	// staleCheckout leaves root on the fork point, which has no .gitattributes.
+	staleCheckout := func(r historyRepo, root string) {
+		baseDropGit(t, root, "checkout", "--detach", r.git("merge-base", "main", "feature~1"))
+	}
+	t.Run("the checkout alone marks the file -diff: text rule", func(t *testing.T) {
+		r := newHistoryRepo(t, map[string]string{"data.dat": fork})
+		r.change("data.dat", baseLine)
+		r.git("switch", "feature")
+		r.change("data.dat", "feature line\n"+fork)
+		r.mergeKeeping()
+		root, base, head := r.checkout()
+		if err := os.WriteFile(filepath.Join(root, ".gitattributes"), []byte("*.dat -diff\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, blamed, err := recordedBaseDrop(t, root, base, head, nil)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("merge kept both sides: dropped = %v, err = %v", got, err)
+		}
+		if !slices.Contains(blamed, "data.dat") {
+			t.Fatalf("blamed %v, want data.dat read as text", blamed)
+		}
+	})
+	t.Run("the base marks the file binary, the checkout does not: whole-file rule", func(t *testing.T) {
+		r := newHistoryRepo(t, map[string]string{"data.dat": fork})
+		r.write(".gitattributes", "*.dat binary\n")
+		added := r.change("data.dat", baseLine)
+		r.mergeDropping()
+		root, base, head := r.checkout()
+		baseDropGit(t, root, "checkout", "--detach", r.git("rev-parse", "main~1"))
+		got, blamed, err := recordedBaseDrop(t, root, base, head, nil)
+		if err != nil || !slices.Equal(got, []string{added}) {
+			t.Fatalf("dropped = %v, err = %v, want [%s]", got, err, added)
+		}
+		// .gitattributes is text and keeps the text rule.
+		if slices.Contains(blamed, "data.dat") {
+			t.Fatalf("blamed %v, want no blame of data.dat", blamed)
+		}
+	})
+	t.Run("a commit's own diff reads that commit's attributes", func(t *testing.T) {
+		r := newHistoryRepo(t, map[string]string{"data.dat": fork})
+		r.write(".gitattributes", "*.dat binary\n")
+		r.change("data.dat", baseLine)
+		r.change("data.dat", fork)
+		// The merged commit no longer has the attribute.
+		r.git("rm", "-q", ".gitattributes")
+		r.commit("drop the attribute")
+		r.git("switch", "feature")
+		r.change("feature.txt", "feature work\n")
+		r.mergeKeeping()
+		root, base, head := r.checkout()
+		staleCheckout(r, root)
+		got, blamed, err := recordedBaseDrop(t, root, base, head, nil)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("dropped = %v, err = %v, want none", got, err)
+		}
+		if slices.Contains(blamed, "data.dat") {
+			t.Fatalf("blamed %v, want data.dat skipped", blamed)
+		}
+	})
+}
+
+// A commit two catch-up merges both brought in counts once towards the commit
+// limit. The base history is criss-crossed, so the newer merge brings in again
+// the long branch an older one already did.
+func TestBaseDropCountsASharedCommitOnce(t *testing.T) {
+	const shared = 600
+	src := filepath.Join(t.TempDir(), "source")
+	if err := os.MkdirAll(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	baseDropGit(t, src, "init", "-b", "main")
+	var stream strings.Builder
+	commit := func(ref string, at int, parents ...string) {
+		fmt.Fprintf(&stream, "commit refs/heads/%s\ncommitter test <test@example.com> %d +0000\ndata 1\nc\n", ref, 1000000000+at)
+		for i, parent := range parents {
+			verb := "merge"
+			if i == 0 {
+				// A branch's own tip is already the first parent.
+				if parent == ref {
+					continue
+				}
+				verb = "from"
 			}
-			reads++
-			return reads == nth
-		}}
+			fmt.Fprintf(&stream, "%s refs/heads/%s\n", verb, parent)
+		}
+	}
+	commit("root", 0)
+	commit("long", 1, "root")
+	for i := 2; i <= shared; i++ {
+		commit("long", i)
+	}
+	// short is newer than long's tip, so it is the fork point git picks for the
+	// last merge, which then brings long in again.
+	commit("short", shared+100, "root")
+	commit("main", shared+101, "long", "short")
+	commit("feature", 1, "root")
+	commit("feature", shared+102, "feature", "short")
+	commit("feature", shared+103, "feature", "long")
+	commit("feature", shared+104, "feature", "main")
+	load := exec.Command("git", "-C", src, "fast-import", "--quiet")
+	load.Stdin = strings.NewReader(stream.String())
+	if out, err := load.CombinedOutput(); err != nil {
+		t.Fatalf("fast-import: %v\n%s", err, out)
+	}
+	root, base, head := historyRepo{t: t, dir: src}.checkout()
+	got, _, err := recordedBaseDrop(t, root, base, head, nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("dropped = %v, err = %v", got, err)
 	}
 }
 
-// A failed read of a binary file's blob is an error, never a kept file: at the
-// second parent, the merge, the head and the current base.
+// The commit a drop names is the newest by ancestry, not by commit date.
+func TestBaseDropBinaryNamesNewestByAncestry(t *testing.T) {
+	r := newHistoryRepo(t, map[string]string{"asset.bin": binaryBody(0)})
+	commitAt := func(date string, args ...string) string {
+		t.Helper()
+		r.git("add", "-A")
+		cmd := exec.Command("git", append([]string{"-C", r.dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_COMMITTER_DATE="+date)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return r.git("rev-parse", "HEAD")
+	}
+	r.write("asset.bin", binaryBody(1))
+	older := commitAt("2027-01-01T03:00:00Z", "commit", "-m", "first change")
+	r.git("switch", "-c", "side")
+	commitAt("2027-01-01T04:00:00Z", "commit", "--allow-empty", "-m", "unrelated")
+	r.git("switch", "main")
+	r.write("asset.bin", binaryBody(2))
+	// A skewed clock dates the child before its parent.
+	newest := commitAt("2027-01-01T01:00:00Z", "commit", "-m", "second change")
+	commitAt("2027-01-01T05:00:00Z", "merge", "--no-ff", "side", "-m", "merge side")
+	r.mergeDropping()
+	root, base, head := r.checkout()
+	got, _, err := recordedBaseDrop(t, root, base, head, nil)
+	if err != nil || !slices.Equal(got, []string{newest}) {
+		t.Fatalf("dropped = %v, err = %v, want [%s] (its parent is %s)", got, err, newest, older)
+	}
+}
+
+// gitReadFailure fails the reads fails picks.
+func gitReadFailure(fails func(args []string) bool) func(*realGitRunner) integrations.Runner {
+	return func(r *realGitRunner) integrations.Runner {
+		return gitErrRunner{Runner: r, err: errors.New("unreadable object"), fails: fails}
+	}
+}
+
+// treeEntryRead picks the read of asset.bin's tree entry at revision.
+func treeEntryRead(revision string) func([]string) bool {
+	return func(args []string) bool {
+		return slices.Contains(args, "ls-tree") && slices.Contains(args, revision) && args[len(args)-1] == ":(literal)asset.bin"
+	}
+}
+
+// A failed read behind the whole-file rule is an error, never a kept file.
 func TestBaseDropBinaryReadFailureIsUnverified(t *testing.T) {
 	r := newHistoryRepo(t, map[string]string{"asset.bin": binaryBody(0)})
 	r.change("asset.bin", binaryBody(1))
+	second := r.git("rev-parse", "main")
+	first := r.git("rev-parse", "feature")
 	r.mergeDropping()
+	merge := r.git("rev-parse", "feature")
+	r.change("feature.txt", "feature work\n")
+	r.git("switch", "main")
+	r.change("asset.bin", binaryBody(2))
 	root, base, head := r.checkout()
-	for nth, side := range []string{"second parent", "merge", "head", "current base"} {
-		t.Run(side, func(t *testing.T) {
-			got, _, err := recordedBaseDrop(t, root, base, head, blobReadFailure("asset.bin", nth+1))
+	// copiesRead picks the read of the files revision adds to the second parent.
+	copiesRead := func(revision string) func([]string) bool {
+		return func(args []string) bool {
+			return slices.Contains(args, "--raw") && args[len(args)-1] == revision
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		fails func([]string) bool
+	}{
+		{"ancestry order", func(args []string) bool { return slices.Contains(args, "--topo-order") }},
+		{"second parent entry", treeEntryRead(second)},
+		{"merge entry", treeEntryRead(merge)},
+		{"first parent renames", func(args []string) bool { return slices.Contains(args, "--find-renames=10%") }},
+		{"first parent entry", treeEntryRead(first)},
+		{"head entry", treeEntryRead(head)},
+		{"head copies", copiesRead(head)},
+		{"current base entry", treeEntryRead(base)},
+		{"current base copies", copiesRead(base)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := recordedBaseDrop(t, root, base, head, gitReadFailure(tc.fails))
 			if err == nil || len(got) != 0 {
 				t.Fatalf("failed read: dropped = %v, err = %v, want an error", got, err)
 			}
@@ -367,7 +619,7 @@ func TestBaseDropBinaryReadFailureIsUnverified(t *testing.T) {
 	t.Run("gate", func(t *testing.T) {
 		s, g, _, _, repo := setup(t)
 		repo.Root = root
-		s.Runner = blobReadFailure("asset.bin", 1)(&realGitRunner{fakeRunner: *s.Runner.(*fakeRunner)})
+		s.Runner = gitReadFailure(treeEntryRead(second))(&realGitRunner{fakeRunner: *s.Runner.(*fakeRunner)})
 		g.pull.Base = github.Ref{Ref: "main", SHA: base}
 		g.pull.Head = github.Ref{Ref: "feature", SHA: head}
 		g.pull.Head.Repo.FullName = repo.Name
