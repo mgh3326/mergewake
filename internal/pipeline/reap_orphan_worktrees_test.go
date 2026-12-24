@@ -449,15 +449,27 @@ func TestOrphanWorktreeDiscoveryDoesNotSpendBudgetOnMarkerChecks(t *testing.T) {
 type slowOrphanListRunner struct {
 	integrations.Exec
 	calls int
+	cut   context.CancelCauseFunc // ends the stage when a listing is reached
 }
 
 func (r *slowOrphanListRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
 	if command == "git" && len(args) >= 4 && args[len(args)-3] == "worktree" && args[len(args)-2] == "list" {
 		r.calls++
-		<-ctx.Done()
+		r.cut(ErrReapRepoBudget)
 		return nil, ctx.Err()
 	}
 	return r.Exec.Run(ctx, command, args, input, dir)
+}
+
+// cutStage is a stage context a fake ends with the budget by calling cut, which
+// cancels it with ErrReapRepoBudget as the cause. Its passDeadline is already
+// past, so a cut is a stage cut and not the end of a share.
+func cutStage(t *testing.T) (context.Context, context.CancelCauseFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(nil) })
+	ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(time.Hour), passDeadline: time.Now().Add(-time.Second)})
+	return ctx, cancel
 }
 
 func TestOrphanWorktreeInspectsBeforeSlowLaterHostListing(t *testing.T) {
@@ -469,11 +481,10 @@ func TestOrphanWorktreeInspectsBeforeSlowLaterHostListing(t *testing.T) {
 	slow := &slowOrphanListRunner{}
 	b.hs.exec.Runner = slow
 	for pass := 0; pass < 2; pass++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(150 * time.Millisecond), passDeadline: time.Now().Add(150 * time.Millisecond)})
+		ctx, cut := cutStage(t)
+		slow.cut = cut
 		var rows []reapReceipt
 		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, false, func(r reapReceipt) { rows = append(rows, r) })
-		cancel()
 		if slow.calls != pass+1 || len(rows) != 1 || rows[0].Host != "a" {
 			t.Fatalf("pass %d: later listing calls=%d, inspected rows=%+v", pass+1, slow.calls, rows)
 		}
@@ -490,11 +501,10 @@ func TestOrphanWorktreeDiscoveryRotatesPastSlowFirstHost(t *testing.T) {
 	a.hs.exec.Runner = slow
 	var laterHostInspected bool
 	for pass := 0; pass < 2; pass++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(150 * time.Millisecond), passDeadline: time.Now().Add(150 * time.Millisecond)})
+		ctx, cut := cutStage(t)
+		slow.cut = cut
 		var rows []reapReceipt
 		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
-		cancel()
 		if pass == 0 && len(rows) != 0 {
 			t.Fatalf("pass one unexpectedly inspected rows: %+v", rows)
 		}

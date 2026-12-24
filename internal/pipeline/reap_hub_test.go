@@ -421,6 +421,14 @@ func hubOrigin(t *testing.T, hub *fakeReapHub) string {
 type memHub struct{ handler http.Handler }
 
 func (m memHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A request already cut never reaches the handler, as net/http does not start
+	// a request whose context has ended.
+	if req.Context().Err() != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, context.Cause(req.Context())
+	}
 	rec := httptest.NewRecorder()
 	served := make(chan struct{})
 	go func() {
@@ -458,6 +466,73 @@ func TestMemHubCutReturnsContextCause(t *testing.T) {
 			t.Fatalf("a cut request failed with %v, want the context cause %v", err, cause)
 		}
 	})
+}
+
+// A request whose context has already ended never reaches the handler, so a
+// hub cut before the call does not run a command on the node.
+func TestMemHubDoesNotCallHandlerForDoneContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var called bool
+		h := memHub{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })}
+		cause := errors.New("budget spent")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, memHubOrigin+"/v1/nodes/node-a/command", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.RoundTrip(req); !errors.Is(err, cause) {
+			t.Fatalf("a cut request failed with %v, want the context cause %v", err, cause)
+		}
+		synctest.Wait()
+		if called {
+			t.Fatal("the handler ran for a request whose context had already ended")
+		}
+	})
+}
+
+// A hub command whose handler hangs is cut by the budget's cancel, which carries
+// ErrReapRepoBudget as its cause. The socket and the in-process transport both
+// return an error that matches it, and the cut ends by cancel, not by a deadline.
+func TestHubCutByBudgetMatchesOnBothTransports(t *testing.T) {
+	check := func(t *testing.T) {
+		// The handler reads the body first, as a hub node does, so the server sees
+		// the client's cut and ends the request's context.
+		hang := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		})
+		origin, client := hubTransport(t, hang)
+		hub := &reap.Hub{URL: origin, HTTP: client, Client: "svc-mergewake", Token: "svc-token"}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		t.Cleanup(func() { cancel(nil) })
+		time.AfterFunc(50*time.Millisecond, func() { cancel(ErrReapRepoBudget) })
+		var out any
+		err := hub.Command(ctx, "node-a", "worktree.list", map[string]any{}, &out)
+		if !errors.Is(err, ErrReapRepoBudget) {
+			t.Fatalf("a cut hub command failed with %v, want ErrReapRepoBudget", err)
+		}
+	}
+	t.Run("socket", func(t *testing.T) { check(t) })
+	t.Run("in process", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			check(t)
+		})
+	})
+}
+
+// hubTransport serves handler as a test's hub: on a socket, or in process through
+// memHub when the test runs in a synctest bubble (useInProcessHub). It returns the
+// origin the hub client calls and the client itself.
+func hubTransport(t *testing.T, handler http.Handler) (string, *http.Client) {
+	t.Helper()
+	if inProcessHub {
+		return memHubOrigin, &http.Client{Transport: memHub{handler: handler}}
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server.URL, server.Client()
 }
 
 func newFakeReapHub() *fakeReapHub {

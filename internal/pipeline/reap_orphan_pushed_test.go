@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -28,6 +29,8 @@ type orphanPushedGH struct {
 	asked []string
 	// wait makes a read last until the budget ends; late answers it anyway.
 	wait, late bool
+	// cut, when set, ends the stage with the budget as the wait begins.
+	cut context.CancelCauseFunc
 }
 
 func (g *orphanPushedGH) PRsForCommit(ctx context.Context, repo, sha string) ([]github.Pull, error) {
@@ -35,6 +38,9 @@ func (g *orphanPushedGH) PRsForCommit(ctx context.Context, repo, sha string) ([]
 	defer g.mu.Unlock()
 	g.asked = append(g.asked, repo+" "+sha)
 	if g.wait {
+		if g.cut != nil {
+			g.cut(ErrReapRepoBudget)
+		}
 		<-ctx.Done()
 		if !g.late {
 			return nil, ctx.Err()
@@ -207,61 +213,67 @@ func TestOrphanWorktreeHubPushedCheckUnread(t *testing.T) {
 }
 
 func TestOrphanWorktreeHubPushedCheckBudgetCut(t *testing.T) {
-	// late: the read still answers after the budget ended.
-	for _, late := range []bool{false, true} {
-		n := detachedOrphanHubNode()
-		n.list = append(n.list, map[string]any{"path": "/work/later", "branch": "feat/y"})
-		f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": n})
-		f.s.Config.Reap.OrphanWorktrees.PerHost = 1
-		gh := mergedOrphanGH()
-		gh.wait, gh.late = true, late
-		f.s.GH = gh
-		prior := orphanWorktreeCursor{Hosts: map[string]string{"a": "/work/aaa"}}
-		if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		// late: the read still answers after the budget ended.
+		for _, late := range []bool{false, true} {
+			n := detachedOrphanHubNode()
+			n.list = append(n.list, map[string]any{"path": "/work/later", "branch": "feat/y"})
+			f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": n})
+			f.s.Config.Reap.OrphanWorktrees.PerHost = 1
+			gh := mergedOrphanGH()
+			gh.wait, gh.late = true, late
+			f.s.GH = gh
+			prior := orphanWorktreeCursor{Hosts: map[string]string{"a": "/work/aaa"}}
+			if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+				t.Fatal(err)
+			}
+			rows, errs := f.sweep(orphanShare(t, time.Second), false, true)
+			if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+				t.Fatalf("late=%v rows=%+v errors=%v, want only a budget cut", late, rows, errs)
+			}
+			cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+			if err != nil || cursor.Hosts["a"] != prior.Hosts["a"] || cursor.NextHost != "a" {
+				t.Fatalf("late=%v cursor=%+v err=%v, want the candidate still ahead", late, cursor, err)
+			}
+			gh.wait = false
+			rows, errs = f.sweep(context.Background(), false, true)
+			if len(errs) != 0 || len(rows) != 1 || rows[0].Worktree != orphanHubPath || rows[0].Result != "would-remove" {
+				t.Fatalf("late=%v rows=%+v errors=%v, want the candidate first", late, rows, errs)
+			}
 		}
-		rows, errs := f.sweep(orphanShare(t, time.Second), false, true)
-		if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
-			t.Fatalf("late=%v rows=%+v errors=%v, want only a budget cut", late, rows, errs)
-		}
-		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
-		if err != nil || cursor.Hosts["a"] != prior.Hosts["a"] || cursor.NextHost != "a" {
-			t.Fatalf("late=%v cursor=%+v err=%v, want the candidate still ahead", late, cursor, err)
-		}
-		gh.wait = false
-		rows, errs = f.sweep(context.Background(), false, true)
-		if len(errs) != 0 || len(rows) != 1 || rows[0].Worktree != orphanHubPath || rows[0].Result != "would-remove" {
-			t.Fatalf("late=%v rows=%+v errors=%v, want the candidate first", late, rows, errs)
-		}
-	}
+	})
 }
 
 func TestOrphanWorktreeHubPushedCutRotatesHosts(t *testing.T) {
-	nodes := map[string]*orphanHubNode{
-		"a": detachedOrphanHubNode(),
-		"b": cleanOrphanHubNode(orphanHubRoot),
-		"c": cleanOrphanHubNode(orphanHubRoot),
-	}
-	f := newOrphanHubFixture(t, nodes)
-	gh := mergedOrphanGH()
-	gh.wait = true
-	f.s.GH = gh
-	for pass := 1; pass <= 4; pass++ {
-		rows, errs := f.sweep(orphanShare(t, 300*time.Millisecond), false, true)
-		if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
-			t.Fatalf("pass %d: errors=%v, want pushed-check budget cut", pass, errs)
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		nodes := map[string]*orphanHubNode{
+			"a": detachedOrphanHubNode(),
+			"b": cleanOrphanHubNode(orphanHubRoot),
+			"c": cleanOrphanHubNode(orphanHubRoot),
 		}
-		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
-		if err != nil || cursor.Hosts["a"] != "" {
-			t.Fatalf("pass %d: cursor=%+v err=%v, want a's candidate unchanged", pass, cursor, err)
+		f := newOrphanHubFixture(t, nodes)
+		gh := mergedOrphanGH()
+		gh.wait = true
+		f.s.GH = gh
+		for pass := 1; pass <= 4; pass++ {
+			rows, errs := f.sweep(orphanShare(t, 300*time.Millisecond), false, true)
+			if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+				t.Fatalf("pass %d: errors=%v, want pushed-check budget cut", pass, errs)
+			}
+			cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+			if err != nil || cursor.Hosts["a"] != "" {
+				t.Fatalf("pass %d: cursor=%+v err=%v, want a's candidate unchanged", pass, cursor, err)
+			}
+			if pass == 1 && cursor.NextHost != "b" {
+				t.Fatalf("pass %d: next host = %q, want b after a started this pass", pass, cursor.NextHost)
+			}
+			if pass == 2 && (len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "c") {
+				t.Fatalf("pass %d: rows=%+v, want rows for b and c before a is cut", pass, rows)
+			}
 		}
-		if pass == 1 && cursor.NextHost != "b" {
-			t.Fatalf("pass %d: next host = %q, want b after a started this pass", pass, cursor.NextHost)
-		}
-		if pass == 2 && (len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "c") {
-			t.Fatalf("pass %d: rows=%+v, want rows for b and c before a is cut", pass, rows)
-		}
-	}
+	})
 }
 
 // orphanShare is a stage context whose budget share ends after d.
@@ -405,7 +417,9 @@ func TestOrphanWorktreeLocalPushedCheckBudgetCut(t *testing.T) {
 		errs = f.s.reapOrphanWorktrees(ctx, repo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
 		return rows, errs
 	}
-	rows, errs := sweep(orphanShare(t, 3*time.Second))
+	ctx, cut := cutStage(t)
+	gh.cut = cut
+	rows, errs := sweep(ctx)
 	if len(rows) != 1 || filepath.Base(rows[0].Worktree) != "candidate" || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
 		t.Fatalf("rows=%+v errors=%v, want the first candidate and a budget cut", rows, errs)
 	}

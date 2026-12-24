@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -70,7 +70,7 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 		Reap: config.Reap{Act: true, Regenerable: []string{"cache/"}, OrphanWorktrees: config.OrphanWorktrees{Enabled: true, Act: true}},
 	}
 	f := &orphanHubFixture{s: &Service{Config: cfg, Out: &bytes.Buffer{}, Now: func() time.Time { return orphanHubNow }}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		record := func(call string) {
 			f.mu.Lock()
@@ -114,8 +114,11 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 			if !reflect.DeepEqual(cmd.Args, want) {
 				t.Errorf("inspect args = %v, want %v", cmd.Args, want)
 			}
-			if n.beforeInspect != nil {
-				n.beforeInspect(r)
+			f.mu.Lock()
+			before := n.beforeInspect
+			f.mu.Unlock()
+			if before != nil {
+				before(r)
 				if r.Context().Err() != nil {
 					return
 				}
@@ -133,12 +136,12 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 			t.Errorf("unexpected hub operation %s", cmd.Op)
 			w.WriteHeader(http.StatusBadRequest)
 		}
-	}))
-	t.Cleanup(server.Close)
+	})
+	origin, client := hubTransport(t, handler)
 	for name, n := range nodes {
 		host := reap.Host{Name: name, WorkRoot: n.root}
 		f.s.Config.Hosts = append(f.s.Config.Hosts, host)
-		hub := &reap.Hub{URL: server.URL, HTTP: server.Client()}
+		hub := &reap.Hub{URL: origin, HTTP: client}
 		f.hosts = append(f.hosts, &reapHost{host: host, viaHub: true, trees: map[string]*reap.Worktree{},
 			ops: timedHubOps{Ops: reap.HubHost{Hub: hub, Machine: name}}})
 	}
@@ -293,87 +296,98 @@ func TestOrphanWorktreeHubInspectErrorContinuesAtNextHost(t *testing.T) {
 }
 
 func TestOrphanWorktreeHubInspectShareCutRetriesCandidate(t *testing.T) {
-	n := cleanOrphanHubNode(orphanHubRoot)
-	var first sync.Once
-	n.beforeInspect = func(r *http.Request) {
-		first.Do(func() { <-r.Context().Done() })
-	}
-	n.list = append(n.list, map[string]any{"path": "/work/later", "branch": "feat/y"})
-	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": n, "b": cleanOrphanHubNode(orphanHubRoot)})
-	f.s.Config.Reap.OrphanWorktrees.PerHost = 1
-	prior := orphanWorktreeCursor{Hosts: map[string]string{"a": "/work/aaa"}}
-	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
-		t.Fatal(err)
-	}
-	passDeadline := time.Now().Add(30 * time.Second)
-	parent := context.WithValue(context.Background(), reapBudgetKey{}, reapBudget{deadline: passDeadline, passDeadline: passDeadline})
-	ctx, cancel := reapStageUntil(parent, time.Now().Add(time.Second))
-	defer cancel()
-	rows, errs := f.sweep(ctx, false, true)
-	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
-		t.Fatalf("rows=%+v errors=%v, want only a budget cut", rows, errs)
-	}
-	cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
-	if err != nil || cursor.Hosts["a"] != prior.Hosts["a"] {
-		t.Fatalf("cursor=%+v err=%v, want last completed path unchanged", cursor, err)
-	}
-	f.assertCalls(t, "a worktree.list", "a worktree.inspect")
-	rows, errs = f.sweep(context.Background(), false, true)
-	if len(errs) != 0 || len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "a" || rows[1].Worktree != orphanHubPath || rows[1].Result != "would-remove" {
-		t.Fatalf("rows=%+v errors=%v, want b first and the cut candidate retried on a", rows, errs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		n := cleanOrphanHubNode(orphanHubRoot)
+		var first sync.Once
+		n.beforeInspect = func(r *http.Request) {
+			first.Do(func() { <-r.Context().Done() })
+		}
+		n.list = append(n.list, map[string]any{"path": "/work/later", "branch": "feat/y"})
+		f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": n, "b": cleanOrphanHubNode(orphanHubRoot)})
+		f.s.Config.Reap.OrphanWorktrees.PerHost = 1
+		prior := orphanWorktreeCursor{Hosts: map[string]string{"a": "/work/aaa"}}
+		if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+			t.Fatal(err)
+		}
+		passDeadline := time.Now().Add(30 * time.Second)
+		parent := context.WithValue(context.Background(), reapBudgetKey{}, reapBudget{deadline: passDeadline, passDeadline: passDeadline})
+		ctx, cancel := reapStageUntil(parent, time.Now().Add(time.Second))
+		defer cancel()
+		rows, errs := f.sweep(ctx, false, true)
+		if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+			t.Fatalf("rows=%+v errors=%v, want only a budget cut", rows, errs)
+		}
+		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+		if err != nil || cursor.Hosts["a"] != prior.Hosts["a"] {
+			t.Fatalf("cursor=%+v err=%v, want last completed path unchanged", cursor, err)
+		}
+		f.assertCalls(t, "a worktree.list", "a worktree.inspect")
+		rows, errs = f.sweep(context.Background(), false, true)
+		if len(errs) != 0 || len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "a" || rows[1].Worktree != orphanHubPath || rows[1].Result != "would-remove" {
+			t.Fatalf("rows=%+v errors=%v, want b first and the cut candidate retried on a", rows, errs)
+		}
+	})
 }
 
 func TestOrphanWorktreeHubInspectCutRotatesHosts(t *testing.T) {
-	nodes := map[string]*orphanHubNode{}
-	for _, name := range []string{"a", "b", "c"} {
-		nodes[name] = cleanOrphanHubNode(orphanHubRoot)
-	}
-	nodes["a"].beforeInspect = func(r *http.Request) { <-r.Context().Done() }
-	f := newOrphanHubFixture(t, nodes)
-	for pass := 1; pass <= 4; pass++ {
-		ctx := orphanShare(t, 300*time.Millisecond)
-		rows, errs := f.sweep(ctx, false, true)
-		if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
-			t.Fatalf("pass %d: errors=%v, want inspection budget cut", pass, errs)
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		nodes := map[string]*orphanHubNode{}
+		for _, name := range []string{"a", "b", "c"} {
+			nodes[name] = cleanOrphanHubNode(orphanHubRoot)
 		}
-		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
-		if err != nil || cursor.Hosts["a"] != "" {
-			t.Fatalf("pass %d: cursor=%+v err=%v, want a's candidate unchanged", pass, cursor, err)
+		nodes["a"].beforeInspect = func(r *http.Request) { <-r.Context().Done() }
+		f := newOrphanHubFixture(t, nodes)
+		for pass := 1; pass <= 4; pass++ {
+			ctx := orphanShare(t, 300*time.Millisecond)
+			rows, errs := f.sweep(ctx, false, true)
+			if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+				t.Fatalf("pass %d: errors=%v, want inspection budget cut", pass, errs)
+			}
+			cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+			if err != nil || cursor.Hosts["a"] != "" {
+				t.Fatalf("pass %d: cursor=%+v err=%v, want a's candidate unchanged", pass, cursor, err)
+			}
+			if pass == 1 && cursor.NextHost != "b" {
+				t.Fatalf("pass %d: next host = %q, want b after a started this pass", pass, cursor.NextHost)
+			}
+			if pass == 2 && (len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "c") {
+				t.Fatalf("pass %d: rows=%+v, want rows for b and c before a is cut", pass, rows)
+			}
 		}
-		if pass == 1 && cursor.NextHost != "b" {
-			t.Fatalf("pass %d: next host = %q, want b after a started this pass", pass, cursor.NextHost)
-		}
-		if pass == 2 && (len(rows) != 2 || rows[0].Host != "b" || rows[1].Host != "c") {
-			t.Fatalf("pass %d: rows=%+v, want rows for b and c before a is cut", pass, rows)
-		}
-	}
+	})
 }
 
 func TestOrphanWorktreeHubCutAfterEarlierHostStartsAtCutHost(t *testing.T) {
-	nodes := map[string]*orphanHubNode{
-		"a": cleanOrphanHubNode(orphanHubRoot),
-		"b": cleanOrphanHubNode(orphanHubRoot),
-		"c": cleanOrphanHubNode(orphanHubRoot),
-	}
-	nodes["b"].beforeInspect = func(r *http.Request) { <-r.Context().Done() }
-	f := newOrphanHubFixture(t, nodes)
-	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, orphanWorktreeCursor{NextHost: "a"}); err != nil {
-		t.Fatal(err)
-	}
-	rows, errs := f.sweep(orphanShare(t, 300*time.Millisecond), false, true)
-	if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) || len(rows) != 1 || rows[0].Host != "a" {
-		t.Fatalf("first pass: rows=%+v errors=%v, want a row then b cut", rows, errs)
-	}
-	cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
-	if err != nil || cursor.NextHost != "b" {
-		t.Fatalf("cursor=%+v err=%v, want b after b was cut", cursor, err)
-	}
-	nodes["b"].beforeInspect = nil
-	rows, errs = f.sweep(context.Background(), false, true)
-	if len(errs) != 0 || len(rows) != 3 || rows[0].Host != "b" || rows[1].Host != "c" || rows[2].Host != "a" {
-		t.Fatalf("second pass: rows=%+v errors=%v, want b's cut candidate first", rows, errs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		nodes := map[string]*orphanHubNode{
+			"a": cleanOrphanHubNode(orphanHubRoot),
+			"b": cleanOrphanHubNode(orphanHubRoot),
+			"c": cleanOrphanHubNode(orphanHubRoot),
+		}
+		nodes["b"].beforeInspect = func(r *http.Request) { <-r.Context().Done() }
+		f := newOrphanHubFixture(t, nodes)
+		if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, orphanWorktreeCursor{NextHost: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		rows, errs := f.sweep(orphanShare(t, 300*time.Millisecond), false, true)
+		if len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) || len(rows) != 1 || rows[0].Host != "a" {
+			t.Fatalf("first pass: rows=%+v errors=%v, want a row then b cut", rows, errs)
+		}
+		cursor, err := f.s.orphanWorktreeCursor(testRepo.Name)
+		if err != nil || cursor.NextHost != "b" {
+			t.Fatalf("cursor=%+v err=%v, want b after b was cut", cursor, err)
+		}
+		f.mu.Lock()
+		nodes["b"].beforeInspect = nil
+		f.mu.Unlock()
+		rows, errs = f.sweep(context.Background(), false, true)
+		if len(errs) != 0 || len(rows) != 3 || rows[0].Host != "b" || rows[1].Host != "c" || rows[2].Host != "a" {
+			t.Fatalf("second pass: rows=%+v errors=%v, want b's cut candidate first", rows, errs)
+		}
+	})
 }
 
 // A work root that is a symlink to a directory with another name.
