@@ -290,7 +290,7 @@ func TestBaseDropStallRoutesToOwnerInsteadOfAuthorPane(t *testing.T) {
 	run := authorHost(aPane{"w1:p1", "w-9", "/wt/a", "feature", projectOrigin})
 	s.Runner = run
 	pr := s.GH.(*fakeGH).pull
-	_, _, sent, err := s.baseDropStalled(context.Background(), r, pr, "fetch unavailable", s.now().Add(-reviewStallAfter-time.Minute))
+	_, _, sent, err := s.baseDropStalled(context.Background(), r, pr, "fetch", "fetch unavailable", s.now().Add(-reviewStallAfter-time.Minute))
 	if err != nil || !sent {
 		t.Fatalf("owner alert sent=%t err=%v", sent, err)
 	}

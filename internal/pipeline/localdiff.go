@@ -675,6 +675,20 @@ func unverifiedBaseDrop(reasons []string) string {
 	return ""
 }
 
+// baseDropWayOut is the way out of a base-drop cause that does not clear by
+// itself on an unchanged head; ok is false for every other cause. Those may
+// clear (a failed fetch does), so their notice waits reviewStallAfter. A new
+// cause waits too unless it is listed here.
+func baseDropWayOut(cause, branch string) (way string, ok bool) {
+	switch cause {
+	case "history_limit", "blame_limit":
+		return "put the PR's change on a fresh branch from origin/" + branch + " as a new PR", true
+	case "shallow":
+		return "the checkout mergewake reads must be unshallowed", true
+	}
+	return "", false
+}
+
 func baseDropCacheKey(kind, base, head string) string { return kind + "\x00" + base + "\x00" + head }
 
 func (s *Service) cacheBaseDrop(inputKey string, result baseDropResult) {

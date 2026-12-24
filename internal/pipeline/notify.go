@@ -192,7 +192,8 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		reasons = slices.DeleteFunc(slices.Clone(reasons), func(reason string) bool { return reason == "conflict" })
 		if waiting {
 			if unverifiedBaseDrop(v.Reasons) != "" {
-				lane, via, sent, e := s.baseDropStalled(ctx, r, pr, v.BaseDropError, baseDropSince)
+				cause := strings.TrimPrefix(unverifiedBaseDrop(v.Reasons), baseDropUnverifiedPrefix)
+				lane, via, sent, e := s.baseDropStalled(ctx, r, pr, cause, v.BaseDropError, baseDropSince)
 				if e != nil {
 					if !errors.Is(e, errNotifyDelivery) {
 						return e
