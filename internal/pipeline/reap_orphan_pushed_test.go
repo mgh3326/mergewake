@@ -29,8 +29,6 @@ type orphanPushedGH struct {
 	asked []string
 	// wait makes a read last until the budget ends; late answers it anyway.
 	wait, late bool
-	// cut, when set, ends the stage with the budget as the wait begins.
-	cut context.CancelCauseFunc
 }
 
 func (g *orphanPushedGH) PRsForCommit(ctx context.Context, repo, sha string) ([]github.Pull, error) {
@@ -38,9 +36,6 @@ func (g *orphanPushedGH) PRsForCommit(ctx context.Context, repo, sha string) ([]
 	defer g.mu.Unlock()
 	g.asked = append(g.asked, repo+" "+sha)
 	if g.wait {
-		if g.cut != nil {
-			g.cut(ErrReapRepoBudget)
-		}
 		<-ctx.Done()
 		if !g.late {
 			return nil, ctx.Err()
@@ -417,9 +412,7 @@ func TestOrphanWorktreeLocalPushedCheckBudgetCut(t *testing.T) {
 		errs = f.s.reapOrphanWorktrees(ctx, repo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
 		return rows, errs
 	}
-	ctx, cut := cutStage(t)
-	gh.cut = cut
-	rows, errs := sweep(ctx)
+	rows, errs := sweep(orphanShare(t, 3*time.Second))
 	if len(rows) != 1 || filepath.Base(rows[0].Worktree) != "candidate" || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
 		t.Fatalf("rows=%+v errors=%v, want the first candidate and a budget cut", rows, errs)
 	}
