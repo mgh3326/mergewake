@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -415,7 +416,8 @@ func hubOrigin(t *testing.T, hub *fakeReapHub) string {
 
 // memHub is a fake hub's handler as an http.RoundTripper. The handler runs on
 // its own goroutine; when the request's context ends first, RoundTrip returns
-// that context's error, as a socket read cut by the client's budget does.
+// that context's cause (context.Cause), as net/http does for a socket read cut
+// by the client: a budget cut then matches ErrReapRepoBudget, as in production.
 type memHub struct{ handler http.Handler }
 
 func (m memHub) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -431,11 +433,31 @@ func (m memHub) RoundTrip(req *http.Request) (*http.Response, error) {
 	select {
 	case <-served:
 	case <-req.Context().Done():
-		return nil, req.Context().Err()
+		return nil, context.Cause(req.Context())
 	}
 	res := rec.Result()
 	res.Request = req
 	return res, nil
+}
+
+// A request cut by its context's cause fails with that cause, as a socket read
+// cut by the client does, so a budget cut matches ErrReapRepoBudget.
+func TestMemHubCutReturnsContextCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hold := make(chan struct{})
+		defer close(hold)
+		h := memHub{handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hold })}
+		cause := errors.New("budget spent")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, memHubOrigin+"/v1/nodes/node-a/command", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancel(cause)
+		if _, err := h.RoundTrip(req); !errors.Is(err, cause) {
+			t.Fatalf("a cut request failed with %v, want the context cause %v", err, cause)
+		}
+	})
 }
 
 func newFakeReapHub() *fakeReapHub {
