@@ -249,44 +249,53 @@ func TestWorkerShareFailedListingKeepsCursor(t *testing.T) {
 // The PR inventories are read only once a host has a candidate, and once.
 func TestWorkerShareInventoriesReadOncePerPass(t *testing.T) {
 	t.Run("no candidate", func(t *testing.T) {
-		f := newShareFix(t)
-		if _, errs := f.stage(t, 5*time.Second); len(errs) != 0 {
-			t.Fatal(errs)
-		}
-		if f.gh.closedCalls != 0 || f.gh.openCalls != 0 {
-			t.Fatalf("closed reads %d, open reads %d, want none", f.gh.closedCalls, f.gh.openCalls)
-		}
-		for host := range shareHosts {
-			if f.summary(t, host) == nil {
-				t.Fatalf("no summary for %s: %s", host, f.out)
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			f := newShareFix(t)
+			if _, errs := f.stage(t, 5*time.Second); len(errs) != 0 {
+				t.Fatal(errs)
 			}
-		}
+			if f.gh.closedCalls != 0 || f.gh.openCalls != 0 {
+				t.Fatalf("closed reads %d, open reads %d, want none", f.gh.closedCalls, f.gh.openCalls)
+			}
+			for host := range shareHosts {
+				if f.summary(t, host) == nil {
+					t.Fatalf("no summary for %s: %s", host, f.out)
+				}
+			}
+		})
 	})
 	t.Run("candidates on two hosts", func(t *testing.T) {
-		f := newShareFix(t)
-		f.add("node", "a1", "claimed")
-		f.add("second", "b1", "claimed")
-		rows, errs := f.stage(t, 5*time.Second)
-		if len(errs) != 0 || len(rows) != 2 {
-			t.Fatalf("rows %v, errors %v", rows, errs)
-		}
-		if f.gh.closedCalls != 1 || f.gh.openCalls != 1 {
-			t.Fatalf("closed reads %d, open reads %d, want one of each", f.gh.closedCalls, f.gh.openCalls)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			f := newShareFix(t)
+			f.add("node", "a1", "claimed")
+			f.add("second", "b1", "claimed")
+			rows, errs := f.stage(t, 5*time.Second)
+			if len(errs) != 0 || len(rows) != 2 {
+				t.Fatalf("rows %v, errors %v", rows, errs)
+			}
+			if f.gh.closedCalls != 1 || f.gh.openCalls != 1 {
+				t.Fatalf("closed reads %d, open reads %d, want one of each", f.gh.closedCalls, f.gh.openCalls)
+			}
+		})
 	})
 	t.Run("failed read judges nothing", func(t *testing.T) {
-		f := newShareFix(t)
-		f.add("node", "a1", "claimed")
-		f.add("second", "b1", "claimed")
-		f.gh.closedErr = map[string]error{testRepo.Name: errors.New("listing down")}
-		f.writeCursor(t, `{"hosts":{"node":"/work/a1.wt","second":"/b/b1.wt"}}`)
-		rows, errs := f.stage(t, 5*time.Second)
-		if len(errs) != 1 || len(rows) != 0 || f.gh.closedCalls != 1 {
-			t.Fatalf("rows %v, errors %v, closed reads %d", rows, errs, f.gh.closedCalls)
-		}
-		if got := f.cursorEntries(t); len(got) != 2 {
-			t.Fatalf("cursor %v, want both entries kept", got)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			f := newShareFix(t)
+			f.add("node", "a1", "claimed")
+			f.add("second", "b1", "claimed")
+			f.gh.closedErr = map[string]error{testRepo.Name: errors.New("listing down")}
+			f.writeCursor(t, `{"hosts":{"node":"/work/a1.wt","second":"/b/b1.wt"}}`)
+			rows, errs := f.stage(t, 5*time.Second)
+			if len(errs) != 1 || len(rows) != 0 || f.gh.closedCalls != 1 {
+				t.Fatalf("rows %v, errors %v, closed reads %d", rows, errs, f.gh.closedCalls)
+			}
+			if got := f.cursorEntries(t); len(got) != 2 {
+				t.Fatalf("cursor %v, want both entries kept", got)
+			}
+		})
 	})
 }
 
@@ -334,42 +343,51 @@ func TestWorkerShareDividesTheStage(t *testing.T) {
 		return p, start, stage
 	}
 	t.Run("with a deadline", func(t *testing.T) {
-		const budget, slow = 4 * time.Second, 80 * time.Millisecond
-		p, start, stage := probe(t, budget, slow)
-		if !p.inventory.Equal(stage) {
-			t.Fatalf("inventory deadline %s, want the stage's %s", p.inventory.Sub(start), budget)
-		}
-		if got := p.job["a1"].Sub(start); got < budget/2+slow || got >= budget/2+slow+500*time.Millisecond {
-			t.Fatalf("first host deadline %s after the start, want half the stage plus the inventory read", got)
-		}
-		if got := stage.Sub(p.job["b1"]); got < 0 || got > 500*time.Millisecond {
-			t.Fatalf("last host ends %s before the stage, want the whole time left", got)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			const budget, slow = 4 * time.Second, 80 * time.Millisecond
+			p, start, stage := probe(t, budget, slow)
+			if !p.inventory.Equal(stage) {
+				t.Fatalf("inventory deadline %s, want the stage's %s", p.inventory.Sub(start), budget)
+			}
+			if got := p.job["a1"].Sub(start); got < budget/2+slow || got >= budget/2+slow+500*time.Millisecond {
+				t.Fatalf("first host deadline %s after the start, want half the stage plus the inventory read", got)
+			}
+			if got := stage.Sub(p.job["b1"]); got < 0 || got > 500*time.Millisecond {
+				t.Fatalf("last host ends %s before the stage, want the whole time left", got)
+			}
+		})
 	})
 	t.Run("a skipped host takes no share", func(t *testing.T) {
-		f := newShareFix(t)
-		f.add("node", "a1", "claimed")
-		p := &deadlineProbe{jobSink: f.sink, workerGH: f.gh, job: map[string]time.Time{}, bounded: map[string]bool{}}
-		f.s.Sink, f.s.GH = p, p
-		hub, err := f.s.reapHub()
-		if err != nil {
-			t.Fatal(err)
-		}
-		listed, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[0])
-		skipped, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[1])
-		skipped.failed = true
-		ctx := budgetCtx(t, 4*time.Second)
-		stage, _ := ctx.Deadline()
-		f.s.reapWorkerWorktrees(ctx, testRepo, []*reapHost{listed, skipped}, newPassJobRecords(p), true, true, func(reapReceipt) {})
-		if got := stage.Sub(p.job["a1"]); got < 0 || got > 500*time.Millisecond {
-			t.Fatalf("the only listed host ends %s before the stage, want the whole time left", got)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			f := newShareFix(t)
+			f.add("node", "a1", "claimed")
+			p := &deadlineProbe{jobSink: f.sink, workerGH: f.gh, job: map[string]time.Time{}, bounded: map[string]bool{}}
+			f.s.Sink, f.s.GH = p, p
+			hub, err := f.s.reapHub()
+			if err != nil {
+				t.Fatal(err)
+			}
+			listed, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[0])
+			skipped, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[1])
+			skipped.failed = true
+			ctx := budgetCtx(t, 4*time.Second)
+			stage, _ := ctx.Deadline()
+			f.s.reapWorkerWorktrees(ctx, testRepo, []*reapHost{listed, skipped}, newPassJobRecords(p), true, true, func(reapReceipt) {})
+			if got := stage.Sub(p.job["a1"]); got < 0 || got > 500*time.Millisecond {
+				t.Fatalf("the only listed host ends %s before the stage, want the whole time left", got)
+			}
+		})
 	})
 	t.Run("without one", func(t *testing.T) {
-		p, _, _ := probe(t, 0, 0)
-		if p.bounded["a1"] || p.bounded["b1"] {
-			t.Fatalf("a stage with no deadline bounded a host: %v", p.job)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			p, _, _ := probe(t, 0, 0)
+			if p.bounded["a1"] || p.bounded["b1"] {
+				t.Fatalf("a stage with no deadline bounded a host: %v", p.job)
+			}
+		})
 	})
 }
 
@@ -417,51 +435,60 @@ func stallFix(t *testing.T) (*shareFix, *stallJobs) {
 
 // Two hosts cut while judging each resume at their own candidate.
 func TestWorkerShareCursorIsPerHost(t *testing.T) {
-	f, jobs := stallFix(t)
-	for i, want := range []struct {
-		read   []string
-		cursor map[string]string
-	}{
-		{[]string{"a1", "a2", "b1", "b2"}, map[string]string{"node": "/work/a3.wt", "second": "/b/b3.wt"}},
-		{[]string{"a3", "a4", "b3", "b4"}, map[string]string{"node": "/work/a1.wt", "second": "/b/b1.wt"}},
-	} {
-		_, errs := f.stage(t, 600*time.Millisecond)
-		if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, jobs := stallFix(t)
+		for i, want := range []struct {
+			read   []string
+			cursor map[string]string
+		}{
+			{[]string{"a1", "a2", "b1", "b2"}, map[string]string{"node": "/work/a3.wt", "second": "/b/b3.wt"}},
+			{[]string{"a3", "a4", "b3", "b4"}, map[string]string{"node": "/work/a1.wt", "second": "/b/b1.wt"}},
+		} {
+			_, errs := f.stage(t, 600*time.Millisecond)
+			if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
+				t.Fatal(err)
+			}
+			if got := jobs.pass(); !slices.Equal(got, want.read) {
+				t.Fatalf("pass %d read %v, want %v", i+1, got, want.read)
+			}
+			if got := f.cursorEntries(t); !maps.Equal(got, want.cursor) {
+				t.Fatalf("pass %d cursor %v, want %v", i+1, got, want.cursor)
+			}
 		}
-		if got := jobs.pass(); !slices.Equal(got, want.read) {
-			t.Fatalf("pass %d read %v, want %v", i+1, got, want.read)
-		}
-		if got := f.cursorEntries(t); !maps.Equal(got, want.cursor) {
-			t.Fatalf("pass %d cursor %v, want %v", i+1, got, want.cursor)
-		}
-	}
+	})
 }
 
 // The one-entry cursor written before this change resumes the host it names.
 func TestWorkerShareReadsTheOneEntryCursor(t *testing.T) {
-	f, jobs := stallFix(t)
-	f.writeCursor(t, `{"host":"second","path":"/b/b3.wt"}`)
-	_, errs := f.stage(t, 600*time.Millisecond)
-	if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := jobs.pass(), []string{"a1", "a2", "b3", "b4"}; !slices.Equal(got, want) {
-		t.Fatalf("read %v, want %v", got, want)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, jobs := stallFix(t)
+		f.writeCursor(t, `{"host":"second","path":"/b/b3.wt"}`)
+		_, errs := f.stage(t, 600*time.Millisecond)
+		if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := jobs.pass(), []string{"a1", "a2", "b3", "b4"}; !slices.Equal(got, want) {
+			t.Fatalf("read %v, want %v", got, want)
+		}
+	})
 }
 
 // A dry run is cut like any pass and writes no cursor.
 func TestWorkerShareDryRunWritesNoCursor(t *testing.T) {
-	f, jobs := stallFix(t)
-	hosts := f.scan(t)
-	f.run(budgetCtx(t, 600*time.Millisecond), hosts, false)
-	if got := jobs.pass(); len(got) != 4 {
-		t.Fatalf("read %v, want both hosts cut after two", got)
-	}
-	if _, err := os.Stat(f.s.workerCursorPath(testRepo.Name)); !os.IsNotExist(err) {
-		t.Fatalf("a dry run wrote the cursor: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, jobs := stallFix(t)
+		hosts := f.scan(t)
+		f.run(budgetCtx(t, 600*time.Millisecond), hosts, false)
+		if got := jobs.pass(); len(got) != 4 {
+			t.Fatalf("read %v, want both hosts cut after two", got)
+		}
+		if _, err := os.Stat(f.s.workerCursorPath(testRepo.Name)); !os.IsNotExist(err) {
+			t.Fatalf("a dry run wrote the cursor: %v", err)
+		}
+	})
 }
 
 // A skipped host keeps its entry while the host judged through drops its own.
@@ -547,31 +574,37 @@ func TestWorkerShareFailedReadIsNotASafetyReason(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := unreadFix(t, tc.prHead, tc.fn)
-			rows, errs := f.stage(t, 5*time.Second)
-			if len(rows) != 2 || rows[1].Result != "skipped" || rows[1].Reason != tc.want {
-				t.Fatalf("rows %+v, want a2 skipped %s", rows, tc.want)
-			}
-			if err := errors.Join(errs...); !errors.Is(err, down) {
-				t.Fatalf("errors %v, want the failed read", err)
-			}
-			if got := f.removed(); len(got) != 0 {
-				t.Fatalf("removed %v", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				useInProcessHub(t)
+				f := unreadFix(t, tc.prHead, tc.fn)
+				rows, errs := f.stage(t, 5*time.Second)
+				if len(rows) != 2 || rows[1].Result != "skipped" || rows[1].Reason != tc.want {
+					t.Fatalf("rows %+v, want a2 skipped %s", rows, tc.want)
+				}
+				if err := errors.Join(errs...); !errors.Is(err, down) {
+					t.Fatalf("errors %v, want the failed read", err)
+				}
+				if got := f.removed(); len(got) != 0 {
+					t.Fatalf("removed %v", got)
+				}
+			})
 		})
 	}
 }
 
 // A head that neither the PR head nor the base contains is local work: it stays.
 func TestWorkerShareLocalWorkStaysUnpushed(t *testing.T) {
-	f := unreadFix(t, "prhead", func(context.Context, string, string) (bool, error) { return false, nil })
-	rows, errs := f.stage(t, 5*time.Second)
-	if len(errs) != 0 || len(rows) != 2 || rows[1].Reason != "unpushed" {
-		t.Fatalf("rows %+v, errors %v, want a2 unpushed", rows, errs)
-	}
-	if got := f.removed(); len(got) != 0 {
-		t.Fatalf("removed %v", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := unreadFix(t, "prhead", func(context.Context, string, string) (bool, error) { return false, nil })
+		rows, errs := f.stage(t, 5*time.Second)
+		if len(errs) != 0 || len(rows) != 2 || rows[1].Reason != "unpushed" {
+			t.Fatalf("rows %+v, errors %v, want a2 unpushed", rows, errs)
+		}
+		if got := f.removed(); len(got) != 0 {
+			t.Fatalf("removed %v", got)
+		}
+	})
 }
 
 // A read the budget cut records no row, and the cursor stays at its candidate.
@@ -582,47 +615,53 @@ func TestWorkerShareCutReadRecordsNothing(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, prHead string }{{"watch verdict", headSHA}, {"ancestry", "prhead"}} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := unreadFix(t, tc.prHead, cut)
-			rows, errs := f.stage(t, 600*time.Millisecond)
-			if len(rows) != 1 || rows[0].Job != "a1" {
-				t.Fatalf("rows %+v, want a1's only", rows)
-			}
-			if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
-				t.Fatalf("a read cut by the budget counted as a failure: %v", err)
-			}
-			// a2 is where the next pass starts.
-			var v struct {
-				Hosts map[string]string `json:"hosts"`
-				Path  string            `json:"path"`
-			}
-			b, err := os.ReadFile(f.s.workerCursorPath(testRepo.Name))
-			if err != nil || json.Unmarshal(b, &v) != nil || v.Hosts["node"] != "/work/a2.wt" {
-				t.Fatalf("cursor %s (%v), want node at /work/a2.wt", b, err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				useInProcessHub(t)
+				f := unreadFix(t, tc.prHead, cut)
+				rows, errs := f.stage(t, 600*time.Millisecond)
+				if len(rows) != 1 || rows[0].Job != "a1" {
+					t.Fatalf("rows %+v, want a1's only", rows)
+				}
+				if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
+					t.Fatalf("a read cut by the budget counted as a failure: %v", err)
+				}
+				// a2 is where the next pass starts.
+				var v struct {
+					Hosts map[string]string `json:"hosts"`
+					Path  string            `json:"path"`
+				}
+				b, err := os.ReadFile(f.s.workerCursorPath(testRepo.Name))
+				if err != nil || json.Unmarshal(b, &v) != nil || v.Hosts["node"] != "/work/a2.wt" {
+					t.Fatalf("cursor %s (%v), want node at /work/a2.wt", b, err)
+				}
+			})
 		})
 	}
 	// A cut answer is not cached: the next host has its own share and asks again.
 	t.Run("later host reads again", func(t *testing.T) {
-		f := newShareFix(t)
-		f.add("node", "a1", "completed")
-		f.merged(41, "a1", headSHA, "merge41")
-		want := f.add("second", "b1", "completed")
-		f.merged(42, "b1", headSHA, "merge41")
-		greenHead(t, f.s, testRepo, "later-green")
-		asked := 0
-		f.s.GH = &ancestryGH{workerGH: f.gh, fn: func(ctx context.Context, older, newer string) (bool, error) {
-			if asked++; asked == 1 {
-				return cut(ctx, older, newer)
+		synctest.Test(t, func(t *testing.T) {
+			useInProcessHub(t)
+			f := newShareFix(t)
+			f.add("node", "a1", "completed")
+			f.merged(41, "a1", headSHA, "merge41")
+			want := f.add("second", "b1", "completed")
+			f.merged(42, "b1", headSHA, "merge41")
+			greenHead(t, f.s, testRepo, "later-green")
+			asked := 0
+			f.s.GH = &ancestryGH{workerGH: f.gh, fn: func(ctx context.Context, older, newer string) (bool, error) {
+				if asked++; asked == 1 {
+					return cut(ctx, older, newer)
+				}
+				return true, nil
+			}}
+			_, errs := f.stage(t, 600*time.Millisecond)
+			if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
+				t.Fatal(err)
 			}
-			return true, nil
-		}}
-		_, errs := f.stage(t, 600*time.Millisecond)
-		if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
-			t.Fatal(err)
-		}
-		if got := f.removed(); !slices.Equal(got, []string{want}) {
-			t.Fatalf("removed %v, want %s", got, want)
-		}
+			if got := f.removed(); !slices.Equal(got, []string{want}) {
+				t.Fatalf("removed %v, want %s", got, want)
+			}
+		})
 	})
 }
 
@@ -674,42 +713,48 @@ func slowRemovalFix(t *testing.T) (f *shareFix, first, second string) {
 // A removal that outlasts the whole stage leaves the next host unlisted, so the
 // next pass starts with that host.
 func TestWorkerShareSlowRemovalDoesNotStarveTheNextHost(t *testing.T) {
-	f, a, b := slowRemovalFix(t)
-	f.slowRemovalPass(t, 600*time.Millisecond, 700*time.Millisecond)
-	if got := f.removed(); !slices.Equal(got, []string{a}) {
-		t.Fatalf("first pass removed %v, want %s alone", got, a)
-	}
-	f.slowRemovalPass(t, 600*time.Millisecond, 700*time.Millisecond)
-	if got := f.removed(); !slices.Equal(got, []string{a, b, a}) {
-		t.Fatalf("two passes removed %v, want %s first in the second", got, b)
-	}
-	// The slow host went last, so nobody lost a turn: the order is back.
-	if got := f.cursorFirst(t); got != "" {
-		t.Fatalf("next pass starts with %q, want the configured order", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, a, b := slowRemovalFix(t)
+		f.slowRemovalPass(t, 600*time.Millisecond, 700*time.Millisecond)
+		if got := f.removed(); !slices.Equal(got, []string{a}) {
+			t.Fatalf("first pass removed %v, want %s alone", got, a)
+		}
+		f.slowRemovalPass(t, 600*time.Millisecond, 700*time.Millisecond)
+		if got := f.removed(); !slices.Equal(got, []string{a, b, a}) {
+			t.Fatalf("two passes removed %v, want %s first in the second", got, b)
+		}
+		// The slow host went last, so nobody lost a turn: the order is back.
+		if got := f.cursorFirst(t); got != "" {
+			t.Fatalf("next pass starts with %q, want the configured order", got)
+		}
+	})
 }
 
 // A removal that outlasts its host's share but not the stage leaves the next
 // host less than its share, so the next pass starts with that host too.
 func TestWorkerShareRemovalPastItsShareMovesTheNextPassStart(t *testing.T) {
-	f, a, b := slowRemovalFix(t)
-	f.slowRemovalPass(t, 1200*time.Millisecond, 700*time.Millisecond)
-	if got := f.removed(); !slices.Equal(got, []string{a, b}) {
-		t.Fatalf("first pass removed %v, want %s then %s", got, a, b)
-	}
-	if got := f.cursorFirst(t); got != "second" {
-		t.Errorf("next pass starts with %q, want second", got)
-	}
-	f.hub.holdRemove = nil
-	if _, errs := f.stage(t, 5*time.Second); len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	if got := f.removed()[2:]; !slices.Equal(got, []string{b, a}) {
-		t.Fatalf("second pass removed %v, want %s then %s", got, b, a)
-	}
-	if got := f.cursorFirst(t); got != "" {
-		t.Fatalf("next pass starts with %q, want the configured order", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, a, b := slowRemovalFix(t)
+		f.slowRemovalPass(t, 1200*time.Millisecond, 700*time.Millisecond)
+		if got := f.removed(); !slices.Equal(got, []string{a, b}) {
+			t.Fatalf("first pass removed %v, want %s then %s", got, a, b)
+		}
+		if got := f.cursorFirst(t); got != "second" {
+			t.Errorf("next pass starts with %q, want second", got)
+		}
+		f.hub.holdRemove = nil
+		if _, errs := f.stage(t, 5*time.Second); len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		if got := f.removed()[2:]; !slices.Equal(got, []string{b, a}) {
+			t.Fatalf("second pass removed %v, want %s then %s", got, b, a)
+		}
+		if got := f.cursorFirst(t); got != "" {
+			t.Fatalf("next pass starts with %q, want the configured order", got)
+		}
+	})
 }
 
 // cutReads blocks the reads it is told to until the budget ends them.
@@ -808,13 +853,16 @@ func TestWorkerShareAnyCutReadKeepsTheCandidate(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.read, func(t *testing.T) {
-			f := newShareFix(t)
-			f.add("node", "a1", "claimed")
-			f.add("node", "a2", tc.state)
-			tc.setup(f)
-			c := &cutReads{jobSink: f.sink, workerGH: f.gh, read: tc.read}
-			f.s.Sink, f.s.GH = c, c
-			cutAt(t, f)
+			synctest.Test(t, func(t *testing.T) {
+				useInProcessHub(t)
+				f := newShareFix(t)
+				f.add("node", "a1", "claimed")
+				f.add("node", "a2", tc.state)
+				tc.setup(f)
+				c := &cutReads{jobSink: f.sink, workerGH: f.gh, read: tc.read}
+				f.s.Sink, f.s.GH = c, c
+				cutAt(t, f)
+			})
 		})
 	}
 }
@@ -822,25 +870,28 @@ func TestWorkerShareAnyCutReadKeepsTheCandidate(t *testing.T) {
 // A cut comparison with the PR head is not answered by a cached comparison with
 // the base: two branches can share a checkout commit.
 func TestWorkerShareCutAncestryIgnoresCachedBaseAnswer(t *testing.T) {
-	f := newShareFix(t)
-	f.add("node", "a1", "completed")
-	f.merged(41, "a1", "prhead1", mergedPull.MergeCommitSHA)
-	f.add("node", "a2", "completed")
-	f.merged(42, "a2", "prhead2", mergedPull.MergeCommitSHA)
-	gh := &cutReads{jobSink: f.sink, workerGH: f.gh, recovery: map[int]*github.Pull{42: {Number: 99, State: "open"}}}
-	f.s.GH = &ancestryOver{cutReads: gh, fn: func(ctx context.Context, _, newer string) (bool, error) {
-		switch newer {
-		case "prhead1":
-			return false, nil
-		case "prhead2":
-			<-ctx.Done()
-			return false, ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newShareFix(t)
+		f.add("node", "a1", "completed")
+		f.merged(41, "a1", "prhead1", mergedPull.MergeCommitSHA)
+		f.add("node", "a2", "completed")
+		f.merged(42, "a2", "prhead2", mergedPull.MergeCommitSHA)
+		gh := &cutReads{jobSink: f.sink, workerGH: f.gh, recovery: map[int]*github.Pull{42: {Number: 99, State: "open"}}}
+		f.s.GH = &ancestryOver{cutReads: gh, fn: func(ctx context.Context, _, newer string) (bool, error) {
+			switch newer {
+			case "prhead1":
+				return false, nil
+			case "prhead2":
+				<-ctx.Done()
+				return false, ctx.Err()
+			}
+			return true, nil
+		}}
+		if rows := cutAt(t, f); len(rows) != 1 || rows[0].Result != "removed" {
+			t.Fatalf("rows %+v, want a1 removed through the base comparison", rows)
 		}
-		return true, nil
-	}}
-	if rows := cutAt(t, f); len(rows) != 1 || rows[0].Result != "removed" {
-		t.Fatalf("rows %+v, want a1 removed through the base comparison", rows)
-	}
+	})
 }
 
 // ancestryOver answers the ancestry reads of a cutReads with fn.
@@ -886,37 +937,40 @@ func openedPR(number int, job string) github.Pull {
 // merged path and on the unmerged one. The inventories are still read once, and
 // only a candidate about to go is asked about.
 func TestWorkerShareOpenPRAfterInventoryKeepsCheckout(t *testing.T) {
-	f := newShareFix(t)
-	want := f.add("node", "a1", "completed")
-	f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
-	f.add("second", "b1", "completed")
-	f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
-	f.add("second", "b2", "completed")
-	f.add("second", "b3", "claimed")
-	// The inventory saw no open PR; GitHub holds two by the time of the removal.
-	f.gh.openByCall = [][]github.Pull{nil}
-	f.gh.open = []github.Pull{openedPR(50, "b1"), openedPR(51, "b2")}
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f := newShareFix(t)
+		want := f.add("node", "a1", "completed")
+		f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+		f.add("second", "b1", "completed")
+		f.merged(42, "b1", headSHA, mergedPull.MergeCommitSHA)
+		f.add("second", "b2", "completed")
+		f.add("second", "b3", "claimed")
+		// The inventory saw no open PR; GitHub holds two by the time of the removal.
+		f.gh.openByCall = [][]github.Pull{nil}
+		f.gh.open = []github.Pull{openedPR(50, "b1"), openedPR(51, "b2")}
 
-	rows, errs := f.stage(t, 5*time.Second)
-	if len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	if got := f.removed(); !slices.Equal(got, []string{want}) {
-		t.Fatalf("removed %v, want %s alone", got, want)
-	}
-	reasons := map[string]string{}
-	for _, r := range rows {
-		reasons[r.Job] = r.Result + " " + r.Reason
-	}
-	if reasons["b1"] != "skipped open-pr" || reasons["b2"] != "skipped open-pr" {
-		t.Fatalf("rows %v, want b1 and b2 skipped open-pr", reasons)
-	}
-	if f.gh.closedCalls != 1 || f.gh.openCalls != 1 {
-		t.Fatalf("closed reads %d, open reads %d, want one of each", f.gh.closedCalls, f.gh.openCalls)
-	}
-	if want := []string{"wk/a1", "wk/b1", "wk/b2"}; !slices.Equal(f.gh.headCalls, want) || f.gh.headCached != 0 {
-		t.Fatalf("head reads %v (%d from a cache), want %v past it", f.gh.headCalls, f.gh.headCached, want)
-	}
+		rows, errs := f.stage(t, 5*time.Second)
+		if len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		if got := f.removed(); !slices.Equal(got, []string{want}) {
+			t.Fatalf("removed %v, want %s alone", got, want)
+		}
+		reasons := map[string]string{}
+		for _, r := range rows {
+			reasons[r.Job] = r.Result + " " + r.Reason
+		}
+		if reasons["b1"] != "skipped open-pr" || reasons["b2"] != "skipped open-pr" {
+			t.Fatalf("rows %v, want b1 and b2 skipped open-pr", reasons)
+		}
+		if f.gh.closedCalls != 1 || f.gh.openCalls != 1 {
+			t.Fatalf("closed reads %d, open reads %d, want one of each", f.gh.closedCalls, f.gh.openCalls)
+		}
+		if want := []string{"wk/a1", "wk/b1", "wk/b2"}; !slices.Equal(f.gh.headCalls, want) || f.gh.headCached != 0 {
+			t.Fatalf("head reads %v (%d from a cache), want %v past it", f.gh.headCalls, f.gh.headCached, want)
+		}
+	})
 }
 
 // noHeadGH is a client with no head query: the two methods of one name at one
@@ -942,17 +996,20 @@ func TestWorkerShareUnreadOpenPRKeepsCheckout(t *testing.T) {
 		{"no way to read", nil, func(f *shareFix) { f.s.GH = noHeadGH{workerGH: f.gh} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newShareFix(t)
-			f.add("node", "a1", "completed")
-			f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
-			tc.set(f)
-			rows, errs := f.stage(t, 5*time.Second)
-			if len(rows) != 1 || rows[0].Result != "skipped" || rows[0].Reason != "open-pr-unread" || len(f.removed()) != 0 {
-				t.Fatalf("rows %+v, removed %v, want a1 skipped open-pr-unread", rows, f.removed())
-			}
-			if err := errors.Join(errs...); !errors.Is(err, tc.want) {
-				t.Fatalf("errors %v, want %v", err, tc.want)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				useInProcessHub(t)
+				f := newShareFix(t)
+				f.add("node", "a1", "completed")
+				f.merged(41, "a1", headSHA, mergedPull.MergeCommitSHA)
+				tc.set(f)
+				rows, errs := f.stage(t, 5*time.Second)
+				if len(rows) != 1 || rows[0].Result != "skipped" || rows[0].Reason != "open-pr-unread" || len(f.removed()) != 0 {
+					t.Fatalf("rows %+v, removed %v, want a1 skipped open-pr-unread", rows, f.removed())
+				}
+				if err := errors.Join(errs...); !errors.Is(err, tc.want) {
+					t.Fatalf("errors %v, want %v", err, tc.want)
+				}
+			})
 		})
 	}
 }
@@ -973,73 +1030,82 @@ func (f *shareFix) lateRemoval(t *testing.T) ([]reapReceipt, []error) {
 // answer is node-a's host skip with that reason, the row is the guard error,
 // and the budget stop the pass reports is a separate error that names no host.
 func TestWorkerLateRemovalNodeLostIsItsOwnAnswer(t *testing.T) {
-	f, a, _ := slowRemovalFix(t)
-	f.hub.removeNodeErr = map[string]string{"node-a": "node_lost"}
-	rows, errs := f.lateRemoval(t)
-	for _, r := range rows {
-		if r.Worktree == a {
-			t.Logf("row: %s %s %s", r.Result, r.Reason, r.Error)
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, a, _ := slowRemovalFix(t)
+		f.hub.removeNodeErr = map[string]string{"node-a": "node_lost"}
+		rows, errs := f.lateRemoval(t)
+		for _, r := range rows {
+			if r.Worktree == a {
+				t.Logf("row: %s %s %s", r.Result, r.Reason, r.Error)
+			}
 		}
-	}
-	if got := f.removed(); !slices.Equal(got, []string{a}) {
-		t.Fatalf("removed %v, want the late removal of %s alone", got, a)
-	}
-	skips, rest := SplitReapHostSkips(errors.Join(errs...))
-	if !slices.Equal(skips, []HostSkip{{Host: "node", Reason: "node_lost"}}) {
-		t.Fatalf("host skips %v, want node's node_lost; errs %v", skips, errs)
-	}
-	for _, err := range errs {
-		if errors.Is(err, ErrReapRepoBudget) && strings.Contains(err.Error(), "node_lost") {
-			t.Fatalf("node-a's answer is reported as the budget stop: %v", err)
+		if got := f.removed(); !slices.Equal(got, []string{a}) {
+			t.Fatalf("removed %v, want the late removal of %s alone", got, a)
 		}
-	}
-	if !errors.Is(rest, ErrReapRepoBudget) {
-		t.Fatalf("the pass's budget stop is not its own error: rest %v", rest)
-	}
-	var guard bool
-	for _, r := range rows {
-		if r.Worktree == a && r.Reason == "guard-error" && r.Result == "skipped" {
-			guard = true
+		skips, rest := SplitReapHostSkips(errors.Join(errs...))
+		if !slices.Equal(skips, []HostSkip{{Host: "node", Reason: "node_lost"}}) {
+			t.Fatalf("host skips %v, want node's node_lost; errs %v", skips, errs)
 		}
-	}
-	if !guard {
-		t.Fatalf("no guard-error row for %s", a)
-	}
+		for _, err := range errs {
+			if errors.Is(err, ErrReapRepoBudget) && strings.Contains(err.Error(), "node_lost") {
+				t.Fatalf("node-a's answer is reported as the budget stop: %v", err)
+			}
+		}
+		if !errors.Is(rest, ErrReapRepoBudget) {
+			t.Fatalf("the pass's budget stop is not its own error: rest %v", rest)
+		}
+		var guard bool
+		for _, r := range rows {
+			if r.Worktree == a && r.Reason == "guard-error" && r.Result == "skipped" {
+				guard = true
+			}
+		}
+		if !guard {
+			t.Fatalf("no guard-error row for %s", a)
+		}
+	})
 }
 
 // The same late removal, when node-a's error is not a host skip, keeps the
 // node's cause and is not reported as the budget stop.
 func TestWorkerLateRemovalOtherErrorKeepsItsCause(t *testing.T) {
-	f, _, _ := slowRemovalFix(t)
-	f.hub.removeNodeErr = map[string]string{"node-a": "node_busy"}
-	_, errs := f.lateRemoval(t)
-	skips, _ := SplitReapHostSkips(errors.Join(errs...))
-	if len(skips) != 0 {
-		t.Fatalf("a non-skip answer became host skips %v", skips)
-	}
-	var kept bool
-	for _, err := range errs {
-		if strings.Contains(err.Error(), "node_busy") && !errors.Is(err, ErrReapRepoBudget) {
-			kept = true
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, _, _ := slowRemovalFix(t)
+		f.hub.removeNodeErr = map[string]string{"node-a": "node_busy"}
+		_, errs := f.lateRemoval(t)
+		skips, _ := SplitReapHostSkips(errors.Join(errs...))
+		if len(skips) != 0 {
+			t.Fatalf("a non-skip answer became host skips %v", skips)
 		}
-	}
-	if !kept {
-		t.Fatalf("node-a's node_busy cause is not kept as its own error: %v", errs)
-	}
+		var kept bool
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "node_busy") && !errors.Is(err, ErrReapRepoBudget) {
+				kept = true
+			}
+		}
+		if !kept {
+			t.Fatalf("node-a's node_busy cause is not kept as its own error: %v", errs)
+		}
+	})
 }
 
 // The same late removal that the node answers as a success is removed, as it
 // was before: the budget ending first does not change a success.
 func TestWorkerLateRemovalSuccessIsRemoved(t *testing.T) {
-	f, a, _ := slowRemovalFix(t)
-	rows, errs := f.lateRemoval(t)
-	if got := f.removed(); !slices.Equal(got, []string{a}) {
-		t.Fatalf("removed %v, want the late removal of %s", got, a)
-	}
-	for _, r := range rows {
-		if r.Worktree == a && r.Result == "removed" {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		useInProcessHub(t)
+		f, a, _ := slowRemovalFix(t)
+		rows, errs := f.lateRemoval(t)
+		if got := f.removed(); !slices.Equal(got, []string{a}) {
+			t.Fatalf("removed %v, want the late removal of %s", got, a)
 		}
-	}
-	t.Fatalf("no removed row for %s: rows %v, errs %v", a, rows, errs)
+		for _, r := range rows {
+			if r.Worktree == a && r.Result == "removed" {
+				return
+			}
+		}
+		t.Fatalf("no removed row for %s: rows %v, errs %v", a, rows, errs)
+	})
 }

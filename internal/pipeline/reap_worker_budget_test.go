@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -103,12 +104,14 @@ func TestWorkerStageBudgetCutReachesEveryCandidate(t *testing.T) {
 type cutGH struct {
 	*workerGH
 	asked bool
+	cause error // what ended the read, when the read ended before its bound
 }
 
 func (g *cutGH) Ancestor(ctx context.Context, _ string, _, _ string) (bool, error) {
 	g.asked = true
 	select {
 	case <-ctx.Done():
+		g.cause = context.Cause(ctx)
 	case <-time.After(10 * time.Second):
 	}
 	return false, ctx.Err()
@@ -136,6 +139,9 @@ func TestWorkerStageGitHubReadCutByBudgetIsNotAFailure(t *testing.T) {
 		}
 		// The cut may end the pass (a budget stop) or only the worker stage's
 		// share, after which the pass completes; either way it is not a failure.
+		if !errors.Is(gh.cause, ErrReapRepoBudget) {
+			t.Fatalf("the GitHub read was not cut by the budget: cause %v", gh.cause)
+		}
 		if ReapNonBudgetErrors(err) != nil {
 			t.Fatalf("a GitHub read cut by the budget counted as a failure: %v", err)
 		}
