@@ -414,6 +414,12 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				keep(reason)
 				continue
 			}
+			// A clean scan can finish after the stage budget ended (/proc takes no
+			// context), so it proves nothing about this candidate. A holder found
+			// above is kept as it is.
+			if cutCandidate(ctx.Err(), "orphan process scan") {
+				break
+			}
 			if !acting {
 				rec.Result, rec.Reason = "would-remove", ""
 				note(rec)
@@ -469,6 +475,11 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				}
 				keep(reason)
 				continue
+			}
+			// The same late clean read, right before the removal: the candidate
+			// waits for the next pass with budget, as in the scan above.
+			if cutCandidate(ctx.Err(), "orphan process scan recheck") {
+				break
 			}
 			if e := hs.exec.RemoveWorktree(ctx, main, entry.Path); e != nil {
 				rec.Result, rec.Reason = "error", e.Error()

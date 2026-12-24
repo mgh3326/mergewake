@@ -676,6 +676,123 @@ func TestOrphanWorktreeActingRepeatedStatusCutLeavesCheckoutAndCursor(t *testing
 	}
 }
 
+// The process scan on Linux takes no context, so it can read nobody and finish
+// clean after the stage budget ended. That clean read proves nothing about the
+// checkout: the candidate gets no row and its cursor entry stays where it was.
+func TestOrphanWorktreeLateCleanScanCutsShadowCandidate(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	f.age(t, 30*24*time.Hour)
+	prior := orphanWorktreeCursor{Hosts: map[string]string{"local": filepath.Join(f.root, "zzzz")}, NextHost: "local"}
+	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	previous := mergedProcessEvidence
+	mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) {
+		cancel(ErrReapRepoBudget)
+		return procEvidence{}, nil
+	}
+	t.Cleanup(func() { mergedProcessEvidence = previous })
+	var rows []reapReceipt
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+		t.Fatalf("rows=%+v errors=%v, want no row and one budget error", rows, errs)
+	}
+	got, err := f.s.orphanWorktreeCursor(testRepo.Name)
+	if err != nil || !reflect.DeepEqual(got, prior) {
+		t.Fatalf("cursor=%+v err=%v, want %+v", got, err, prior)
+	}
+
+	mergedProcessEvidence = previous
+	var retried []reapReceipt
+	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if len(retried) != 1 || retried[0].Result != "would-remove" || filepath.Base(retried[0].Worktree) != filepath.Base(f.path) {
+		t.Fatalf("next pass with budget: rows=%+v, want would-remove for the candidate", retried)
+	}
+}
+
+// Acting mode: the first scan is clean and the budget ends during the second,
+// the clean read right before RemoveWorktree. The checkout must survive, and the
+// next pass with budget removes it.
+func TestOrphanWorktreeLateCleanRecheckCutsBeforeRemoval(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	f.age(t, 30*24*time.Hour)
+	prior := orphanWorktreeCursor{Hosts: map[string]string{"local": filepath.Join(f.root, "zzzz")}, NextHost: "local"}
+	if err := f.s.saveOrphanWorktreeCursor(testRepo.Name, prior); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	previous := mergedProcessEvidence
+	scans := 0
+	mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) {
+		scans++
+		if scans == 2 {
+			cancel(ErrReapRepoBudget)
+		}
+		return procEvidence{}, nil
+	}
+	t.Cleanup(func() { mergedProcessEvidence = previous })
+	var rows []reapReceipt
+	// As in the daemon, the removal runs under the mutation parent, which the
+	// stage budget does not cancel; only the stage's own reads stop.
+	errs := f.s.reapOrphanWorktrees(reap.WithMutationParent(ctx, context.Background()), testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { rows = append(rows, r) })
+	if scans != 2 {
+		t.Fatalf("process scans=%d, want the recheck to run", scans)
+	}
+	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
+		t.Fatalf("rows=%+v errors=%v, want no row and one budget error", rows, errs)
+	}
+	if _, err := os.Stat(f.path); err != nil {
+		t.Fatalf("cut recheck removed checkout: %v", err)
+	}
+	got, err := f.s.orphanWorktreeCursor(testRepo.Name)
+	if err != nil || !reflect.DeepEqual(got, prior) {
+		t.Fatalf("cursor=%+v err=%v, want %+v", got, err, prior)
+	}
+
+	mergedProcessEvidence = previous
+	var retried []reapReceipt
+	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if len(retried) != 1 || retried[0].Result != "removed" {
+		t.Fatalf("next pass with budget: rows=%+v, want removed", retried)
+	}
+	if _, err := os.Stat(f.path); !os.IsNotExist(err) {
+		t.Fatalf("worktree still exists after pass with budget, stat err=%v", err)
+	}
+}
+
+// A scan that found a holder keeps its row and reason even when the budget ended
+// during that scan: a holder is evidence, not a read the budget cut short.
+func TestOrphanWorktreeLateHolderScanKeepsRow(t *testing.T) {
+	f := newOrphanFixture(t, "", false)
+	f.age(t, 30*24*time.Hour)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	previous := mergedProcessEvidence
+	mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) {
+		cancel(ErrReapRepoBudget)
+		return procEvidence{cwds: []string{f.path}}, nil
+	}
+	t.Cleanup(func() { mergedProcessEvidence = previous })
+	var rows []reapReceipt
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { rows = append(rows, r) })
+	if len(errs) != 0 {
+		t.Fatalf("errors=%v, want none: the holder row is the stage's result", errs)
+	}
+	if len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != "process-in-use" {
+		t.Fatalf("rows=%+v, want process-in-use keep", rows)
+	}
+	if _, err := os.Stat(f.path); err != nil {
+		t.Fatalf("worktree removed while process used it: %v", err)
+	}
+}
+
 func TestOrphanWorktreeKindIncludesWorkerWithoutPR(t *testing.T) {
 	if got := orphanWorktreeKind(reap.Entry{Path: "/work/wk/job", Branch: "wk/job"}); got != "worker-owned" {
 		t.Fatalf("kind=%q", got)
