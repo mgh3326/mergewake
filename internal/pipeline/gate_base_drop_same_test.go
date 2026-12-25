@@ -55,8 +55,11 @@ func oversizedCatchUp(t *testing.T, resolve func(historyRepo)) (root, base, head
 func TestBaseDropKeptFileIsNotReadOrCounted(t *testing.T) {
 	root, base, head, _ := oversizedCatchUp(t, nil)
 	got, blamed, err := recordedBaseDrop(t, root, base, head, unboundedRunner)
-	if err != nil || len(got) != 0 {
-		t.Fatalf("clean catch-up merge: dropped = %v, err = %v", got, err)
+	if err != nil {
+		t.Fatalf("clean catch-up merge: %s: %v", baseDropUnverifiedReason(err), err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("clean catch-up merge: dropped = %v", got)
 	}
 	if slices.Contains(blamed, "generated.txt") {
 		t.Fatalf("blamed %v, want no blame of the kept file", blamed)
@@ -68,8 +71,11 @@ func TestBaseDropReportsLossBesideKeptLargeFile(t *testing.T) {
 		r.git("checkout", "HEAD", "--", "tracked.txt")
 	})
 	got, blamed, err := recordedBaseDrop(t, root, base, head, unboundedRunner)
-	if err != nil || !slices.Equal(got, []string{lineCommit}) {
-		t.Fatalf("merge lost one line: dropped = %v, err = %v, want [%s]", got, err, lineCommit)
+	if err != nil {
+		t.Fatalf("merge lost one line: %s: %v", baseDropUnverifiedReason(err), err)
+	}
+	if !slices.Equal(got, []string{lineCommit}) {
+		t.Fatalf("merge lost one line: dropped = %v, want [%s]", got, lineCommit)
 	}
 	if !slices.Contains(blamed, "tracked.txt") || slices.Contains(blamed, "generated.txt") {
 		t.Fatalf("blamed %v, want the differing file only", blamed)
