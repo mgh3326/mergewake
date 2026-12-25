@@ -2507,8 +2507,9 @@ completes or a review thread is resolved. A resolved thread is not visible in
 REST at all, so its delivery (`pull_request_review_thread`) is the signal, and
 the 60-minute bound is the safety net for a delivery that never arrives. The
 bound caps skipping; it is not a cache lifetime. It also bounds how long a
-time-based hold can lag: a cancelled check's settling wait, a stall notice and a
-review retry backoff are re-read at most 60 minutes late for a skipped PR.
+time-based hold can lag: a cancelled or skipped check's settling wait, a stall
+notice and a review retry backoff are re-read at most 60 minutes late for a
+skipped PR.
 
 Only a settled PR is remembered: a draft, or a PR whose head has its review done
 marker, evaluated without an error. A PR still being reviewed, one whose review poll the GitHub client skipped, one whose merge is
@@ -2566,11 +2567,13 @@ While the `pr` role runs, each poll runs the merge gate for every open,
 non-draft PR at its current head and sends one lane event for a BLOCKED verdict
 and records a READY one — the notify path observes rather than merges, so it
 also runs in shadow mode. `READY`
-requires every required check green on the head, zero unresolved review
+requires every required check green (or concluded `neutral`) on the head, zero unresolved review
 threads, the `mergewake/reviews/<pr>/<head>-done` marker and the passes from
 `review.login` it attests (on the head, or on a head with the same patch id), and a mergeable PR; a base that
 moved on never blocks and is recorded as `base_behind: true`; `BLOCKED` names the hold from a
 closed vocabulary: `check_failed:<name>` per failing required check,
+`check_skipped:<name>` per required check whose run was only skipped, once its
+wait is over (see below),
 `check_absent:<name>` per required check with no run or status on the head at all (see below),
 `threads_open:<n>` (or, under a graded policy, `blocking_findings:<n>` and
 `triage_unanswered:<n>`), `finding_outside_diff:<n>` (critical or high findings a pass listed in its review body because their path or line is not in the diff; each is tracked across heads by the `od-…` ref the BLOCKED notice names. A comment answers it when it names the ref (including ref-first `od-… Dismiss: <reason>`), its `path:line`, or its title and uses `Fixed in <sha>` naming a commit in the PR's history, `Dismiss: <reason>`, or `Disposition: defer <task>` (the task as `4253`, `hk 4253`, `hk:4253` or `#4253`); an answer line naming findings answers only those findings. The answer may come from the `review.login`: the trust check is content-based. A non-bot comment counts unless its body contains a `<!-- mergewake` marker; mergewake's own review bodies and notices therefore never answer findings. Decision 372 approved this trust bar. A later report of the same defect (same path, within three lines, and matching finding text) joins the existing ref, even if its wording changes. An answer or re-review stays closed on later heads. A later completed pass that does not report an open finding re-reviews it away only if its prompt listed it, which the pass receipt records. Answered findings are shown to reviewers with their answer; they must not repeat one unless they give a new, concrete reason the answer is wrong and quote the answer they dispute. A distinct new reason near an answered finding creates one new finding and routes its hold to the design lane. Reviews posted before the body listed findings keep the old rule: the opaque count holds only the current head's patch-matching passes and a person's `Dismiss:` comment naming the head's SHA prefix clears it), `review_missing`, `conflict`.
@@ -2614,7 +2617,7 @@ gate can emit falls in one of three classes:
 
 | Reason | Class | What the notifier does |
 |---|---|---|
-| `check_failed:<name>`, `check_cancelled:<name>`, `check_absent:<name>` | author | Live job lane first (the findings route); with no live job, the `Mergewake-Notify-Lane` trailer, then the task lane unless it is the desk, then the desk as a `decision` (unknown author). |
+| `check_failed:<name>`, `check_cancelled:<name>`, `check_skipped:<name>`, `check_absent:<name>` | author | Live job lane first (the findings route); with no live job, the `Mergewake-Notify-Lane` trailer, then the task lane unless it is the desk, then the desk as a `decision` (unknown author). |
 | `blocking_findings:<n>`, `triage_unanswered:<n>` | author | Same route. |
 | `conflict` | author | Not sent as BLOCKED: the conflict ESC below tells it, once per head. |
 | `review_missing (<block detail>)`, for example `missing-task-trailer` | author | Same route: the review waits on something only the author can add. |
@@ -2634,8 +2637,21 @@ workflow for it. The committer date is the clock because it needs no stored
 state, so a commit made long before it was pushed reaches the grace sooner than
 the push time alone would.
 
-A skipped or neutral required check stays pending when the same check-run read
-shows an unfinished run from the same app in a newer suite.
+A required check that concluded `neutral` holds nothing. One whose run was only
+`skipped` holds the merge: the verdict is pending with `check_skipped:<name>`,
+and becomes blocked with the same reason 30 minutes after the later of the run's
+completion and the first time this process judged the name skipped on that
+repository and head. A successful or failed run of the name on the same head,
+whatever its age, or a commit status of the name decides instead, and a
+cancelled run of the name is reported as `check_cancelled:<name>`. A skipped or
+neutral check stays pending, with no reason, when the same check-run read shows
+an unfinished run from the same app in a newer suite.
+
+The first-judged time of a skip is kept in memory. It starts again when the name
+is judged as anything else on the head, and when the daemon restarts, so a
+one-shot command reports a skip as pending, never as blocked. The author notice
+says how to start a new run: push a commit or reopen the PR. Rerunning a run
+whose event said draft skips again.
 
 A mixed reason set is sent when any reason is author or human, and its text
 lists only those reasons. A set made only of internal waits sends nothing. A
@@ -2777,8 +2793,8 @@ clocks from an earlier head.
 A head is not overdue, and is looked at again on every pass, while the gate holds
 it for any reason but mergewake's own `review_missing` queue state: an open
 critical/high finding (`blocking_findings`, `finding_outside_diff`), a failed or
-expired-cancelled check, `check_absent`, `conflict`, and the other
-author or settling waits. A pending verdict that waits only on GitHub's
+expired-cancelled check, `check_skipped`, `check_absent`, `conflict`, and the
+other author or settling waits. A pending verdict that waits only on GitHub's
 mergeability computation is held for that evaluation; one that waits on CI is
 not, so a head READY 45 minutes ago whose checks are rerunning still owes
 `ready_too_long`. A T3 change (the `Mergewake-Tier` trailer, else the
