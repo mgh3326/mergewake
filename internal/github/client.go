@@ -563,7 +563,8 @@ const (
 	Pending CI = "pending"
 	// Cancelled is a completed run GitHub cancelled: it holds no verdict on the
 	// head, and the gate waits for a rerun. Skipped covers skipped and neutral
-	// runs, which are not evidence and hold nothing.
+	// runs, which carry no verdict either; SkippedRun says which one it was,
+	// since the gate holds a skipped one and lets a neutral one pass.
 	Cancelled CI = "cancelled"
 	Skipped   CI = "skipped"
 	// Absent is a required name with no check run and no status on the head at
@@ -571,6 +572,16 @@ const (
 	// Pending, where a run exists but has not finished.
 	Absent CI = "absent"
 )
+
+// SkippedRun is what a Skipped state was read from. The zero value is a skipped
+// run with no completion time, so a source that cannot say whether the run was
+// neutral holds the merge.
+type SkippedRun struct {
+	// Neutral is set when the run concluded neutral, which holds nothing.
+	Neutral bool
+	// CompletedAt is when the run finished; the zero time means GitHub did not say.
+	CompletedAt time.Time
+}
 
 type checkRun struct {
 	ID         int64  `json:"id"`
@@ -647,12 +658,14 @@ func (c *Client) HeadCheckSuites(ctx context.Context, repo, sha string) ([]Check
 }
 
 // checkEvidence is the per-name state of a head's checks plus the run or
-// status URL it was read from, and, for each name whose latest run is
-// cancelled, when that run completed.
+// status URL it was read from, for each name whose latest run is cancelled,
+// when that run completed, and, for each name read as skipped, the run it was
+// read from.
 type checkEvidence struct {
 	states           map[string]CI
 	urls             map[string]string
 	cancelled        map[string]time.Time
+	skipped          map[string]SkippedRun
 	skippedSuites    map[string]checkSuiteRef
 	unfinishedSuites map[string]int64
 	unfinishedRun    bool
@@ -720,6 +733,7 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 	states := map[string]CI{}
 	urls := map[string]string{}
 	cancelledAt := map[string]time.Time{}
+	skipped := map[string]SkippedRun{}
 	ids := map[string]int64{}
 	ran := map[string]bool{}
 	var skippedSuites map[string]checkSuiteRef
@@ -746,9 +760,15 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		idle := r.Status == "completed" && (r.Conclusion == "skipped" || r.Conclusion == "neutral" || (preserveVerdicts && r.Conclusion == "cancelled"))
 		// A skipped or neutral run holds no verdict either, so it never
 		// replaces a cancellation: the cancelled run still has to be rerun.
-		holdsNothing := r.Conclusion == "skipped" || r.Conclusion == "neutral"
-		if idle && (ran[r.Name] || (holdsNothing && states[r.Name] == Cancelled)) {
+		noVerdict := r.Conclusion == "skipped" || r.Conclusion == "neutral"
+		if idle && (ran[r.Name] || (noVerdict && states[r.Name] == Cancelled)) {
 			continue
+		}
+		// The same holds when the cancellation is read second, whatever the two
+		// ids: the order runs are listed in must not pick the state, or the API
+		// and the stored webhook copy could disagree.
+		if idle && !noVerdict && states[r.Name] == Skipped {
+			ids[r.Name] = 0
 		}
 		if !idle && !ran[r.Name] {
 			ran[r.Name] = true
@@ -760,6 +780,7 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		ids[r.Name] = r.ID
 		state := Pending
 		delete(cancelledAt, r.Name)
+		delete(skipped, r.Name)
 		if r.Status == "completed" {
 			switch r.Conclusion {
 			case "success":
@@ -773,6 +794,7 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 					skippedSuites = map[string]checkSuiteRef{}
 				}
 				skippedSuites[r.Name] = checkSuiteRef{id: r.CheckSuite.ID, app: r.App.Slug}
+				skipped[r.Name] = SkippedRun{Neutral: r.Conclusion == "neutral", CompletedAt: r.CompletedAt}
 			case "failure", "timed_out", "action_required", "startup_failure", "stale":
 				state = Red
 			}
@@ -812,8 +834,9 @@ func foldChecks(runs []checkRun, statuses []status, preserveVerdicts bool) (chec
 		states[name] = v
 		urls[name] = s.TargetURL
 		delete(cancelledAt, name)
+		delete(skipped, name)
 	}
-	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skippedSuites: skippedSuites, unfinishedSuites: unfinishedSuites, unfinishedRun: unfinishedRun}, nil
+	return checkEvidence{states: states, urls: urls, cancelled: cancelledAt, skipped: skipped, skippedSuites: skippedSuites, unfinishedSuites: unfinishedSuites, unfinishedRun: unfinishedRun}, nil
 }
 
 func (c *Client) Check(ctx context.Context, repo, sha string, required []string) (CI, error) {
@@ -877,29 +900,35 @@ func (c *Client) CheckEvidence(ctx context.Context, repo, sha string, required [
 // CheckSnapshot is CheckStates plus, for each required name whose latest run
 // on sha is cancelled, when that run completed (a zero time means GitHub gave
 // none). Both come from one read, so a run that replaces a cancelled one
-// cannot land between them.
+// cannot land between them. It does not say whether a Skipped state came from
+// a neutral run; CheckRunSnapshot does.
 func (c *Client) CheckSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]CI, map[string]time.Time, error) {
-	states, at, _, e := c.CheckRunSnapshot(ctx, repo, sha, required)
+	states, at, _, _, e := c.CheckRunSnapshot(ctx, repo, sha, required)
 	return states, at, e
 }
 
-// CheckRunSnapshot is CheckSnapshot plus whether any check run on sha has not
+// CheckRunSnapshot is CheckSnapshot plus, for each required name whose state is
+// Skipped, the run it was read from, and whether any check run on sha has not
 // completed. Required names are attached to the same read that supplies all
-// three results, including the queued change-state checks section.
-func (c *Client) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]CI, map[string]time.Time, bool, error) {
+// four results, including the queued change-state checks section.
+func (c *Client) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]CI, map[string]time.Time, map[string]SkippedRun, bool, error) {
 	ev, e := c.headChecks(context.WithValue(ctx, requiredChecksKey{}, required), repo, sha)
 	if e != nil {
-		return nil, nil, false, e
+		return nil, nil, nil, false, e
 	}
 	states := make(map[string]CI, len(required))
 	at := map[string]time.Time{}
+	skipped := map[string]SkippedRun{}
 	for _, n := range required {
 		states[n] = ev.requiredState(n)
 		if t, ok := ev.cancelled[n]; ok {
 			at[n] = t
 		}
+		if run, ok := ev.skipped[n]; ok && states[n] == Skipped {
+			skipped[n] = run
+		}
 	}
-	return states, at, ev.unfinishedRun, nil
+	return states, at, skipped, ev.unfinishedRun, nil
 }
 
 func (c *Client) headChecks(ctx context.Context, repo, sha string) (checkEvidence, error) {

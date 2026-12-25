@@ -22,7 +22,8 @@ import (
 
 // gateVerdict is the merge-gate outcome for one PR head. State is "ready",
 // "blocked" or "pending"; pending verdicts emit nothing and never merge.
-// Reasons use a closed vocabulary: check_failed:<name>, check_cancelled:<name>, check_absent:<name> (a required check
+// Reasons use a closed vocabulary: check_failed:<name>, check_cancelled:<name>, check_skipped:<name> (a required check
+// whose run was only skipped), check_absent:<name> (a required check
 // with no run or status on the head, once the head has had time to start it), base_change_dropped:<n>, base_drop_unverified:<cause> (the base-drop check could not run), threads_open:<n>,
 // blocking_findings:<n>, fix_unverifiable:<n> (blocking findings posted on a head the PR no longer holds, so a fixed line cannot clear them), triage_unanswered:<n>, finding_outside_diff:<n> (critical or high findings a pass listed in its review body because their
 // path or line is not in the diff), author_fixing, review_missing and conflict. The two graded reasons replace threads_open when the policy has a
@@ -167,8 +168,8 @@ func (s *Service) readReviewRecord(ctx context.Context, r config.Repo, pr github
 	}
 }
 
-// cancelledCheckWait is how long a cancelled required check may sit without a
-// newer run before the gate stops waiting for it and blocks.
+// cancelledCheckWait is how long a cancelled or skipped required check may sit
+// without a newer run before the gate stops waiting for it and blocks.
 const cancelledCheckWait = 30 * time.Minute
 
 // checkSnapshotter is the part of the GitHub client that returns the required
@@ -179,10 +180,12 @@ type checkSnapshotter interface {
 	CheckSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, error)
 }
 
-// checkRunSnapshotter returns required check states, cancellation times and
-// unfinished-run evidence from the same read.
+// checkRunSnapshotter returns required check states, cancellation times, the
+// runs behind the skipped states and unfinished-run evidence from the same read.
+// Evidence without it cannot tell a neutral run from a skipped one, so the gate
+// holds both.
 type checkRunSnapshotter interface {
-	CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error)
+	CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, map[string]github.SkippedRun, bool, error)
 }
 
 // absentGrace is how long a head may go without any run or status for a
@@ -196,12 +199,13 @@ const absentGrace = 20 * time.Minute
 const absentRunCeiling = 2 * time.Hour
 
 // checkJudgment is what the required checks say about a head. Failed,
-// Expired and Absent hold check_failed:<name>, check_cancelled:<name> and
-// check_absent:<name> reasons that block; Waiting holds the check_cancelled:<name>
-// reasons still inside the wait; Cancelled lists every required check whose
-// latest run is cancelled; Skipped lists the skipped or neutral ones, which
-// hold nothing; Pending is set while any check is incomplete, absent but not
-// yet due, or waiting on a rerun.
+// Expired and Absent hold the reasons that block: check_failed:<name>,
+// check_cancelled:<name> and check_skipped:<name> once their wait is over, and
+// check_absent:<name>. Waiting holds the check_cancelled:<name> and
+// check_skipped:<name> reasons still inside the wait; Cancelled lists every
+// required check whose latest run is cancelled; Skipped lists the skipped and
+// the neutral ones, of which only the neutral ones hold nothing; Pending is set
+// while any check is incomplete, absent but not yet due, or waiting on a rerun.
 type checkJudgment struct {
 	Failed, Expired, Absent, Waiting, Cancelled, Skipped []string
 	Pending                                              bool
@@ -236,11 +240,24 @@ func absentDue(states map[string]github.CI, required []string, headAge time.Dura
 
 // judgeChecks folds the required checks' states into what the gate acts on.
 // A cancelled check holds no verdict on the head: it waits for a newer run,
-// and blocks once its completion is cancelledCheckWait old. An absent check
-// waits quietly until absentIsDue, then blocks. Every gate judges checks
-// through it.
-func judgeChecks(states map[string]github.CI, required []string, cancelledAt map[string]time.Time, now time.Time, absentIsDue bool) checkJudgment {
+// and blocks once its completion is cancelledCheckWait old. A skipped check
+// does the same, but counts its wait from the later of the run's completion and
+// skipSince, the first time the gate judged it skipped: a skip left over from a
+// draft is old when the PR is made ready, and the real run appears a moment
+// later. A neutral run holds nothing. An absent check waits quietly until
+// absentIsDue, then blocks. Every gate judges checks through it.
+func judgeChecks(states map[string]github.CI, required []string, cancelledAt map[string]time.Time, skipped map[string]github.SkippedRun, skipSince map[string]time.Time, now time.Time, absentIsDue bool) checkJudgment {
 	j := checkJudgment{States: make(map[string]github.CI, len(required))}
+	// await files the reason of a check with no verdict, by the start of its
+	// wait; without a start it keeps waiting.
+	await := func(reason string, from time.Time) {
+		if !from.IsZero() && now.Sub(from) >= cancelledCheckWait {
+			j.Expired = append(j.Expired, reason)
+			return
+		}
+		j.Waiting = append(j.Waiting, reason)
+		j.Pending = true
+	}
 	for _, name := range required {
 		j.States[name] = states[name]
 		switch states[name] {
@@ -249,15 +266,18 @@ func judgeChecks(states map[string]github.CI, required []string, cancelledAt map
 		case github.Green:
 		case github.Skipped:
 			j.Skipped = append(j.Skipped, name)
+			run := skipped[name]
+			if !skipHolds(github.Skipped, run) {
+				continue
+			}
+			from := skipSince[name]
+			if !from.IsZero() && run.CompletedAt.After(from) {
+				from = run.CompletedAt
+			}
+			await("check_skipped:"+name, from)
 		case github.Cancelled:
 			j.Cancelled = append(j.Cancelled, name)
-			reason := "check_cancelled:" + name
-			if at := cancelledAt[name]; !at.IsZero() && now.Sub(at) >= cancelledCheckWait {
-				j.Expired = append(j.Expired, reason)
-			} else {
-				j.Waiting = append(j.Waiting, reason)
-				j.Pending = true
-			}
+			await("check_cancelled:"+name, cancelledAt[name])
 		case github.Absent:
 			if absentIsDue {
 				j.Absent = append(j.Absent, "check_absent:"+name)
@@ -272,7 +292,7 @@ func judgeChecks(states map[string]github.CI, required []string, cancelledAt map
 }
 
 // judgeHead reads the required checks of sha and judges them. A verdict that
-// would block on an expired cancellation or an absent check is confirmed
+// would block on an expired cancellation or skip, or an absent check, is confirmed
 // against a fresh read first, since a polled read can predate the run that
 // replaced it or the run that started late. A conflicting PR never reports an
 // absent check: GitHub runs no workflow for it, and the gate says conflict.
@@ -312,11 +332,12 @@ func (s *Service) readChecks(ctx context.Context, repo, sha string, required []s
 	var (
 		states     map[string]github.CI
 		at         map[string]time.Time
+		skipped    map[string]github.SkippedRun
 		unfinished bool
 		e          error
 	)
 	if snap, ok := s.GH.(checkRunSnapshotter); ok {
-		states, at, unfinished, e = snap.CheckRunSnapshot(ctx, repo, sha, required)
+		states, at, skipped, unfinished, e = snap.CheckRunSnapshot(ctx, repo, sha, required)
 	} else if snap, ok := s.GH.(checkSnapshotter); ok {
 		states, at, e = snap.CheckSnapshot(ctx, repo, sha, required)
 	} else {
@@ -329,11 +350,12 @@ func (s *Service) readChecks(ctx context.Context, repo, sha string, required []s
 	if e != nil {
 		return checkJudgment{}, e
 	}
-	return judgeChecks(states, required, at, s.now(), due), nil
+	now := s.now()
+	return judgeChecks(states, required, at, skipped, s.skipSince(repo, sha, required, states, skipped, now), now, due), nil
 }
 
 // mergeGate evaluates the repo session's merge gate once for head H:
-// every required check green or skipped on H (a cancelled one waits for a rerun, then blocks), no unresolved review threads (or, under a
+// every required check green or neutral on H (a cancelled or skipped one waits for a rerun, then blocks), no unresolved review threads (or, under a
 // graded policy, no unfixed blocking or unanswered triage findings), the
 // review completion marker mergewake/reviews/<pr>/<H>-done present, the
 // base branch an ancestor of H, and the PR mergeable. A review covers a patch,
