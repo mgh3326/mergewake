@@ -121,7 +121,13 @@ func (s *Service) localDiff(ctx context.Context, r config.Repo, pr github.Pull) 
 }
 
 // baseChangesDropped checks each first-parent merge's own result. A base commit
-// counts when a merge lost a line text it added. Blame at the second parent
+// counts when a merge lost a line text it added. A path whose entry (mode and
+// blob id) at the merge is the second parent's is kept: the merge has the base's
+// file as it is and lost nothing there, so under the text rule and the
+// whole-file rule alike it is not blamed, counts no lines and adds no
+// candidate. Everything below is about the other paths.
+//
+// Blame at the second parent
 // says which lines each commit owns; presence is then measured by text only,
 // once per file: the merge's tree must hold, for each such text, as many copies
 // more than the merge's first parent holds as all introduced base commits added
@@ -238,6 +244,10 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			return nil, fmt.Errorf("read merge renames for %s: %w", merge, err)
 		}
 		renames := renamedPaths(renamesText)
+		differs, err := differingPaths(git, parents[2], merge)
+		if err != nil {
+			return nil, fmt.Errorf("read what merge %s holds differently from the base: %w", merge, err)
+		}
 		forkPoint, err := field("merge-base", parents[1], parents[2])
 		if err != nil || forkPoint == "" {
 			return nil, fmt.Errorf("find fork point for merge %s", merge)
@@ -370,6 +380,9 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			}
 		}
 		for _, path := range binaryPaths {
+			if !differs[path] {
+				continue
+			}
 			mergePath := path
 			if renamed, ok := renames[path]; ok {
 				mergePath = renamed
@@ -386,7 +399,7 @@ func (s *Service) baseChangesDropped(ctx context.Context, r config.Repo, pr gith
 			for _, change := range commitChanges[commit] {
 				path := change.path
 				binary, changed := netBinary[path]
-				if binary || (!changed && markedBinary[path]) {
+				if !differs[path] || binary || (!changed && markedBinary[path]) {
 					continue
 				}
 				secondParentLines, err := fileBlame(git, parents[2], path, blames)
@@ -825,6 +838,24 @@ func readChangedPaths(git func(...string) (string, error), attributeRevision str
 		changes = append(changes, changedPath{path: fields[2], binary: fields[0] == "-" && fields[1] == "-"})
 	}
 	return changes, nil
+}
+
+// differingPaths is the paths whose entry, mode and object id, is not the same
+// in from and to: added, deleted or changed. Renames are not paired, and no
+// configuration hides a submodule, so a path that is not listed is the same in
+// both.
+func differingPaths(git func(...string) (string, error), from, to string) (map[string]bool, error) {
+	names, err := git("diff-tree", "--no-commit-id", "--no-renames", "--ignore-submodules=none", "--name-only", "-r", "-z", from, to)
+	if err != nil {
+		return nil, err
+	}
+	paths := map[string]bool{}
+	for _, path := range strings.Split(names, "\x00") {
+		if path != "" {
+			paths[path] = true
+		}
+	}
+	return paths, nil
 }
 
 // catchUpMerge is what the whole-file rule reads about one catch-up merge: the
