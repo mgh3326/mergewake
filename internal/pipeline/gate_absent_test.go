@@ -62,7 +62,12 @@ func TestGateAbsentWithinGraceStaysPending(t *testing.T) {
 func TestGateAbsentOthersCompletedIsImmediate(t *testing.T) {
 	for _, other := range []github.CI{github.Green, github.Skipped} {
 		v, _, g := absentGate(t, other, github.Absent, time.Minute)
-		if v.State != "blocked" || reasons(v) != "check_absent:PR gate" {
+		// A skipped sibling still counts as completed, and holds on its own.
+		want := "check_absent:PR gate"
+		if other == github.Skipped {
+			want += ";check_skipped:vet"
+		}
+		if v.State != "blocked" || reasons(v) != want {
 			t.Fatalf("other %s: %+v", other, v)
 		}
 		if g.commitCalls != 0 {
@@ -161,10 +166,10 @@ func TestNotifyAbsentWithinGraceIsSilent(t *testing.T) {
 }
 
 // (g) Skipped and cancelled checks keep their handling next to an absent one's
-// rules: skipped holds nothing, a young cancellation waits, an old one blocks.
+// rules: a skip waits, a young cancellation waits, an old one blocks.
 func TestGateAbsentLeavesSkippedAndCancelledAlone(t *testing.T) {
 	v, _, _ := absentGate(t, github.Green, github.Skipped, 3*absentGrace)
-	if v.State != "ready" || len(v.Reasons) != 0 || !slices.Equal(v.Review.ChecksSkipped, []string{"PR gate"}) {
+	if v.State != "pending" || reasons(v) != "check_skipped:PR gate" || !slices.Equal(v.Review.ChecksSkipped, []string{"PR gate"}) {
 		t.Fatalf("skipped: %+v", v)
 	}
 	s, g, _, _ := notifySetup(t)
@@ -247,12 +252,12 @@ type unfinishedRunGH struct {
 	err        error
 }
 
-func (g unfinishedRunGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error) {
+func (g unfinishedRunGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, map[string]github.SkippedRun, bool, error) {
 	if g.err != nil {
-		return nil, nil, g.unfinished, g.err
+		return nil, nil, nil, g.unfinished, g.err
 	}
 	states, at, err := g.fakeGH.CheckSnapshot(ctx, repo, sha, required)
-	return states, at, g.unfinished, err
+	return states, at, nil, g.unfinished, err
 }
 
 func absentWhileRunGate(t *testing.T, age time.Duration) (gateVerdict, *Service, *fakeGH) {
@@ -316,10 +321,10 @@ type changingRunSnapshotGH struct {
 	snapshotCalls int
 }
 
-func (g *changingRunSnapshotGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, bool, error) {
+func (g *changingRunSnapshotGH) CheckRunSnapshot(ctx context.Context, repo, sha string, required []string) (map[string]github.CI, map[string]time.Time, map[string]github.SkippedRun, bool, error) {
 	g.snapshotCalls++
 	states, at, err := g.fakeGH.CheckSnapshot(ctx, repo, sha, required)
-	return states, at, true, err
+	return states, at, nil, true, err
 }
 
 func TestGateUsesUnfinishedRunFromSameSnapshot(t *testing.T) {

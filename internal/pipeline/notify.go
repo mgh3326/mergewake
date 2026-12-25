@@ -242,15 +242,22 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		}
 		blockedSummary := func(reasons []string) string {
 			annotated := make([]string, 0, len(reasons))
+			skipped := false
 			for _, reason := range reasons {
 				if cancelled[reason] {
 					reason += " (rerun it)"
+				} else if strings.HasPrefix(reason, "check_skipped:") {
+					reason += " (push a commit or reopen the PR)"
+					skipped = true
 				}
 				annotated = append(annotated, reason)
 			}
 			out := strings.Join(annotated, "; ")
 			if v.Review.Block != "" {
 				out = strings.Replace(out, "review_missing", "review_missing ("+v.Review.Block+")", 1)
+			}
+			if skipped {
+				out += " | a push or a reopen starts a new run, rerunning a run whose event said draft skips again"
 			}
 			return out
 		}
@@ -927,7 +934,7 @@ func (s *Service) notifyLane(ctx context.Context, r config.Repo, pr github.Pull)
 }
 
 // authorAction reports whether summary holds a reason the PR's author fixes:
-// a conflict, findings, a failed, cancelled or absent check, or a review blocked on a
+// a conflict, findings, a failed, cancelled, skipped or absent check, or a review blocked on a
 // detail only the author can add (NotifyPR renders it "review_missing (detail)").
 func authorAction(summary string) bool {
 	for _, reason := range strings.Split(summary, "; ") {
@@ -937,7 +944,7 @@ func authorAction(summary string) bool {
 		if reason == "conflict" || strings.HasPrefix(reason, "review_missing (") {
 			return true
 		}
-		for _, prefix := range []string{"blocking_findings:", "fix_unverifiable:", "finding_outside_diff:", "triage_unanswered:", "check_failed:", "check_cancelled:", "check_absent:", "base_change_dropped:"} {
+		for _, prefix := range []string{"blocking_findings:", "fix_unverifiable:", "finding_outside_diff:", "triage_unanswered:", "check_failed:", "check_cancelled:", "check_skipped:", "check_absent:", "base_change_dropped:"} {
 			if strings.HasPrefix(reason, prefix) {
 				return true
 			}

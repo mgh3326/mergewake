@@ -14,7 +14,7 @@ import (
 var cancelNow = time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 
 // A required check's cancellation holds the verdict: it waits for a rerun,
-// then blocks. A skipped or neutral run holds nothing.
+// then blocks. A skipped one holds it the same way.
 func TestGateCancelledRequiredCheck(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
@@ -29,7 +29,7 @@ func TestGateCancelledRequiredCheck(t *testing.T) {
 		{"cancelled 5 min ago waits", github.Green, github.Cancelled, 5 * time.Minute, true, "pending", "check_cancelled:test", []string{"test"}, nil, ""},
 		{"cancelled 40 min ago blocks", github.Green, github.Cancelled, 40 * time.Minute, true, "blocked", "check_cancelled:test", []string{"test"}, nil, "check_cancelled:test (rerun it)"},
 		{"cancelled at the bound blocks", github.Green, github.Cancelled, cancelledCheckWait, true, "blocked", "check_cancelled:test", []string{"test"}, nil, "check_cancelled:test (rerun it)"},
-		{"skipped is ready", github.Green, github.Skipped, 0, true, "ready", "", nil, []string{"test"}, "1 required check(s) skipped: test"},
+		{"skipped waits", github.Green, github.Skipped, 0, true, "pending", "check_skipped:test", nil, []string{"test"}, ""},
 		{"queued", github.Green, github.Pending, 0, true, "pending", "", nil, nil, ""},
 		{"red sibling blocks, cancelled waits", github.Red, github.Cancelled, 5 * time.Minute, true, "blocked", "check_failed:vet;check_cancelled:test", []string{"test"}, nil, ""},
 		{"expired cancelled without review", github.Cancelled, github.Cancelled, 40 * time.Minute, false, "blocked", "check_cancelled:vet;check_cancelled:test;review_missing", []string{"vet", "test"}, nil, ""},
@@ -51,7 +51,7 @@ func TestGateCancelledRequiredCheck(t *testing.T) {
 			if err := s.NotifyPR(context.Background(), r, 7, Options{}); err != nil {
 				t.Fatal(err)
 			}
-			if tt.name == "skipped is ready" {
+			if tt.name == "skipped waits" {
 				var output bytes.Buffer
 				s.Out = &output
 				if err := s.Land(context.Background(), r, 7, Options{DryRun: true}); err != nil {

@@ -83,6 +83,9 @@ type Service struct {
 	// reapBinds caches each merged PR's task/job binding for reap (see
 	// reapBinding), guarded by reapBindMu.
 	reapBinds map[string]reapBinding
+	// skipSeen is when this process first judged each required check skipped,
+	// per repo and head (see skipSince), guarded by skipSeenMu.
+	skipSeen map[skipHead]skipClock
 	// Log receives the pipeline's warnings and notes; nil discards them.
 	Log *slog.Logger
 	// OutcomesChanged, when set, tells the outcome publisher that the ledger
