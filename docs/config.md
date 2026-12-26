@@ -446,7 +446,7 @@ and either is one stage error, as is a failed write.
 Once a UTC day, a whole-repository pass that is acting (`reap.act` on, no dry run
 or shadow) reports that record: it overwrites the hk note
 `mergewake/kept-worktrees/<owner>-<name>` with every kept entry, per host and
-oldest first, and then, when some checkout is newly overdue, sends one `info`
+oldest first, under a per-host count by reason (the `reason` text before its first `:`, most first; an open PR's entry counts as `open-pr`), and then, when some checkout is newly overdue, sends one `info`
 event to the repository's `lane` (the desk when it has none) with the two counts
 and the document's key, and no path or host. Newly overdue means `first_seen` is
 at least 48 h ago, `last_seen` at most 24 h ago (an older one is listed but may be
