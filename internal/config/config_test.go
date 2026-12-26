@@ -404,8 +404,12 @@ func TestReapConfig(t *testing.T) {
 				if tt.name == "archive cache paths" && (len(c.Reap.Archive.CachePaths) != 1 || c.Reap.Archive.CachePaths[0] != "vendor/cache/") {
 					t.Fatalf("cache_paths = %v", c.Reap.Archive.CachePaths)
 				}
-				if tt.name == "archive empty cache paths" && len(c.Reap.Archive.CachePaths) != 0 {
-					t.Fatalf("empty cache_paths = %v", c.Reap.Archive.CachePaths)
+				if tt.name == "archive empty cache paths" && (c.Reap.Archive.CachePaths == nil || len(c.Reap.Archive.CachePaths) != 0) {
+					// A non-nil empty list is what turns the rebuildable-tree rules off.
+					t.Fatalf("empty cache_paths = %#v", c.Reap.Archive.CachePaths)
+				}
+				if tt.name == "defaults" && (!slices.Contains(c.Reap.Archive.CachePaths, "pgdata/") || !slices.Contains(c.Reap.Archive.CachePaths, "venv/")) {
+					t.Fatalf("default cache_paths = %v", c.Reap.Archive.CachePaths)
 				}
 				if tt.name == "defaults" && c.Reap.Archive.DriveMaxFileBytes != 0 {
 					t.Fatalf("default drive_max_file_bytes = %d", c.Reap.Archive.DriveMaxFileBytes)

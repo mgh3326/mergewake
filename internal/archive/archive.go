@@ -119,10 +119,12 @@ type Archiver struct {
 	// and again after it. Refusal preserves the published result.
 	BeforeRemove func(context.Context) error
 
-	Runner            reap.Runner
-	DriveDir          string
-	SSH               string
-	Exclude           []string
+	Runner   reap.Runner
+	DriveDir string
+	SSH      string
+	Exclude  []string
+	// CachePaths are the cache directory names. A non-nil empty slice turns
+	// off the cache paths and the rebuildable-tree rules (rebuildableRules).
 	CachePaths        []string
 	TextMax           int64
 	DriveMaxFileBytes int64
@@ -231,16 +233,19 @@ type Plan struct {
 	OversizedBytes int64  `json:"oversized_bytes"`
 	Oversized      []File `json:"oversized"`
 	// OmittedMedia lists the media left on the job host (path and size only).
-	OmittedMedia      []File      `json:"omitted_media,omitempty"`
-	OmittedMediaBytes int64       `json:"omitted_media_bytes,omitempty"`
-	Move              []string    `json:"move"`
-	Text              []string    `json:"hk"`
-	Excluded          []string    `json:"excluded"`
-	ExcludedEntries   []Exclusion `json:"excluded_entries,omitempty"`
-	Skipped           []string    `json:"skipped"`
-	AppleDouble       []string    `json:"appledouble"`
-	Delete            string      `json:"delete"`
-	Newest            int64       `json:"newest_mtime"`
+	OmittedMedia      []File `json:"omitted_media,omitempty"`
+	OmittedMediaBytes int64  `json:"omitted_media_bytes,omitempty"`
+	// EmptyLockFiles counts the zero-byte lock and count files left out. They
+	// are in no list and not in Files or Bytes.
+	EmptyLockFiles  int         `json:"empty_lock_files,omitempty"`
+	Move            []string    `json:"move"`
+	Text            []string    `json:"hk"`
+	Excluded        []string    `json:"excluded"`
+	ExcludedEntries []Exclusion `json:"excluded_entries,omitempty"`
+	Skipped         []string    `json:"skipped"`
+	AppleDouble     []string    `json:"appledouble"`
+	Delete          string      `json:"delete"`
+	Newest          int64       `json:"newest_mtime"`
 	// Resume marks a job whose Drive copy and hk record already completed
 	// but whose local delete did not: applying it only deletes.
 	Resume          bool `json:"resume,omitempty"`
@@ -333,7 +338,9 @@ func cacheRoot(file string, roots []string) (string, bool) {
 		if root == "" || len(rootSegs) == 0 {
 			continue
 		}
-		for i := 0; i+len(rootSegs) <= len(segs); i++ {
+		// A root is a directory, so something must sit below its last segment:
+		// a regular file named like a cache directory matches nothing.
+		for i := 0; i+len(rootSegs) < len(segs); i++ {
 			matches := true
 			for j := range rootSegs {
 				if segs[i+j] != rootSegs[j] {
@@ -982,20 +989,6 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		return nil, err
 	}
 	sort.Slice(p.ExcludedEntries, func(i, j int) bool { return p.ExcludedEntries[i].Path < p.ExcludedEntries[j].Path })
-	cacheCounts := map[string]int{}
-	for _, f := range files {
-		// A file inside a nested checkout stays under that checkout's git-tracked entry.
-		if inCheckout(f.Path, checkouts) {
-			continue
-		}
-		if root, ok := cacheRoot(f.Path, a.CachePaths); ok && f.kind == 'f' {
-			cacheCounts[root]++
-		}
-	}
-	for root, count := range cacheCounts {
-		p.ExcludedEntries = append(p.ExcludedEntries, Exclusion{Path: root, Reason: "cache", Files: count})
-	}
-	sort.Slice(p.ExcludedEntries, func(i, j int) bool { return p.ExcludedEntries[i].Path < p.ExcludedEntries[j].Path })
 	for _, f := range files {
 		if f.Mtime > p.Newest {
 			p.Newest = f.Mtime
@@ -1033,6 +1026,9 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		}
 		prior = &m
 	}
+	rules := a.rebuildableRules(files, checkouts, prior)
+	p.ExcludedEntries = append(p.ExcludedEntries, rules.exclusions(a, files, checkouts)...)
+	sort.Slice(p.ExcludedEntries, func(i, j int) bool { return p.ExcludedEntries[i].Path < p.ExcludedEntries[j].Path })
 	omit := a.OmitMedia && !a.keepWhole(job, files)
 	// Every entry is classified before any content is read, so the job's text
 	// candidates go to the host as one read. The exclusion entries and the
@@ -1059,7 +1055,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			return nil, &Skip{"manifest-collision"}
 		case inCheckout(f.Path, checkouts):
 			continue
-		case isCachePath(f.Path, a.CachePaths):
+		case rules.covers(a, f.Path):
 			continue
 		case Credential(f.Path):
 			d.reason = "credential-path"
@@ -1072,6 +1068,10 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			// macOS writes ._X beside X. Copied to a Drive folder, a ._X
 			// whose X is absent can fold into X's metadata and vanish.
 			d.reason, d.appleDouble = "appledouble", true
+		case rules.lockRule && emptyLockFile(f):
+			// A lock or count file with no bytes carries no state worth a copy.
+			p.EmptyLockFiles++
+			continue
 		case omit && isMedia(f) && !manifestCopies(prior, f.Path):
 			// Media stays on the job host and leaves with the folder. A
 			// resumed archive that copied this file keeps it copied.
@@ -1254,6 +1254,11 @@ func (m *manifest) matches(p *Plan, cachePaths []string) (*manifest, bool) {
 		}
 	}
 	if m.Job != p.Job || m.Host != p.Host || m.Task != p.Task || len(files) != len(p.Move) || len(oversized) != len(p.Oversized) || !sameStrings(excluded, p.Excluded) || !sameStrings(skipped, p.Skipped) || !sameStrings(appleDouble, p.AppleDouble) || !sameSizedFiles(omitted, p.OmittedMedia) {
+		return nil, false
+	}
+	// The directories left out and the lock count are part of what the record
+	// says was left out, so a resume must find the same ones.
+	if m.EmptyLockFiles != p.EmptyLockFiles || !sameExclusions(detectedEntries(m.ExcludedEntries), detectedEntries(p.ExcludedEntries)) {
 		return nil, false
 	}
 	for i, f := range oversized {
@@ -1588,6 +1593,8 @@ type manifest struct {
 	// OmittedMedia lists the media left on the job host (path and size only).
 	OmittedMedia      []File `json:"omitted_media,omitempty"`
 	OmittedMediaBytes int64  `json:"omitted_media_bytes,omitempty"`
+	// EmptyLockFiles counts the zero-byte lock and count files left out; absent when 0.
+	EmptyLockFiles int `json:"empty_lock_files,omitempty"`
 }
 
 // commentFiles bounds the per-file sha256 list in the hk comment; the full
@@ -1697,6 +1704,9 @@ func (a *Archiver) publish(ctx context.Context, p *Plan, m *manifest, addComment
 	fmt.Fprintf(&summary, "job: %s\ntask: %s\ndrive_dir: %s\nmanifest_sha256: %s\nfiles: %d\ntotal_bytes: %d\n", p.Job, p.Task, p.Dest, manifestSHA, len(m.Files), m.TotalBytes)
 	if len(m.OmittedMedia) > 0 {
 		fmt.Fprintf(&summary, "omitted_media: %d files %d bytes\n", len(m.OmittedMedia), m.OmittedMediaBytes)
+	}
+	if m.EmptyLockFiles > 0 {
+		fmt.Fprintf(&summary, "empty_lock_files: %d\n", m.EmptyLockFiles)
 	}
 	fmt.Fprintf(&summary, "excluded (%d):\n", len(m.ExcludedEntries))
 	for _, x := range m.ExcludedEntries {
@@ -1812,7 +1822,7 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 	}
 	m := manifest{Version: 2, Job: p.Job, Host: p.Host, Task: p.Task, Source: p.Dir, SourceInstance: instance, ArchivedAt: now.UTC().Format(time.RFC3339),
 		Files: []File{}, Oversized: oversized, Excluded: p.Excluded, ExcludedEntries: p.ExcludedEntries, Skipped: p.Skipped, AppleDouble: p.AppleDouble,
-		OmittedMedia: p.OmittedMedia, OmittedMediaBytes: p.OmittedMediaBytes}
+		OmittedMedia: p.OmittedMedia, OmittedMediaBytes: p.OmittedMediaBytes, EmptyLockFiles: p.EmptyLockFiles}
 	moving := map[string]bool{}
 	for _, rel := range p.Move {
 		moving[rel] = true
@@ -1860,6 +1870,13 @@ func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (
 	sum := sha256.Sum256(p.doneRaw)
 	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(view.Files), Bytes: view.TotalBytes, Manifest: hex.EncodeToString(sum[:]), Excluded: view.Excluded, Retained: view.Retained,
 		OmittedMediaFiles: len(view.OmittedMedia), OmittedMediaBytes: view.OmittedMediaBytes}
+	kept, err := a.keptUnchanged(ctx, p, m)
+	if err != nil {
+		return nil, err
+	}
+	if !kept {
+		return res, &Skip{"drive-dir-exists"}
+	}
 	for _, f := range view.Files {
 		if src[f.Path] != f.SHA256 && !isCachePath(f.Path, a.CachePaths) {
 			cur, err := a.instance(ctx, p.host.SSH, p.Dir)
@@ -1978,8 +1995,10 @@ func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) er
 			}
 		}
 	}
-	if len(p.Move) > 0 {
-		current, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
+	// Copies a resume leaves out as cache files are compared with the copies.
+	names := append(append([]string(nil), p.Move...), a.keptCopies(p, m)...)
+	if len(names) > 0 {
+		current, err := a.hashes(ctx, p.host.SSH, p.Dir, names)
 		if err != nil {
 			return err
 		}
@@ -1987,7 +2006,7 @@ func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) er
 		for _, f := range m.Files {
 			archived[f.Path] = f.SHA256
 		}
-		for _, name := range p.Move {
+		for _, name := range names {
 			if current[name] != archived[name] {
 				return &Skip{"job-changed"}
 			}

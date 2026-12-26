@@ -828,7 +828,7 @@ A single PR's fetch failure never aborts the pass.
 | `exclude` | `['pw-rollout-*', 'pw-hk*', 'events-lane']` | Shell globs matched against job directory names and skipped before per-job host inspection. An explicit empty list disables exclusions; invalid globs are configuration errors. |
 | `drop` | `[]` | Host and job-name glob pairs eligible for deletion without Drive or hk upload, after age, pane, events, regular-file, and no-checkout checks. |
 | `max_drops_per_run` | `2000` | Maximum matching job dirs dropped in one archive-jobs run. |
-| `cache_paths` | Built-in Go, Node, Python, and tool cache directories | Directory paths matched by complete path segments inside the job folder. Matching files are excluded from Drive and listed once per matched cache root with reason `cache` and a file count. An explicit empty list disables cache exclusions; entries must be relative directory paths ending in `/` (maximum 64, each at most 4096 bytes). |
+| `cache_paths` | Built-in Go, Node, Python, and tool cache directories | Directory paths matched by complete path segments inside the job folder. Matching files are excluded from Drive and listed once per matched cache root with reason `cache` and a file count. An explicit empty list disables cache exclusions and the rebuildable-tree rules below; entries must be relative directory paths ending in `/` (maximum 64, each at most 4096 bytes). |
 | `omit_media` | `false` | When `true`, a job folder's images and video are not copied to Drive. They stay on the job host and are deleted with the folder; the record names only the count and bytes. The rule and its exceptions are in step 1 below. Off, the archive copies media as before. |
 | `media_keep` | `[]` | Shell globs matched against job names, as `exclude` is. A job whose name matches is copied whole, media included, even with `omit_media` on. Invalid globs are configuration errors. |
 
@@ -836,7 +836,24 @@ The built-in `cache_paths` are `pkg/mod/`, `go-build/`, `.gocache/`,
 `gocache/`, `node_modules/`, `.npm/`, `.pnpm-store/`, `.yarn/cache/`,
 `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`,
 `.venv/`, `.cache/`, `.gradle/caches/`, `.m2/repository/`,
-`.cargo/registry/`, `.cargo/git/`, and `Library/Caches/`.
+`.cargo/registry/`, `.cargo/git/`, `Library/Caches/`, `pgdata/`, and `venv/`.
+
+The rebuildable-tree rules leave out two more kinds of directory, found from
+the listing alone without reading content. A directory that holds a regular
+file `pyvenv.cfg` directly in it is a Python environment (reason
+`python-venv`). A directory that holds a regular file `PG_VERSION` directly in
+it, with at least one listed entry below its `global/`, is a PostgreSQL data
+directory (reason `postgres-data`). The job root is never such a directory,
+and a marker inside a nested checkout does not count. Everything below a
+detected directory is left out with it, counted in one `excluded_entries`
+entry with its regular-file count. Zero-byte regular files whose base name
+starts with `.` and ends in `.lock` or `.count` are left out and only counted,
+as `empty_lock_files`. Of a cache root and a detected directory that both hold
+a file, the shorter one owns it and a tie goes to the cache root, so a cache
+directory inside a detected one counts for that one. An explicit empty
+`cache_paths: []` turns off the cache names and both rules; a non-empty list
+replaces only the names. The rules hold for every job folder, including one
+copied whole by `media_keep` or `KEEP-WHOLE`.
 
 A panewire job dir (`<jobs>/<job>` on a `hosts[]` entry) is archived as one
 unit. Directories containing a `.git` file or directory are named as
@@ -890,7 +907,8 @@ Archiving runs these steps in order:
    whole. A folder is copied whole when it has no entry under `events/` (not
    made by a panewire job), when its name matches `media_keep`, or when it has
    a regular file named `KEEP-WHOLE` at its root. The media rule comes after the
-   checkout, cache, credential, non-regular and AppleDouble rules and before
+   checkout, cache, detected-directory, credential, non-regular, AppleDouble
+   and empty-lock rules and before
    `drive_max_file_bytes`, so a large video is omitted media, not oversized, and
    is not hashed. Omitted media is not listed in `files`, `oversized`,
    `excluded` or `excluded_entries`; the plan and manifest list it in
@@ -905,14 +923,18 @@ Archiving runs these steps in order:
   `archive/no-task/<host>-<job>` without a task comment. A destination that already holds a `manifest.json` is
    a finished archive: when that manifest names the same job, host and task
    with the same archived files, oversized paths, sizes and fingerprints, and
-   the same excluded, skipped, AppleDouble and omitted-media lists, the plan is a delete-only
+   the same excluded, skipped, AppleDouble and omitted-media lists, the same detected directories and empty-lock count, the plan is a delete-only
    `resume` (contents must still match the manifest). A media file the
    manifest lists under `files` stays copied on resume even with `omit_media`
    on, and its sha256 is checked before the delete; a file the manifest lists
    under `omitted_media` must still be omitted, with the same path and size, or
    the archive keeps the folder as `drive-dir-exists`. A resume reports the
-   omitted counts of the manifest;
-   otherwise it is skipped as
+   omitted counts of the manifest. A manifest without `python-venv` or
+   `postgres-data` entries turns the directory rule off for its folder, and
+   one without `empty_lock_files` turns the lock rule off; those files are
+   compared as copied files, with sha256 checked before the delete. A manifest
+   with such entries leaves out exactly those directories, with their counts,
+   and the lock count must match; otherwise it is skipped as
    `drive-dir-exists`. Publication is serialized with an owner/timestamp lock
    under the archive's `.locks` directory, outside task/job names; a lock older
    than 24 hours is reclaimable, and a live lock is reported as
@@ -944,17 +966,21 @@ Archiving runs these steps in order:
    recorded or sent to hk. A directory containing a `.git` entry is excluded
    as one `git-tracked` entry with its file count. Credential paths, non-regular
    entries, AppleDouble files and oversized files retain their existing rules.
-   Cache paths from `reap.archive.cache_paths` are excluded as directory roots;
-   the built-in list is documented above and an explicit empty list disables it.
+   Cache paths from `reap.archive.cache_paths` and the detected directories are
+   excluded as directory roots; the built-in list is documented above and an
+   explicit empty list disables it and the rebuildable-tree rules.
 5. **Record**: no file bytes are uploaded to hk. The Drive `manifest.json`
    keeps the existing fields and meanings (`job`, `host`, `task`, `source`,
    `files`, `total_bytes`, `oversized`, `excluded`, `skipped`, `appledouble`)
    and adds `excluded_entries`, with path, reason and optional file count.
    Reasons include `credential-path`, `git-tracked`, `secret-like:<pattern>`,
-   `appledouble`, `oversized`, and `non-regular`. One hk note document per
+   `appledouble`, `oversized`, `non-regular`, `python-venv` and
+   `postgres-data`. The manifest also has `empty_lock_files`, a count absent
+   when zero. One hk note document per
    job (`archive/<task-id>/<job>`) contains counts, bytes, excluded names and
    reasons, Drive path and manifest sha256; with omitted media it also has the
-   one `omitted_media` count line. Unsafe checkouts record their state
+   one `omitted_media` count line, and with empty lock files one
+   `empty_lock_files: <n>` line. Unsafe checkouts record their state
    on the corresponding `git-tracked` exclusion. A short task comment names that
    document and Drive path. Replays after the published manifest resume only
    the delete and do not rewrite either hk record.
@@ -964,7 +990,8 @@ Archiving runs these steps in order:
 7. **Delete**: the job dir is listed again and must be unchanged outside
    nested checkouts — a file added or modified since the plan was never
    archived, so the job is kept as `job-changed`, including oversized files and
-   omitted media (compared by path, size and mtime).
+   omitted media, and the files left out by the rebuildable-tree rules (compared
+   by path, size and mtime).
    Checkout state is read for the manifest, but does not block source deletion.
    The job dir is removed with `rm -rf`. If that first removal fails, owner write and search
    permissions are restored on directories and regular files inside the job
