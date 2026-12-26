@@ -96,8 +96,20 @@ func decideKeptWorktrees(repo string, seen workerSeen, prev keptWorktrees, now t
 	return keptWorktreesDocument(repo, seen, next.Listed, now), newly, next
 }
 
+// keptReason is the reason an entry counts under in the document's count table:
+// the reason's text before its first ':', and open-pr for an open PR's entry
+// whatever its reason names.
+func keptReason(e workerSeenEntry) string {
+	if e.OpenPR || e.Reason == "open-pr" {
+		return "open-pr"
+	}
+	reason, _, _ := strings.Cut(e.Reason, ":")
+	return reason
+}
+
 // keptWorktreesDocument is the Markdown list of the record's entries, per host,
-// oldest first. It is operator-facing, so Korean.
+// oldest first, with each host's count by reason above its rows. It is
+// operator-facing, so Korean.
 func keptWorktreesDocument(repo string, seen workerSeen, listed int, now time.Time) []byte {
 	stamp := func(t time.Time) string {
 		if t.IsZero() {
@@ -118,6 +130,17 @@ func keptWorktreesDocument(repo string, seen workerSeen, listed int, now time.Ti
 		fmt.Fprintf(&b, "\n## 호스트 %s\n\n- 마지막 전체 목록 확인(`listed_at`): %s\n", host, stamp(h.ListedAt))
 		if len(h.Entries) == 0 {
 			continue
+		}
+		counts := map[string]int{}
+		for _, e := range h.Entries {
+			counts[keptReason(e)]++
+		}
+		reasons := slices.SortedFunc(maps.Keys(counts), func(a, c string) int {
+			return cmp.Or(cmp.Compare(counts[c], counts[a]), cmp.Compare(a, c))
+		})
+		b.WriteString("\n| 사유 | 개수 |\n|---|---|\n")
+		for _, r := range reasons {
+			fmt.Fprintf(&b, "| %s | %d |\n", cell(r), counts[r])
 		}
 		paths := slices.SortedFunc(maps.Keys(h.Entries), func(a, c string) int {
 			return cmp.Or(h.Entries[a].FirstSeen.Compare(h.Entries[c].FirstSeen), cmp.Compare(a, c))
