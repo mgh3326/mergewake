@@ -27,7 +27,7 @@ func (s *Service) writeGate(_ context.Context, r config.Repo, pr github.Pull, ba
 	if w == nil {
 		return
 	}
-	at := time.Now().UTC()
+	at := s.now().UTC()
 	// ReadFile is keyed by the immutable base and uses the GitHub object cache.
 	// Failure to observe the policy revision never affects the decision.
 	w.Async(func() {

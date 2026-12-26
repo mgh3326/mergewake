@@ -275,6 +275,12 @@ func TestLoadReviewFirstRoundGrade(t *testing.T) {
 			t.Fatalf("%q: err = %v", bad, err)
 		}
 	}
+	// Several bad entries always report the same one.
+	for range 30 {
+		if _, err := load("  first_round_grade: {S: Z, Q: A, B: Y}\n"); err == nil || !strings.Contains(err.Error(), `entry "B"`) {
+			t.Fatalf("err = %v, want entry B", err)
+		}
+	}
 }
 
 func TestReviewerArgs(t *testing.T) {

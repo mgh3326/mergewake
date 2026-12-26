@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -252,7 +253,8 @@ func (s *Store) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
-	for name, r := range s.repos {
+	for _, name := range slices.Sorted(maps.Keys(s.repos)) {
+		r := s.repos[name]
 		if !r.dirty {
 			continue
 		}
@@ -322,7 +324,8 @@ func (s *Store) UsablePR(repo string, n int) (PR, bool) {
 	return clonePR(*p), true
 }
 
-// PRForHead names the stored PR whose head is sha, or 0.
+// PRForHead names the stored PR whose head is sha, or 0. Several PRs can share
+// a head; the lowest number is named.
 func (s *Store) PRForHead(repo, sha string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,12 +333,13 @@ func (s *Store) PRForHead(repo, sha string) int {
 	if e != nil {
 		return 0
 	}
+	found := 0
 	for n, p := range r.PRs {
-		if p.HeadSHA == sha {
-			return n
+		if p.HeadSHA == sha && (found == 0 || n < found) {
+			found = n
 		}
 	}
-	return 0
+	return found
 }
 
 // PRsForHead returns every open PR currently associated with sha.

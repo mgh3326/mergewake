@@ -388,7 +388,7 @@ func (c *Client) Pull(ctx context.Context, repo string, n int) (Pull, error) {
 		if e != nil {
 			return p, e
 		}
-		c.writePull(ctx, repo, p, time.Now().UTC(), changeSource(ctx), "")
+		c.writePull(ctx, repo, p, c.now().UTC(), changeSource(ctx), "")
 		return p, nil
 	})
 }

@@ -80,7 +80,7 @@ func (c *Client) writeThreads(ctx context.Context, repo string, n int, fb Review
 	if c.Changes == nil || len(fb.Threads) > 300 {
 		return
 	}
-	at := time.Now().UTC()
+	at := c.now().UTC()
 	threads := make([]map[string]any, 0, len(fb.Threads))
 	for _, t := range fb.Threads {
 		item := map[string]any{"thread_id": t.ID, "path": t.Path, "resolved": t.IsResolved, "outdated": t.IsOutdated, "comment_count": len(t.Comments), "author_kind": "human"}
@@ -261,7 +261,7 @@ func (c *Client) writePostedFindings(repo string, n int, sha string, findings []
 	if c.Changes == nil || len(findings) > 200 {
 		return
 	}
-	at := time.Now().UTC()
+	at := c.now().UTC()
 	findings = append([]Finding(nil), findings...)
 	key := fmt.Sprintf("%s#%d", repo, n)
 	c.changeJobsMu.Lock()
@@ -390,7 +390,7 @@ func (c *Client) writeChecks(ctx context.Context, repo, sha string, runs []check
 	for _, name := range slices.Sorted(maps.Keys(latest)) {
 		checks = append(checks, latest[name].item)
 	}
-	at := time.Now().UTC()
+	at := c.now().UTC()
 	prefix := repo + "\x00"
 	c.changeHeads.Range(func(k, v any) bool {
 		key := k.(string)

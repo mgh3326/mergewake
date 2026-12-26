@@ -1378,7 +1378,8 @@ func validateReview(c *Config) error {
 	if c.Review.FirstRoundGrade == nil {
 		c.Review.FirstRoundGrade = map[string]string{"B": "A", "C": "A"}
 	}
-	for pr, asked := range c.Review.FirstRoundGrade {
+	for _, pr := range slices.Sorted(maps.Keys(c.Review.FirstRoundGrade)) {
+		asked := c.Review.FirstRoundGrade[pr]
 		if !ValidGrade(pr) || !ValidGrade(asked) {
 			return fmt.Errorf("invalid review.first_round_grade entry %q: %q (grades: %s)", pr, asked, strings.Join(grades, ", "))
 		}

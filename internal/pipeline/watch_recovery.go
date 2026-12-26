@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -293,7 +295,8 @@ func (s *watchStream) confirmRecovery(ctx context.Context, r config.Repo, p poli
 	// every ready result is collected before a timeout is reported; otherwise a
 	// completed mixed result is lost behind the timeout.
 	var timedOut []string
-	for sha, at := range st.Pending {
+	for _, sha := range slices.Sorted(maps.Keys(st.Pending)) {
+		at := st.Pending[sha]
 		state, ready, e := s.rerunOutcome(ctx, reader, r, sha, names, at, st.PendingRuns[sha])
 		if e != nil {
 			return st, false, "", false, e
