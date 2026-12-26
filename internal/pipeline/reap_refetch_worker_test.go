@@ -111,7 +111,7 @@ func TestReapRefetchLearnsWorkerBranchFromOneFetch(t *testing.T) {
 func TestReapRefetchSkipsPRTheLogKnowsAsWorkers(t *testing.T) {
 	old := time.Now().Add(-25 * time.Hour).UTC()
 	for name, other := range map[string]reapReceipt{
-		"remove-worktree": {Time: old, Action: "remove-worktree", Repo: testRepo.Name, PR: refetchPR, Host: "local", Worktree: "/gone.wt", Branch: "wk/x", Result: "removed"},
+		"remove-worktree": {Time: old, Action: "remove-worktree", Repo: testRepo.Name, PR: refetchPR, Host: "local", Worktree: "/kept.wt", Branch: "wk/x", Result: "skipped", Reason: "dirty"},
 		"reviewer-cleanup": {Time: old, Action: "reviewer-cleanup", Repo: testRepo.Name, PR: refetchPR, Host: "local", Label: "rv-40",
 			Worktree: "/work/rv-40" + reviewerCheckoutSuffix, Branch: "wk/x", Result: "removed", Reason: "pane gone"},
 		// Legacy sweep rows stay out of the replay, yet their branch counts.
