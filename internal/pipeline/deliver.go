@@ -158,7 +158,10 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	if done {
 		followErr = errors.Join(followErr, s.trackHead(ctx, r, pr, !openBlocking, s.openLowerFindings(fb, verify), o))
 	}
-	st := s.loadRoundRuleState(r.Name, n)
+	st, e := s.readRoundRuleState(r.Name, n)
+	if e != nil {
+		return errors.Join(followErr, e)
+	}
 	consultRound := s.Config.Review.RoundRuleConsult()
 	ladderRound := s.Config.Review.RoundRuleLadder()
 	// Persist the ladder transition before processing prior deliveries: a
@@ -906,7 +909,13 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			d.AckedAt, d.AckBy, changed = now, "inbox", true
 			errs = append(errs, s.audit(r.Name, "findings-acked", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "head": d.Head}, o.DryRun))
 		case d.ResentAt.IsZero() && now.Sub(d.SentAt) >= window:
-			if landed || s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+			if landed {
+				continue
+			}
+			if st, err := s.readRoundRuleState(r.Name, pr.Number); err != nil {
+				errs = append(errs, err)
+				continue
+			} else if st.ladderHoldActive(now) {
 				continue
 			}
 			if err := resolve(); err != nil {
@@ -938,7 +947,13 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			d.ResentAt, changed = now, true
 			errs = append(errs, s.audit(r.Name, "findings-resent", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane}, o.DryRun))
 		case !d.ResentAt.IsZero() && d.ReroutedAt.IsZero():
-			if landed || s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+			if landed {
+				continue
+			}
+			if st, err := s.readRoundRuleState(r.Name, pr.Number); err != nil {
+				errs = append(errs, err)
+				continue
+			} else if st.ladderHoldActive(now) {
 				continue
 			}
 			// The author this delivery went to has finished and left no pane:

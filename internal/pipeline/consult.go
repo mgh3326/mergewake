@@ -130,7 +130,12 @@ func (s *Service) hubConsultStep(ctx context.Context, r config.Repo, pr github.P
 
 	// The caller's copy may be stale: another evaluation of this PR can
 	// settle between the caller's load and this lock.
-	*st = s.loadRoundRuleState(r.Name, pr.Number)
+	stored, err := s.readRoundRuleState(r.Name, pr.Number)
+	if err != nil {
+		s.roundRuleStateError(r.Name, pr.Number, err, o.DryRun)
+		return "", true
+	}
+	*st = stored
 
 	// A file written before the head key existed adopts the current head for
 	// an outstanding row, so an upgrade resumes it instead of orphaning it.
@@ -157,7 +162,7 @@ func (s *Service) hubConsultStep(ctx context.Context, r config.Repo, pr github.P
 		// Remember it: a force-push back to the requested head must not turn a
 		// carried row into one this pass may replay.
 		st.HubConsultCarried = true
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	}
 
 	// An owed consult is advanced on every pass, whatever the current round
@@ -232,7 +237,7 @@ func (s *Service) hubConsultAdvance(ctx context.Context, r config.Repo, pr githu
 				if st.HubConsultState == "" {
 					st.HubConsultState = "queued"
 				}
-				_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+				s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 				_ = s.audit(r.Name, "consult-recovered", map[string]any{"pr": pr.Number, "id": id, "head": st.HubConsultHead}, o.DryRun)
 				return s.hubConsultPoll(ctx, r, pr, o, st, now)
 			}
@@ -242,7 +247,7 @@ func (s *Service) hubConsultAdvance(ctx context.Context, r config.Repo, pr githu
 			if st.HubConsultReason == "" {
 				st.HubConsultReason = "no consult row within " + s.Config.Review.RoundRuleHubConsultWait().String()
 			}
-			_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+			s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 			_ = s.audit(r.Name, "consult-outcome", map[string]any{"pr": pr.Number, "state": "wait-expired", "reason": st.HubConsultReason}, o.DryRun)
 			return st.hubConsultDirective(pr.Head.SHA), false
 		}
@@ -306,7 +311,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 	if task == "" {
 		st.HubConsultDone = true
 		st.HubConsultReason = "PR carries no Mergewake-Task trailer"
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 		_ = s.audit(r.Name, "consult-skipped", map[string]any{"pr": pr.Number, "reason": st.HubConsultReason}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
@@ -368,7 +373,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 		// One printable line: the reason ends up in a panewire lane event,
 		// which refuses control bytes (emitSafe, as the round hold does).
 		st.HubConsultReason = fmt.Sprintf("consult request failed (rc %d): %s", rc, clip(emitSafe(detail), 200))
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 		_ = s.audit(r.Name, "consult-request-failed", map[string]any{"pr": pr.Number, "rc": rc, "error": integrations.Detail(err), "output": detail}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
@@ -381,7 +386,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 		}
 		st.HubConsultDone = true
 		st.HubConsultReason = reason
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 		_ = s.audit(r.Name, "consult-request-failed", map[string]any{"pr": pr.Number, "rc": 0, "error": reason}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
@@ -422,7 +427,7 @@ func (s *Service) hubConsultPoll(ctx context.Context, r config.Repo, pr github.P
 	if now.Sub(st.HubConsultAt) >= wait {
 		st.HubConsultDone = true
 		st.HubConsultReason = fmt.Sprintf("no terminal state within %s (last state %s)", wait, st.HubConsultState)
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 		_ = s.audit(r.Name, "consult-outcome", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "state": "wait-expired", "reason": st.HubConsultReason}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
@@ -445,7 +450,7 @@ func (s *Service) hubConsultPoll(ctx context.Context, r config.Repo, pr github.P
 		_ = s.audit(r.Name, "consult-state", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "from": st.HubConsultState, "to": row.State}, o.DryRun)
 	}
 	s.hubConsultApply(st, row)
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	return s.hubConsultSettle(ctx, r, pr, o, st)
 }
 
@@ -480,7 +485,7 @@ func (s *Service) hubConsultSettle(ctx context.Context, r config.Repo, pr github
 	if st.HubConsultState != "answered" && st.HubConsultReason == "" {
 		st.HubConsultReason = "hub consult " + st.HubConsultState
 	}
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	_ = s.audit(r.Name, "consult-outcome", map[string]any{
 		"pr": pr.Number, "id": st.HubConsultID, "state": st.HubConsultState,
 		"answer_doc": st.HubConsultAnswerDoc, "reason": st.HubConsultReason,
@@ -499,7 +504,7 @@ func (s *Service) hubConsultSupersede(ctx context.Context, r config.Repo, pr git
 	st.HubConsultOwed = false
 	st.HubConsultState = "superseded"
 	st.HubConsultReason = fmt.Sprintf("superseded by head %s (requested for %s)", short7(pr.Head.SHA), short7(prev))
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	_ = s.audit(r.Name, "consult-superseded", map[string]any{
 		"pr": pr.Number, "id": st.HubConsultID, "head": prev, "new_head": pr.Head.SHA,
 	}, o.DryRun)
@@ -520,7 +525,11 @@ func (s *Service) hubConsultCommentRetry(ctx context.Context, r config.Repo, pr 
 		return
 	}
 	defer unlock()
-	st := s.loadRoundRuleState(r.Name, pr.Number)
+	st, err := s.readRoundRuleState(r.Name, pr.Number)
+	if err != nil {
+		s.roundRuleStateError(r.Name, pr.Number, err, o.DryRun)
+		return
+	}
 	if !st.HubConsultDone || st.HubConsultCommented || st.HubConsultID == "" {
 		return
 	}
@@ -563,7 +572,7 @@ func (s *Service) hubConsultComment(ctx context.Context, r config.Repo, pr githu
 		return true
 	}
 	st.HubConsultCommented = true
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	return false
 }
 

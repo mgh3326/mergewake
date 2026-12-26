@@ -420,7 +420,10 @@ func (s *Service) verdictEvent(ctx context.Context, r config.Repo, pr github.Pul
 		return "", "", false, e
 	}
 	if state == "blocked" && findingsBlocked {
-		st := s.loadRoundRuleState(r.Name, pr.Number)
+		st, err := s.readRoundRuleState(r.Name, pr.Number)
+		if err != nil {
+			return "", "", false, err
+		}
 		ownerDestination := s.knownOwnerDestination(r, lane)
 		holding := st.ladderHoldActive(s.now())
 		if !ownerDestination && holding && !designDispute {

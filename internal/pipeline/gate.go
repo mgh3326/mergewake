@@ -413,7 +413,10 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		// Keep the CI verdict while independently checking an existing
 		// round hold against the same evidence used after CI settles.
 		s.readReviewRecord(ctx, r, pr, &v)
-		st := s.loadRoundRuleState(r.Name, pr.Number)
+		st, err := s.readRoundRuleState(r.Name, pr.Number)
+		if err != nil {
+			return v, err
+		}
 		if st.held() && (!st.released() || st.HoldCount == 0 || st.reholdDue(v.Review.Rounds, s.Config.Review.RoundRuleReholdEvery())) {
 			review, err := s.mergeGateReview(ctx, r, pr, p, baseHead, v, true, dryRun)
 			if err != nil {
