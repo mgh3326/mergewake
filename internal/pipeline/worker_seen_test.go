@@ -465,7 +465,7 @@ func TestWorkerSeenRemovedCheckout(t *testing.T) {
 	}
 	wantLine := map[string]any{"action": "worker-worktrees", "repo": testRepo.Name, "host": "node", "apply": true,
 		"listed": 3.0, "candidates": 2.0, "removed": 1.0, "kept": map[string]any{"skipped|job-active": 1.0},
-		"due": 0.0, "share_ms": 0.0}
+		"not_due": 0.0, "due": 0.0, "share_ms": 0.0}
 	got := f.summary(t, "node")
 	// used_ms is real wall time here.
 	if _, ok := got["used_ms"].(float64); !ok {

@@ -5,6 +5,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/fsutil"
@@ -14,8 +15,9 @@ import (
 // The receipt log holds only changed rows, so it cannot say which worker
 // checkouts are still there: one deleted by hand gets no closing row. The
 // worker stage therefore keeps, per repository, what its listings last saw on
-// each host. No removal, row or cursor reads the file; the stage reads it only
-// to divide its time between the hosts (workerHostShare).
+// each host. No removal rule reads the file. The stage reads it to divide its
+// time between the hosts (workerHostShare) and to order and choose each host's
+// candidates (workerOrder).
 
 // workerSeen is the file worker-worktrees-seen.json.
 type workerSeen struct {
@@ -43,24 +45,62 @@ type workerSeenEntry struct {
 	OpenPR    bool      `json:"open_pr,omitempty"`
 }
 
-// workerDueAge is the age from which a judged checkout is due again.
-const workerDueAge = 6 * time.Hour
+// A judged checkout is due again at the due age of the reason it was kept for:
+// workerRetryAge when the answer was not there yet, workerDueAge for every other
+// reason.
+const (
+	workerDueAge   = 6 * time.Hour
+	workerRetryAge = time.Hour
+)
+
+// workerDueAgeOf is the due age of a recorded reason, read up to its first ':'.
+// A reason not named here, an unknown one included, has workerDueAge.
+func workerDueAgeOf(reason string) time.Duration {
+	reason, _, _ = strings.Cut(reason, ":")
+	switch reason {
+	case
+		// What is waited for can happen on its own.
+		"watch-pending", "too-young", "recovery-open", "job-active", "pane-in-use", "pane-scan-failed", "busy",
+		// A read, or a call of the node, that failed.
+		"ancestry-unread", "verdict-unread", "open-pr-unread", "revert-check-failed", "merge-commit-unknown",
+		"merged-at-unknown", "job-unreadable", "job-binding-error", "status-check-failed", "git-failed",
+		"worktree-inspect-error", "guard-error":
+		return workerRetryAge
+	}
+	return workerDueAge
+}
+
+// workerDueByAge reports whether a judgment made at judgedAt, which kept the
+// checkout for reason, is due again at now. One dated after now is due.
+func workerDueByAge(reason string, judgedAt, now time.Time) bool {
+	return judgedAt.After(now) || now.Sub(judgedAt) >= workerDueAgeOf(reason)
+}
 
 // workerSeenDue counts the entries of h that are due at now: no open PR, and
-// never judged or judged workerDueAge or longer ago.
+// never judged or due by age.
 func workerSeenDue(h workerSeenHost, now time.Time) int {
 	n := 0
 	for _, e := range h.Entries {
-		if !e.OpenPR && (e.JudgedAt.IsZero() || now.Sub(e.JudgedAt) >= workerDueAge) {
+		if !e.OpenPR && (e.JudgedAt.IsZero() || workerDueByAge(e.Reason, e.JudgedAt, now)) {
 			n++
 		}
 	}
 	return n
 }
 
-// dueCounts is each recorded host's due count. A stage that is not durable and a
-// file that is missing, cannot be read or does not decode count nothing; saveSeen
-// reports the file.
+// entry is the record of c: the entry of its path, when it is of the same
+// branch; otherwise there is none.
+func (h workerSeenHost) entry(c workerCand) *workerSeenEntry {
+	if e, ok := h.Entries[c.path]; ok && e.Branch == c.branch {
+		return &e
+	}
+	return nil
+}
+
+// dueCounts reads the record, once a pass: it keeps it for workerOrder and
+// returns each recorded host's due count. A stage that is not durable and a file
+// that is missing, cannot be read or does not decode leave no record and count
+// nothing; saveSeen reports the file.
 func (w *workerPass) dueCounts() map[string]int {
 	if !w.resumable {
 		return nil
@@ -70,6 +110,7 @@ func (w *workerPass) dueCounts() map[string]int {
 		// A failed decode can leave a part behind: count none of it.
 		return nil
 	}
+	w.record = seen
 	due := make(map[string]int, len(seen.Hosts))
 	for name, h := range seen.Hosts {
 		due[name] = workerSeenDue(h, w.now)
@@ -111,9 +152,9 @@ func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Ti
 			delete(next.Entries, c.path)
 			continue
 		}
-		v, ok := prev.Entries[c.path]
-		if !ok || v.Branch != c.branch {
-			v = workerSeenEntry{Branch: c.branch, Reason: workerSeenNotJudged, FirstSeen: now}
+		v := workerSeenEntry{Branch: c.branch, Reason: workerSeenNotJudged, FirstSeen: now}
+		if e := prev.entry(c); e != nil {
+			v = *e
 		}
 		v.LastSeen = now
 		if sight.open != nil {

@@ -474,7 +474,9 @@ func TestWorkerClosedFileUse(t *testing.T) {
 	t.Run("a client without the incremental read", func(t *testing.T) {
 		f, _ := setup(t)
 		f.s.GH = f.gh
-		for range 2 {
+		for pass := range 2 {
+			// An hour apart, the kept job is due again.
+			f.at(1 + pass)
 			rows, errs := f.stage(t, 0)
 			if len(errs) != 0 {
 				t.Fatal(errs)

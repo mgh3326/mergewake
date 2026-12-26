@@ -143,8 +143,12 @@ func TestReceiptErrorKeepsCommandStderr(t *testing.T) {
 func TestWorkerRemoveRowRepeatFollowsItsError(t *testing.T) {
 	s, hub, _ := workerFixture(t, workerPR(40, true, "abc123"))
 	jobState(s, "job", "completed")
+	// Each pass is a due age after the last, so it judges the kept row again.
+	now := time.Now()
+	s.Now = func() time.Time { return now }
 	pass := func(outcome, detail string) {
 		t.Helper()
+		now = now.Add(workerDueAge)
 		hub.removeOutcome, hub.removeDetail = outcome, detail
 		if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
 			t.Fatal(err)

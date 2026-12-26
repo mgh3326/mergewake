@@ -109,7 +109,8 @@ func TestWorkerClosedSecondPassReadsIncrementally(t *testing.T) {
 	if f.gh.closedCalls != 1 || !maps.Equal(first, want) {
 		t.Fatalf("first pass: %d full reads, verdicts %v, want one and %v", f.gh.closedCalls, first, want)
 	}
-	f.at(2)
+	// Six hours on, every judgment of the first pass is due again.
+	f.at(7)
 	second := f.verdicts(t, false)
 	if f.gh.closedCalls != 1 {
 		t.Fatalf("%d full reads after two passes, want the first pass's only", f.gh.closedCalls)

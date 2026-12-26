@@ -11,13 +11,13 @@ import (
 	"github.com/mgh3326/mergewake/internal/fsutil"
 )
 
-// The worker-worktree stage judges one host's candidates at a time, in path
-// order, and the host's share of the repo budget can end between two of them. A
-// worker checkout that stays in use (its job still claimed) is visited again on
-// every pass, so a share that covers only the first few would starve the rest
-// for good. A host cut while judging therefore records the candidate it stopped
-// before, and its next pass starts there and wraps round. The record lives in
-// the repo's state, so a daemon restart does not restart the order.
+// The worker-worktree stage judges one host's candidates at a time, and the
+// host's share of the repo budget can end between two of them. Those of a class
+// go in path order (workerOrder), so a share that covers only the first few
+// would starve the rest of a class that is judged on every pass. A host cut
+// while judging therefore records the candidate it stopped before, and its next
+// pass rotates the path-ordered classes to start there. The record lives in the
+// repo's state, so a daemon restart does not restart the order.
 
 // workerCursor is, per host, the candidate path its judging stopped before. A
 // host with no entry starts from the front. First names the host the next pass
