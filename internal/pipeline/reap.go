@@ -1010,8 +1010,10 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 			// Any other reviewer-cleanup row names a PR whose bound job's worktree
 			// the listing may have missed, and queues a refetch as before #618
 			// (hk 6987). A check-pr stamp is the attempt a refetch already made,
-			// so it never queues one itself; it still stamps lastPRCheck.
-			if rec.PR == 0 || reviewerNoRefetch(rec) || rec.Action == "check-pr" || known[rec.PR] || h.prDone(rec.PR) || now.Sub(h.lastPRCheck[rec.PR]) < refetchAfter {
+			// so it never queues one itself; it still stamps lastPRCheck. A
+			// remove-worktree row on a worker branch queues none either: the
+			// merged-PR stage below reads nothing for that PR (hk 10919).
+			if rec.PR == 0 || reviewerNoRefetch(rec) || rec.Action == "check-pr" || (rec.Action == "remove-worktree" && strings.HasPrefix(rec.Branch, workerBranchPrefix)) || known[rec.PR] || h.prDone(rec.PR) || now.Sub(h.lastPRCheck[rec.PR]) < refetchAfter {
 				continue
 			}
 			known[rec.PR] = true
@@ -1212,6 +1214,13 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 			continue
 		}
 		scanned++
+		// A PR from a worker branch leads to no removal here: only a worktree on
+		// its head branch matches it, and every wk/ worktree belongs to the
+		// worker-worktree pass. A whole-repo pass reads nothing for it and writes
+		// no row; a --pr run still answers with this stage's rows (hk 10919).
+		if prNum == 0 && strings.HasPrefix(p.Head.Ref, workerBranchPrefix) {
+			continue
+		}
 		var mergedAt *time.Time
 		if p.MergedAt != nil {
 			mergedAt = parsedTime(*p.MergedAt)
@@ -1631,7 +1640,8 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		Skipped  int    `json:"skipped"`
 		ErrCount int    `json:"errors"`
 		// JobRecords is what the third discovery source reached: the job
-		// records of the tasks of the merged PRs past worktree_after.
+		// records of the tasks of the merged PRs past worktree_after. A
+		// whole-repo pass counts no PR from a worker branch: it reads none.
 		JobRecords reapJobReach `json:"job_records"`
 		// ShareCut names the stage whose budget share ended before its work
 		// did while the pass still had budget; the pass itself completed.
