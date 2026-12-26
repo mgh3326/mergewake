@@ -451,3 +451,31 @@ func TestRebuildableResumeComparesCopiedCacheNamedFiles(t *testing.T) {
 		t.Fatalf("folder not kept: %v", err)
 	}
 }
+
+// A kept copy changed between the resume's check and the delete, with the same
+// size and mtime, is caught by the content comparison before the delete.
+func TestRebuildableResumeRechecksCopiedCacheNamedFilesBeforeDelete(t *testing.T) {
+	e := setup(t)
+	dir := filepath.Join(e.jobs, "wk-recheck")
+	rebuildableLayout(t, dir)
+	old := archiver(e, "")
+	old.CachePaths = []string{}
+	failedDelete(t, e, old, "wk-recheck")
+	a := archiver(e, "")
+	p := plannedJob(t, e, a, "wk-recheck")
+	pyc := filepath.Join(dir, "env/lib/__pycache__/m.pyc")
+	info, err := os.Stat(pyc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.BeforeRemove = func(context.Context) error {
+		write(t, pyc, "PYC\n") // same size as "pyc\n"
+		return os.Chtimes(pyc, info.ModTime(), info.ModTime())
+	}
+	if _, err := a.Apply(context.Background(), p, time.Now()); err == nil || err.Error() != "skipped: job-changed" {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := os.Stat(pyc); err != nil {
+		t.Fatalf("folder not kept: %v", err)
+	}
+}
