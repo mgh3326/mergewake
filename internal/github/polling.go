@@ -544,7 +544,18 @@ type closedPullNextLinkKey struct{}
 // It includes the page that crosses since and returns at most ten pages.
 // On failure it returns the pulls from earlier pages alongside the error.
 func (c *Client) ClosedPullsSince(ctx context.Context, repo, branch string, since time.Time) ([]Pull, error) {
-	route := base(repo) + "/pulls?state=closed&sort=updated&direction=desc&per_page=100&base=" + url.QueryEscape(branch)
+	return c.closedPullPages(ctx, base(repo)+"/pulls?state=closed&sort=updated&direction=desc&per_page=100&base="+url.QueryEscape(branch), since)
+}
+
+// ClosedPullsUpdatedSince is ClosedPullsSince against any base: the closed PRs
+// of the repo updated since the time given, with the same page limit.
+func (c *Client) ClosedPullsUpdatedSince(ctx context.Context, repo string, since time.Time) ([]Pull, error) {
+	return c.closedPullPages(ctx, base(repo)+"/pulls?state=closed&sort=updated&direction=desc&per_page=100", since)
+}
+
+// closedPullPages reads route, a closed pull listing newest update first, past
+// the caches: ClosedPullsSince says where it stops and what it returns.
+func (c *Client) closedPullPages(ctx context.Context, route string, since time.Time) ([]Pull, error) {
 	var out []Pull
 	var hasNext bool
 	// Pagination depends on the live Link header, which is absent on cache hits.
