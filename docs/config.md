@@ -501,7 +501,9 @@ a shadow one included, also keeps `worker-worktrees-seen.json` in the
 repository's state: per host, one entry per `wk/` worktree the listing saw,
 keyed by path, with its `branch`, `pr`, why it was kept (`reason`: the last
 judgment's in full, `would-remove`, or `not-judged` when no pass has judged it
-yet), `open_pr` and `first_seen`, `last_seen` and `judged_at`. `open_pr` (omitted
+yet), `open_pr`, `common` and `first_seen`, `last_seen` and `judged_at`. `common` (omitted
+when empty) is the git common dir of the clone the checkout was last seen in.
+`open_pr` (omitted
 when false) is that the pass's PR inventory had an open PR from the branch,
 judged or not, whatever `reason` names; a pass that did not read the inventory
 keeps the recorded value, and a new entry starts false. `judged_at` is when the
@@ -518,12 +520,36 @@ could not be inspected) does not count as a full listing. A whole listing covers
 only the clones the pass knows (above), so an entry also goes once nothing names
 its clone: no pane is in it and it is not `<work_root>/<repo>`. `listed_at` moves
 only on a whole listing, so a stale one means the host was not fully listed
-since. No removal rule reads the file.
+since.
+A gone entry, one a whole listing no longer names, also gets a gone row
+(below) when that listing proves the checkout gone. No removal rule reads the
+file.
 The stage reads it to divide its time between the hosts and to order and choose
 each host's candidates (above), and the kept-worktree report below reads it; a
 checkout a pass did not judge stays listed there with its last reason. A
 file that does not decode is replaced, one that cannot be read is left as it is,
 and either is one stage error, as is a failed write.
+
+The gone row is the one row the file leads to. A pass that is not a dry run
+writes, for an entry that leaves the record because a whole listing no longer
+names its checkout, `action: remove-worktree`, `result: skipped`,
+`reason: worktree-gone` and `source: worktree-list`, with the entry's `pr` and
+`branch` and the checkout's `worktree` and `cwd`, only when all four of these
+hold, and otherwise nothing: the host's listing was whole (above); no row of any
+listing of this pass on that host names the path, whatever its branch or head,
+so a checkout switched to another branch or detached is still there; the
+entry's `common` is a clone this pass listed, read to the end and neither
+refused nor left inconclusive (a clone whose listing holds no `wk/` worktree
+counts), so an entry whose clone nothing names any more gives no row; and the
+newest `remove-worktree` row for that host and path, under any PR and stored up
+to that point of the pass, is not already terminal (`removed`, or
+`worktree-gone`), so a row another stage or `reap --pr` wrote is not repeated.
+An entry without `common`, written by an older version, gives no row. Acting and
+shadow passes write these rows; a dry run reads no record and writes none. The
+entry leaves the record whether or not a row is written, and rule four keeps a
+pass whose save failed from writing the row again. `worker-worktrees` counts
+the row as a gone proof, and `author-worktree-sweep` counts it as made and done
+for its path that day.
 
 Beside it the same passes keep `worker-closed-pulls.json`, so that the closed PR
 inventory is not read whole on every pass. It holds a format `version`, `full_at`
@@ -1027,7 +1053,7 @@ Every mechanism evaluates progress made against expected completions over the UT
 | 9 | `task-events` | Attempted handoffkeep task event posts (`hk-task-event`). A `task-event-fields-refused` row for an event that posted successfully is the same event, not a second attempt; only a refusal with no successful post counts. | Successful task event posts (`hk-task-event` carrying `result` and no `error`). | `task_events_min_attempts: 10`<br>`task_events_max_refusal_pct: 20` |
 | 10 | `outcome-publish` | Eligible outcomes published (`outcome-published` in `outcomes.jsonl`) plus errors. | Outcomes successfully published. | `outcome_publish_min_errors: 5`<br>(Stalls if errors >= 5 and published == 0) |
 | 11 | `review-retry` | Review passes deferred for retry up to the evaluated day (`review-retry-deferred`). | Deferred review passes resolved (retried, superseded via `reviewer-head-moved`, or PR closed/merged) or within grace window. | `review_retry_max_deferred_hours: 24`<br>(Stalls if >= 2 unresolved deferrals exceed threshold; single miss does not alert) |
-| 12 | `worker-worktrees` | Worker worktrees the sweeps took custody of per host: the first `reap.jsonl` row (`remove-worktree` or `legacy-sweep`) naming the host's worktree. No spawn rows exist for workers, so first sighting is made. | Worktrees removed that day per host (`remove-worktree` with `result: "removed"` or `"already-gone"`, or a gone proof: `reason: "worktree-gone"`, `"already-gone"` or `"gone"`). Reviewer (`mwr-*`) and consult (`consult-*`) checkouts never count; hostless rows are unattributed, never stalling. A `wk/` worktree removed by hand after its merge gets no gone row from the merged-PR stage, so it stays open in this count for the window. | `worker_worktrees_min_made: 10`<br>`worker_worktrees_max_removed_pct: 50`<br>`worker_worktrees_window_days: 7`<br>(Stalls if any host reaches made and its removed share falls below the threshold; the trailing window feeds the per-host open balance) |
+| 12 | `worker-worktrees` | Worker worktrees the sweeps took custody of per host: the first `reap.jsonl` row (`remove-worktree` or `legacy-sweep`) naming the host's worktree. No spawn rows exist for workers, so first sighting is made. | Worktrees removed that day per host (`remove-worktree` with `result: "removed"` or `"already-gone"`, or a gone proof: `reason: "worktree-gone"`, `"already-gone"` or `"gone"`). Reviewer (`mwr-*`) and consult (`consult-*`) checkouts never count; hostless rows are unattributed, never stalling. A `wk/` worktree gone by hand gets a gone row from the worker stage once the seen file proves it (below); one whose clone is not listed in that pass stays open in this count for the window. | `worker_worktrees_min_made: 10`<br>`worker_worktrees_max_removed_pct: 50`<br>`worker_worktrees_window_days: 7`<br>(Stalls if any host reaches made and its removed share falls below the threshold; the trailing window feeds the per-host open balance) |
 | 13 | `notices` | Reviewer-problem events recorded that day, by cause (`notice-cause` rows; a `gave-up` row is an event too). | Events that became a notice (`sent: true`). | Stalls if a fix-needed cause (`spawn:auth`, `spawn:workspace`, `spawn:node-upgrade`, `spawn:host-unconfigured`, `spawn:repo-root`, `spawn:brief-upload`) appears at all that day, or a cause passes `notifier.cause_threshold` in one repo that day. Its `reason` names each cause's counts. |
 
 #### Stall notices and repeat rule
