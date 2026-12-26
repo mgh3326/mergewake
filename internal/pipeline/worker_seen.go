@@ -14,7 +14,8 @@ import (
 // The receipt log holds only changed rows, so it cannot say which worker
 // checkouts are still there: one deleted by hand gets no closing row. The
 // worker stage therefore keeps, per repository, what its listings last saw on
-// each host. No removal, row or cursor reads the file.
+// each host. No removal, row or cursor reads the file; the stage reads it only
+// to divide its time between the hosts (workerHostShare).
 
 // workerSeen is the file worker-worktrees-seen.json.
 type workerSeen struct {
@@ -40,6 +41,40 @@ type workerSeenEntry struct {
 	LastSeen  time.Time `json:"last_seen"`
 	JudgedAt  time.Time `json:"judged_at,omitzero"`
 	OpenPR    bool      `json:"open_pr,omitempty"`
+}
+
+// workerDueAge is the age from which a judged checkout is due again.
+const workerDueAge = 6 * time.Hour
+
+// workerSeenDue counts the entries of h that are due at now: no open PR, and
+// never judged or judged workerDueAge or longer ago.
+func workerSeenDue(h workerSeenHost, now time.Time) int {
+	n := 0
+	for _, e := range h.Entries {
+		if !e.OpenPR && (e.JudgedAt.IsZero() || now.Sub(e.JudgedAt) >= workerDueAge) {
+			n++
+		}
+	}
+	return n
+}
+
+// dueCounts is each recorded host's due count. A stage that is not durable and a
+// file that is missing, cannot be read or does not decode count nothing; saveSeen
+// reports the file.
+func (w *workerPass) dueCounts() map[string]int {
+	if !w.resumable {
+		return nil
+	}
+	var seen workerSeen
+	if _, e := fsutil.ReadJSON(w.s.workerSeenPath(w.r.Name), &seen); e != nil {
+		// A failed decode can leave a part behind: count none of it.
+		return nil
+	}
+	due := make(map[string]int, len(seen.Hosts))
+	for name, h := range seen.Hosts {
+		due[name] = workerSeenDue(h, w.now)
+	}
+	return due
 }
 
 // workerSighting is what one pass saw of one host.
