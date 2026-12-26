@@ -41,6 +41,9 @@ type workerRows struct {
 	Candidates int
 	Removed    int
 	Kept       map[string]int
+	// NotDue counts the candidates the pass did not judge because their last
+	// judgment still stands (workerOrder).
+	NotDue int
 	// Partial marks a listing the host's share cut.
 	Partial bool
 	// Share is the host's share of the stage, zero when it has no deadline.
@@ -77,7 +80,7 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 	next := from.clone()
 	order := startHostsAt(workerHostOrder(s.Config, hosts), from.First)
 	// Read once, before the first host: what this pass records does not move
-	// its own shares.
+	// its own shares or order.
 	due := w.dueCounts()
 	// Only a host the hub can list takes time, so only those divide it. dueLeft
 	// holds their due counts in turn order, the next host's first.
@@ -131,7 +134,8 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 		}
 		line := map[string]any{"action": "worker-worktrees", "repo": r.Name, "host": hs.host.Name, "apply": acting,
 			"listed": rows.Listed, "candidates": rows.Candidates, "removed": rows.Removed, "kept": rows.Kept,
-			"due": due[hs.host.Name], "share_ms": rows.Share.Milliseconds(), "used_ms": time.Since(turn).Milliseconds()}
+			"not_due": rows.NotDue,
+			"due":     due[hs.host.Name], "share_ms": rows.Share.Milliseconds(), "used_ms": time.Since(turn).Milliseconds()}
 		if rows.Partial {
 			line["listing"] = "partial"
 		}
@@ -225,11 +229,13 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []int, 
 		sight.open = inv.open
 	}
 
-	// A host's share resumes after the candidate its last budget stopped before
-	// and wraps round, so a candidate behind a run of kept ones is reached on a
-	// later pass (worker_cursor.go).
+	// The record orders the candidates and leaves out those not due. Within a
+	// class a share resumes at the candidate its last budget stopped before and
+	// wraps round (worker_cursor.go).
+	cands, notDue := workerOrder(w.record.Hosts[hs.host.Name], found.cands, inv, next.Hosts[hs.host.Name], w.now)
+	rows.NotDue = notDue
 	drain := w.s.Config.Reap.WorktreeDrain.DrainPerHost(config.DefaultWorktreeDrainPerHost)
-	for _, c := range resumeWorkerCands(found.cands, next.Hosts[hs.host.Name]) {
+	for _, c := range cands {
 		if e := reapBudgetCheck(hostCtx, "worker worktree candidates"); e != nil {
 			next.stopAt(hs.host.Name, c.path)
 			return rows, append(errs, e)
@@ -360,6 +366,9 @@ type workerPass struct {
 	// cursorReadFailed prevents a later budget stop from overwriting a cursor
 	// that could not be read due to an I/O error.
 	cursorReadFailed bool
+	// record is the seen file as it was before the first host, empty when the
+	// pass has none (dueCounts).
+	record workerSeen
 	// seen is what this pass saw of each host it listed (worker_seen.go).
 	seen map[string]*workerSighting
 }

@@ -433,7 +433,8 @@ func stallFix(t *testing.T) (*shareFix, *stallJobs) {
 	return f, jobs
 }
 
-// Two hosts cut while judging each resume at their own candidate.
+// Two hosts cut while judging each resume at their own candidate. The second
+// pass is late enough that the first pass's judgments are due again.
 func TestWorkerShareCursorIsPerHost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		useInProcessHub(t)
@@ -445,6 +446,9 @@ func TestWorkerShareCursorIsPerHost(t *testing.T) {
 			{[]string{"a1", "a2", "b1", "b2"}, map[string]string{"node": "/work/a3.wt", "second": "/b/b3.wt"}},
 			{[]string{"a3", "a4", "b3", "b4"}, map[string]string{"node": "/work/a1.wt", "second": "/b/b1.wt"}},
 		} {
+			if i > 0 {
+				time.Sleep(workerRetryAge)
+			}
 			_, errs := f.stage(t, 600*time.Millisecond)
 			if err := ReapNonBudgetErrors(errors.Join(errs...)); err != nil {
 				t.Fatal(err)

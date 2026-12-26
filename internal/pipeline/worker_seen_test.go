@@ -465,7 +465,7 @@ func TestWorkerSeenRemovedCheckout(t *testing.T) {
 	}
 	wantLine := map[string]any{"action": "worker-worktrees", "repo": testRepo.Name, "host": "node", "apply": true,
 		"listed": 3.0, "candidates": 2.0, "removed": 1.0, "kept": map[string]any{"skipped|job-active": 1.0},
-		"due": 0.0, "share_ms": 0.0}
+		"not_due": 0.0, "due": 0.0, "share_ms": 0.0}
 	got := f.summary(t, "node")
 	// used_ms is real wall time here.
 	if _, ok := got["used_ms"].(float64); !ok {
@@ -491,8 +491,8 @@ func TestWorkerSeenOpenPR(t *testing.T) {
 		p.State, p.Head.Ref = "open", "wk/"+job
 		f.gh.open = append(f.gh.open, p)
 	}
-	// a0 is judged and kept for its pane, a1 takes the one removal, so a2 and
-	// a3 are listed and not judged.
+	// a1 takes the one removal before a0 and a2, which have open PRs and so go
+	// last: the first pass lists a0, a2 and a3 and judges none of them.
 	judged := f.add("node", "a0", "claimed")
 	f.hub.agents["panes"] = []any{map[string]any{"pane_id": "w1:p2", "agent_status": "unknown", "cwd": judged}}
 	openPR("a0", 40)
@@ -518,22 +518,31 @@ func TestWorkerSeenOpenPR(t *testing.T) {
 	}
 	check("read", map[string]bool{judged: true, unjudged: true, plain: false})
 	entries := f.seenFile(t).Hosts["node"].Entries
-	if entries[judged].Reason != "pane-in-use" || entries[unjudged].Reason != "not-judged" {
-		t.Fatalf("entries %+v, want a0 pane-in-use and a2 not judged", entries)
+	if entries[judged].Reason != "not-judged" || entries[unjudged].Reason != "not-judged" {
+		t.Fatalf("entries %+v, want a0 and a2 not judged", entries)
 	}
 
 	f.unlist("/work/a1.wt")
+	f.at(2)
+	if _, errs := f.stage(t, 0); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	check("judged", map[string]bool{judged: true, unjudged: true, plain: false})
+	entries = f.seenFile(t).Hosts["node"].Entries
+	if entries[judged].Reason != "pane-in-use" || entries[unjudged].Reason != "open-pr" {
+		t.Fatalf("entries %+v, want a0 pane-in-use and a2 open-pr", entries)
+	}
 	added = f.add("node", "a4", "claimed")
 	openPR("a4", 44)
 	f.gh.closedErr = map[string]error{testRepo.Name: errors.New("listing down")}
-	f.at(2)
+	f.at(3)
 	if _, errs := f.stage(t, 0); len(errs) != 1 {
 		t.Fatalf("errors %v, want the listing's", errs)
 	}
 	check("unread", map[string]bool{judged: true, unjudged: true, plain: false, added: false})
 
 	f.gh.open, f.gh.closedErr = nil, nil
-	f.at(3)
+	f.at(4)
 	if _, errs := f.stage(t, 0); len(errs) != 0 {
 		t.Fatal(errs)
 	}

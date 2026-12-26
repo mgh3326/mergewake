@@ -236,7 +236,8 @@ func TestWorkerShareWithoutARecordDividesEqually(t *testing.T) {
 	}
 }
 
-// With time enough, the record changes no verdict, reason or order.
+// With time enough, a record of checkouts never judged changes no verdict,
+// reason or order.
 func TestWorkerShareRecordDoesNotChangeJudgments(t *testing.T) {
 	type result struct {
 		rows    []reapReceipt
