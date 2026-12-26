@@ -232,11 +232,11 @@ lookup below; a worktree that matches the head exactly costs no extra call.
 A whole-repo pass does none of this for a merged PR whose head branch starts
 with `wk/`. Only a worktree on the PR's head branch matches a PR, and every
 `wk/` worktree belongs to the [worker-worktree pass](#worker-worktrees), so
-such a PR leads to no removal here. The pass counts it in `prs_scanned` and
-moves on: this merged-PR cleanup makes no GitHub or host call for it, reads
-neither its job binding nor its job record, and writes no row for it. The
-worker-worktree pass writes the reason a listed worktree stays, per worktree
-and host. `reap --pr <n>` handles such a PR like any other.
+such a PR leads to no removal here. The pass counts one it has from the listing
+or a refetch in `prs_scanned` and moves on: this merged-PR cleanup makes no
+GitHub or host call for it, reads neither its job binding nor its job record,
+and writes no row for it. The worker-worktree pass writes the reason a listed
+worktree stays, per worktree and host. `reap --pr <n>` handles such a PR like any other.
 
 #### Reviewer checkouts
 
@@ -741,9 +741,16 @@ PR is refetched only while it still has pending work and at most once a day —
 each attempt appends a `check-pr` row whose timestamp bounds the next try —
 so once every worktree its rows named reached `removed` or `worktree-gone` it
 is skipped outright, and a persistent skip stops polling GitHub every pass.
-A `remove-worktree` row whose `branch` starts with `wk/` queues no refetch,
-since the merged-PR cleanup reads nothing for that PR; a PR another row names
-for another reason is fetched as usual.
+A PR that any row, whatever its action, names with a `branch` starting with
+`wk/` queues no refetch and gets no `check-pr` row, whichever of its rows would
+ask: the merged-PR cleanup reads nothing for it. When a refetch finds the PR's
+head branch starts with `wk/`, it appends a second `check-pr` row that carries
+that `branch`, so a PR whose rows did not say it is fetched at most once more.
+That row persists under `--dry-run` like the stamp. A fetch that fails records
+no branch and is tried again a day later. The merged-PR cleanup's rows about a
+whole PR (`merge-commit-unknown`, `revert-check-unavailable`, `reverted`,
+`recovery-open`, `watch-pending`) carry the PR's `branch` too; a row that only
+repeats an earlier outcome is still not appended. `reap --pr <n>` fetches any PR.
 A single PR's fetch failure never aborts the pass.
 
 ### `reap.archive`
@@ -2433,7 +2440,7 @@ For `example/project`, state resides beneath
 | Path | Meaning |
 | --- | --- |
 | `decisions.jsonl` | Append-only observations/intent and completed recovery records. A planned action is not proof it completed. |
-| `reap.jsonl` | Append-only reap receipts: worktree removals, branch deletions, reviewer-reap and reviewer-cleanup rows, skips and `would-*` plans, each with repo, PR, host and worktree; `archive-job` rows record job-dir archives; `check-pr` rows stamp refetch attempts and `files` names refusing ignored paths. A worktree row that skipped or was kept on an inspection, status, guard or git error (such as `worktree-inspect-error`, `status-check-failed`, `guard-error` or `git-failed`) carries that error in `error`: one line, redacted, at most 300 bytes, with a failed git command's stderr tail included. Reviewer `pane-scan-failed` rows carry no `error`. Old `close-pane` and `job-done` rows from before panewire's node took over pane closes still load but no new ones are written. |
+| `reap.jsonl` | Append-only reap receipts: worktree removals, branch deletions, reviewer-reap and reviewer-cleanup rows, skips and `would-*` plans, each with repo, PR, host and worktree; `archive-job` rows record job-dir archives; `check-pr` rows stamp refetch attempts, one with a `branch` records that the fetched PR is on a `wk/` branch, and `files` names refusing ignored paths. A worktree row that skipped or was kept on an inspection, status, guard or git error (such as `worktree-inspect-error`, `status-check-failed`, `guard-error` or `git-failed`) carries that error in `error`: one line, redacted, at most 300 bytes, with a failed git command's stderr tail included. Reviewer `pane-scan-failed` rows carry no `error`. Old `close-pane` and `job-done` rows from before panewire's node took over pane closes still load but no new ones are written. |
 | `../archive-jobs.jsonl` | `<state_dir>/archive-jobs.jsonl`, host-wide: one `archive-job` row per job dir `archive-jobs` looked at — archived (with the Drive directory, hk ids and excluded names), planned or skipped with its reason. |
 | `../archive-jobs-next-host` | `<state_dir>/archive-jobs-next-host`, host-wide: the host name a full `archive-jobs` run starts at after a run stopped on its budget. A `--dry-run` run reads it to order its preview and never writes it. Absent means config order. |
 | `last-green` | Last observed green main SHA; validated again during diagnosis. |
