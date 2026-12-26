@@ -380,7 +380,8 @@ Every pass lists from the first page, so rows past the cut are reached only once
 the listing fits that half. The closed and open PR inventories are
 read once per pass, when the first host with a candidate is reached, on the
 stage's deadline rather than that host's share; if a read fails, no candidate is
-judged.
+judged. The closed one is mostly read incrementally (`worker-closed-pulls.json`,
+below).
 
 The resume cursor is kept per host in the repository's state. A host cut while
 its candidates are judged resumes at the one it stopped before and wraps round;
@@ -454,6 +455,32 @@ since. The file is a record only: no
 removal, row or cursor reads it, and only the kept-worktree report below does. A
 file that does not decode is replaced, one that cannot be read is left as it is,
 and either is one stage error, as is a failed write.
+
+Beside it the same passes keep `worker-closed-pulls.json`, so that the closed PR
+inventory is not read whole on every pass. It holds a format `version`, `full_at`
+(the start of the last full read), `synced_at` (the start of the last complete
+read of either kind) and, under `branches`, per `wk/` head branch of the
+repository itself, its newest closed PR (the highest number, merged or not). A
+pass normally reads only the closed PRs of every base updated since `synced_at`
+minus 10 minutes, past the response caches, at most ten pages of 100; a PR read
+again replaces the stored one of its number. It reads the whole closed list, and
+starts the record afresh from it, when the file is missing, does not decode or
+has another version, when `full_at` is 24 hours old or older or lies in the
+future, when `synced_at` lies in the future, and when more changed than the ten
+pages reach. The 24 hours and the 10 minutes are fixed. Open PRs are read live
+on every pass and are never stored. A closed read that fails or is cut leaves
+the file as it was and judges no candidate; the stored list is never used alone.
+A file that does not decode is replaced; one an I/O error keeps from being read
+is not written in that pass; either is one stage error, as is a failed write,
+and the pass goes on with what it read. A dry run reads the whole list and
+neither reads nor writes the file. A PR closed once and reopened stays stored
+until the next full read, so a row kept as `open-pr` can still name its number.
+
+A pass that is not a dry run and reads the inventories prints one
+`worker-closed-pulls` line for the repository: `mode` (`full` or `incremental`),
+`read` (the PRs received), `kept` (the entries the file holds after the read; a
+failed read, which the pass's errors name, leaves them as they were) and `ms`
+(the time taken, the file's read and write included).
 
 Once a UTC day, a whole-repository pass that is acting (`reap.act` on, no dry run
 or shadow) reports that record: it overwrites the hk note
