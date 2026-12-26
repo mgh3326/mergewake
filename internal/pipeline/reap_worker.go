@@ -212,7 +212,7 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []int, 
 		// the stage deadline and the host's share does not count their time.
 		started := time.Now()
 		var e error
-		if inv, e = w.inventory(ctx); e != nil {
+		if inv, e = w.inventory(ctx, &errs); e != nil {
 			errs = append(errs, e)
 		}
 		if !deadline.IsZero() {
@@ -272,8 +272,9 @@ type workerInventory struct {
 
 // inventory reads the PR inventories, once per pass: the first call reads them
 // and reports a failed read, the later ones answer what it got. A nil inventory
-// means no candidate can be judged.
-func (w *workerPass) inventory(ctx context.Context) (*workerInventory, error) {
+// means no candidate can be judged. errs takes what went wrong beside a read
+// (worker_closed.go).
+func (w *workerPass) inventory(ctx context.Context, errs *[]error) (*workerInventory, error) {
 	if w.inventoryRead {
 		return w.inv, nil
 	}
@@ -287,7 +288,7 @@ func (w *workerPass) inventory(ctx context.Context) (*workerInventory, error) {
 	if !okClosed || !okOpen {
 		return nil, nil
 	}
-	closed, e := closedLister.AllClosedPulls(ctx, w.r.Name)
+	closed, e := w.closedPulls(ctx, closedLister, errs)
 	if e != nil {
 		return nil, fmt.Errorf("worker worktrees: closed PR listing: %w", budgetCut(ctx, e, "closed PR listing"))
 	}
