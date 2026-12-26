@@ -29,7 +29,6 @@ var longFuncs = []string{
 	"internal/pipeline.DeliverFindings",
 	"internal/pipeline.NotifyPR",
 	"internal/pipeline.ObservePR",
-	"internal/pipeline.Reap",
 	"internal/pipeline.ReapLegacy",
 	"internal/pipeline.RetryReview",
 	"internal/pipeline.baseChangesDropped",
