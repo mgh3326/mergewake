@@ -87,7 +87,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | `enabled` | `false` | Gates the `reap` command and daemon role. |
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
-| `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts resumes after its last judged candidate on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
+| `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts takes up what it left on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
 | Reap pass log fields | — | The daemon emits one `repository reap completed`, `repository reap failed` or `repository reap stopped on budget` JSON line per repository. `repo` identifies the repository; `total_ms` is wall time; `git_ms`, `github_ms`, `hosts_ms`, `panewire_ms` and `hk_ms` are accumulated call times; matching `*_calls` fields count calls. GitHub time is HTTP request time, `git_ms` is local git command time, `panewire_ms` counts Panewire CLI calls, `hosts_ms` counts SSH/host commands and remote hub operations, and `hk_ms` counts task/job lookup calls. A failure line includes `error`; a budget line has one `left` field identifying either the next stage or the bounded in-flight operation, and includes `error` when independent failures occurred. |
 | `scan_after` | `720h` | Merged-PR listing window: only PRs merged within this span are discovered each pass. Older work still arrives via prior `reap.jsonl` rows. |
 | `legacy_every` | `24h` | How often the daemon's reap role runs the legacy sweep for a repo; `0` or `off` disables it. The last attempt per repo is kept in the state dir, so a restart inside the interval waits. |
@@ -353,11 +353,14 @@ divided equally between the hosts left to list, and half between them by how man
 candidates of each are due. With n hosts left, this one included, that is
 `left × (1/(2n) + due/(2 × due of all of them))`, or `left / n` when none of them
 has one due. A due candidate is an entry of `worker-worktrees-seen.json` (below)
-with no `open_pr` whose `judged_at` is absent or six hours old or older. The file
-is read once, before the first host; a dry run, a missing file, an unreadable one
-and a host without an entry count no due candidate. The count decides only time:
-it changes no judgment and no order. Time a host does not use passes to the later
-ones and a slow host never uses another's share; with no budget there is no share.
+with no `open_pr` whose `judged_at` is absent, in the future, or as old as the due
+age of its `reason` (below) or older. The count reads the record only, so a
+candidate judged first for a new closed PR or a `would-remove` reason is not
+counted before its age says so. The file is read once, before the first host; a
+dry run, a missing file, an unreadable one and a host without an entry count no
+due candidate. The count decides only time. Time a host does not use passes to the
+later ones and a slow host never uses another's share; with no budget there is no
+share.
 A guarded removal keeps its own bound,
 so it can outlast its host's share. When it does, or the stage ends before a
 host is reached, the next pass starts with the first host that lost its turn
@@ -371,13 +374,49 @@ stage's deadline rather than that host's share; if a read fails, no candidate is
 judged. The closed one is mostly read incrementally (`worker-closed-pulls.json`,
 below).
 
-The resume cursor is kept per host in the repository's state. A host cut while
-its candidates are judged resumes at the one it stopped before and wraps round;
-a host judged through, a partly listed one included, clears its entry; a host
+A judgment takes GitHub and node calls and a share covers few, so the record of
+earlier judgments decides which of a host's candidates a pass judges and in what
+order. A candidate's entry is the one of its path and branch in
+`worker-worktrees-seen.json`. The first line that matches gives its class:
+
+| Condition | Class |
+| --- | --- |
+| Its branch has an open PR in this pass's inventory | last: that judgment reads nothing remote |
+| No entry, or no `judged_at` | first |
+| The newest closed PR of its branch is not the entry's `pr` (one of the two absent counts) | first |
+| The recorded `reason` is `would-remove` or `open-pr` | first |
+| `judged_at` is in the future, or as old as the due age of its reason or older | second |
+| Anything else | not judged in this pass |
+
+The first class goes first, then the second from the oldest `judged_at` (the path
+breaks a tie), then the last. The first and the last keep path order, rotated to
+the host's resume cursor. A candidate not judged gets no row and no call, keeps
+its entry's `reason`, `judged_at` and `pr`, has `last_seen` and `open_pr` updated
+as any listed one, and does not count against the removal cap. A dry run, a
+missing file, one that cannot be read and one that does not decode give no
+record: every candidate is first, one with an open PR included, so all are judged
+in path order.
+
+The due age is one hour when the reason says the answer was not there yet
+(`watch-pending`, `too-young`, `recovery-open`, `job-active:<state>`,
+`pane-in-use`, `pane-scan-failed`, `busy`) or that a read or a node call failed
+(`ancestry-unread`, `verdict-unread`, `open-pr-unread`, `revert-check-failed`,
+`merge-commit-unknown`, `merged-at-unknown`, `job-unreadable`,
+`job-binding-error`, `status-check-failed`, `git-failed`,
+`worktree-inspect-error`, `guard-error`). It is six hours for every other reason,
+an unknown one included. So a checkout kept for something a person then fixes
+(`dirty`, `unpushed`, `ignored-files`) goes up to six hours after the fix, not on
+the next pass.
+
+The resume cursor is kept per host in the repository's state; a dry run does not
+read it. A host cut while its candidates are judged records the one it stopped
+before, and its next pass starts the first and the last class there and wraps
+round; a host judged through, a partly listed one included, clears its entry; a host
 that was skipped or not reached, or whose listing failed (or was cut before any
 row), keeps it. Every host the pass reaches prints one `worker-worktrees` line
-with `listed` (the `worktree.list` rows read), `candidates`, `removed`, `kept`,
-`due` (its due candidates as the record had them before the pass), `share_ms`
+with `listed` (the `worktree.list` rows read), `candidates`, `removed`, `kept`
+(of the candidates judged), `not_due` (the candidates not judged because their
+last judgment still stands), `due` (its due candidates as the record had them before the pass), `share_ms`
 (its share, `0` when the stage has no deadline or the host is not listed),
 `used_ms` (the wall time of its turn, a PR inventory read included) and, when the
 listing was cut, `listing: "partial"`.
@@ -439,8 +478,10 @@ could not be inspected) does not count as a full listing. A whole listing covers
 only the clones the pass knows (above), so an entry also goes once nothing names
 its clone: no pane is in it and it is not `<work_root>/<repo>`. `listed_at` moves
 only on a whole listing, so a stale one means the host was not fully listed
-since. The file is a record only: no
-removal, row or cursor reads it, and only the kept-worktree report below does. A
+since. No removal rule reads the file.
+The stage reads it to divide its time between the hosts and to order and choose
+each host's candidates (above), and the kept-worktree report below reads it; a
+checkout a pass did not judge stays listed there with its last reason. A
 file that does not decode is replaced, one that cannot be read is left as it is,
 and either is one stage error, as is a failed write.
 

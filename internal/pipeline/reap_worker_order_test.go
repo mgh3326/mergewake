@@ -202,7 +202,7 @@ func TestWorkerOrderMergedSinceIsJudgedAtOnce(t *testing.T) {
 	without := f.add("node", "a2", "claimed")
 	f.add("node", "a3", "claimed")
 	f.gh.open = []github.Pull{openedPR(41, "a1")}
-	want := []string{"a2 skipped job-active:claimed", "a3 skipped job-active:claimed", "a1 skipped open-pr"}
+	want := []string{"a1 skipped open-pr", "a2 skipped job-active:claimed", "a3 skipped job-active:claimed"}
 	if got := rowsOf(f.nodeStage(t, 0)); !slices.Equal(got, want) {
 		t.Fatalf("first pass rows %v, want %v", got, want)
 	}
@@ -245,8 +245,9 @@ func TestWorkerOrderWatchPendingIsDueInAnHour(t *testing.T) {
 	})
 }
 
-// A pass with no record judges every candidate in path order from the cursor,
-// and a dry run, which reads neither file, from the front.
+// A pass with no record judges every candidate, one with an open PR included,
+// in path order from the cursor; a dry run, which reads neither file, from the
+// front.
 func TestWorkerOrderWithoutARecord(t *testing.T) {
 	fresh := map[string]workerSeenEntry{}
 	for _, job := range []string{"a1", "a2", "a3"} {
@@ -273,8 +274,9 @@ func TestWorkerOrderWithoutARecord(t *testing.T) {
 		want    []string
 		errors  int
 	}{
-		// The control: a usable record does leave them out.
-		{"usable record", usable, true, nil, 0},
+		// The control: a usable record does leave them out, all but the open
+		// PR's.
+		{"usable record", usable, true, []string{"a2"}, 0},
 		{"dry run", usable, false, []string{"a1", "a2", "a3"}, 0},
 		{"missing", func(*testing.T, string) {}, true, rotated, 0},
 		{"not JSON", write("{not json"), true, rotated, 1},
@@ -290,6 +292,8 @@ func TestWorkerOrderWithoutARecord(t *testing.T) {
 			for _, job := range []string{"a1", "a2", "a3"} {
 				f.add("node", job, "claimed")
 			}
+			// With a record it would go last.
+			f.gh.open = []github.Pull{openedPR(42, "a2")}
 			f.writeCursor(t, `{"hosts":{"node":"/work/a2.wt"}}`)
 			tc.prepare(t, f.s.workerSeenPath(testRepo.Name))
 

@@ -229,11 +229,15 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []int, 
 		sight.open = inv.open
 	}
 
-	// The record orders the candidates and leaves out those not due. Within a
-	// class a share resumes at the candidate its last budget stopped before and
-	// wraps round (worker_cursor.go).
-	cands, notDue := workerOrder(w.record.Hosts[hs.host.Name], found.cands, inv, next.Hosts[hs.host.Name], w.now)
-	rows.NotDue = notDue
+	// A share resumes at the candidate its last budget stopped before and wraps
+	// round (worker_cursor.go). The record orders the candidates and leaves out
+	// those not due. With no record every one is first, an open PR's included:
+	// all are judged in path order.
+	from := next.Hosts[hs.host.Name]
+	cands := resumeWorkerCands(found.cands, from)
+	if w.record.Hosts != nil {
+		cands, rows.NotDue = workerOrder(w.record.Hosts[hs.host.Name], found.cands, inv, from, w.now)
+	}
 	drain := w.s.Config.Reap.WorktreeDrain.DrainPerHost(config.DefaultWorktreeDrainPerHost)
 	for _, c := range cands {
 		if e := reapBudgetCheck(hostCtx, "worker worktree candidates"); e != nil {
