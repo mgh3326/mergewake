@@ -128,6 +128,39 @@ func TestWorkerSeenRules(t *testing.T) {
 			})),
 		},
 		{
+			name:  "open PR gone and not judged clears judged_at",
+			prev:  host(t1, one(a, withOpenPR(old))),
+			sight: &workerSighting{cands: []workerCand{ca}, whole: true, open: map[string]bool{}},
+			want: host(at, one(a, workerSeenEntry{
+				Branch: "wk/a", PR: 7, Reason: "dirty", FirstSeen: t0, LastSeen: at,
+			})),
+		},
+		{
+			name: "open PR gone and judged records the judgment",
+			prev: host(t1, one(a, withOpenPR(old))),
+			sight: &workerSighting{cands: []workerCand{ca}, whole: true, open: map[string]bool{},
+				judged: map[string]reapReceipt{a: row("skipped", "unpushed", 7)}},
+			want: host(at, one(a, workerSeenEntry{
+				Branch: "wk/a", PR: 7, Reason: "unpushed", FirstSeen: t0, LastSeen: at, JudgedAt: at,
+			})),
+		},
+		{
+			name:  "open PR still open keeps judged_at",
+			prev:  host(t1, one(a, withOpenPR(old))),
+			sight: &workerSighting{cands: []workerCand{ca}, whole: true, open: map[string]bool{"wk/a": true}},
+			want: host(at, one(a, workerSeenEntry{
+				Branch: "wk/a", PR: 7, Reason: "dirty", FirstSeen: t0, LastSeen: at, JudgedAt: t1, OpenPR: true,
+			})),
+		},
+		{
+			name:  "open PR and no inventory keeps judged_at",
+			prev:  host(t1, one(a, withOpenPR(old))),
+			sight: sight(true, nil, ca),
+			want: host(at, one(a, workerSeenEntry{
+				Branch: "wk/a", PR: 7, Reason: "dirty", FirstSeen: t0, LastSeen: at, JudgedAt: t1, OpenPR: true,
+			})),
+		},
+		{
 			name:       "rule 9 host neither in the pass nor configured",
 			prev:       host(t1, one(a, old)),
 			passHosts:  []string{"second"},
@@ -171,6 +204,12 @@ func TestWorkerSeenRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withOpenPR is e as seen with an open PR.
+func withOpenPR(e workerSeenEntry) workerSeenEntry {
+	e.OpenPR = true
+	return e
 }
 
 // seenFile reads the seen file of the fixture's repository.
