@@ -249,19 +249,22 @@ func TestReapSinglePRKeepsWorkerBranchRows(t *testing.T) {
 	}
 }
 
-// A PR past the listing horizon is not fetched for a remove-worktree row on a
-// wk/ branch: nothing would use the answer. Any other row that names it fetches
-// it as before.
+// A PR past the listing horizon is not fetched once any row names it on a wk/
+// branch: nothing would use the answer. A PR no row names so is fetched, and
+// the branch its head turns out to be on is recorded (hk 10933).
 func TestReapRefetchIgnoresWorkerBranchRemovalRows(t *testing.T) {
 	closed := reapReceipt{Action: "close-pane", PR: 40, Host: "node", Worktree: workerCwd, Branch: "wk/job", Result: "closed"}
 	for _, tc := range []struct {
 		name  string
 		rows  []reapReceipt
 		fetch bool
+		// checks counts the check-pr rows: the attempt's stamp and, the head
+		// being a wk/ branch, the row that records it.
+		checks int
 	}{
 		{name: "worker branch", rows: []reapReceipt{pendingRow("wk/job")}},
-		{name: "other branch", rows: []reapReceipt{pendingRow("feat/job")}, fetch: true},
-		{name: "another reason", rows: []reapReceipt{pendingRow("wk/job"), closed}, fetch: true},
+		{name: "other branch", rows: []reapReceipt{pendingRow("feat/job")}, fetch: true, checks: 2},
+		{name: "another reason", rows: []reapReceipt{pendingRow("wk/job"), closed}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newMergedStageFixture(t, "wk/job")
@@ -282,8 +285,8 @@ func TestReapRefetchIgnoresWorkerBranchRemovalRows(t *testing.T) {
 			if tc.fetch {
 				fetched = []int{40}
 			}
-			if !slices.Equal(f.gh.pulled, fetched) || checks != len(fetched) {
-				t.Fatalf("pulled %v with %d check-pr rows, want %v", f.gh.pulled, checks, fetched)
+			if !slices.Equal(f.gh.pulled, fetched) || checks != tc.checks {
+				t.Fatalf("pulled %v with %d check-pr rows, want %v with %d", f.gh.pulled, checks, fetched, tc.checks)
 			}
 		})
 	}

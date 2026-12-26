@@ -314,6 +314,9 @@ type reapHistory struct {
 	prPaths map[int]map[string]bool
 	// lastPRCheck is each PR's newest row that cost a GitHub call.
 	lastPRCheck map[int]time.Time
+	// workerPR names every PR with a row on a worker branch. The merged-PR
+	// stage reads nothing for such a PR, so it is never refetched (hk 10933).
+	workerPR map[int]bool
 }
 
 // reapRowKey identifies one receipt stream: pane closes key by pane, worktree
@@ -383,6 +386,8 @@ func terminalWorktreeSig(sig string) bool {
 	return sig == "removed|" || sig == "skipped|worktree-gone"
 }
 
+// newReapHistory takes every stored row. Legacy sweep rows stay out of the
+// replay; the branch one of them names still marks its PR as a worker's.
 func newReapHistory(receipts []reapReceipt) *reapHistory {
 	h := &reapHistory{
 		lastRow:       map[string]string{},
@@ -391,7 +396,14 @@ func newReapHistory(receipts []reapReceipt) *reapHistory {
 		prFinished:    map[int]bool{},
 		prPaths:       map[int]map[string]bool{},
 		lastPRCheck:   map[int]time.Time{},
+		workerPR:      map[int]bool{},
 	}
+	for _, rec := range receipts {
+		if rec.PR != 0 && strings.HasPrefix(rec.Branch, workerBranchPrefix) {
+			h.workerPR[rec.PR] = true
+		}
+	}
+	receipts = slices.DeleteFunc(slices.Clone(receipts), legacyRow)
 	jobDone := map[string]bool{}
 	for _, rec := range receipts {
 		h.lastRow[reapRowKey(rec)] = reapRowSig(rec)
@@ -976,9 +988,9 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 	if e != nil {
 		return e
 	}
+	h := newReapHistory(receipts)
 	// Legacy sweep receipts must not enter the regular replay.
 	receipts = slices.DeleteFunc(receipts, legacyRow)
-	h := newReapHistory(receipts)
 	// A receipt-named PR beyond the listing horizon is refetched at most once
 	// per day, measured from its newest row: each attempt appends a check-pr
 	// row, so a persistent skip like reverted, unpushed or refused ignored
@@ -1010,10 +1022,11 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 			// Any other reviewer-cleanup row names a PR whose bound job's worktree
 			// the listing may have missed, and queues a refetch as before #618
 			// (hk 6987). A check-pr stamp is the attempt a refetch already made,
-			// so it never queues one itself; it still stamps lastPRCheck. A
-			// remove-worktree row on a worker branch queues none either: the
-			// merged-PR stage below reads nothing for that PR (hk 10919).
-			if rec.PR == 0 || reviewerNoRefetch(rec) || rec.Action == "check-pr" || (rec.Action == "remove-worktree" && strings.HasPrefix(rec.Branch, workerBranchPrefix)) || known[rec.PR] || h.prDone(rec.PR) || now.Sub(h.lastPRCheck[rec.PR]) < refetchAfter {
+			// so it never queues one itself; it still stamps lastPRCheck. A PR
+			// any row names on a worker branch queues none either, whichever
+			// row asks: the merged-PR stage below reads nothing for it
+			// (hk 10919, hk 10933).
+			if rec.PR == 0 || reviewerNoRefetch(rec) || rec.Action == "check-pr" || h.workerPR[rec.PR] || known[rec.PR] || h.prDone(rec.PR) || now.Sub(h.lastPRCheck[rec.PR]) < refetchAfter {
 				continue
 			}
 			known[rec.PR] = true
@@ -1032,6 +1045,14 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 				continue
 			}
 			pulls = append(pulls, p)
+			// The rows that named the PR do not say it is a worker's. Record
+			// the branch, so no later pass fetches it again (hk 10933). Like
+			// the stamp, the row persists under --dry-run.
+			if strings.HasPrefix(p.Head.Ref, workerBranchPrefix) {
+				if e := s.reapNote(reapReceipt{Action: "check-pr", Repo: r.Name, PR: rec.PR, Branch: p.Head.Ref, Result: "checked"}, false); e != nil {
+					errs = append(errs, e)
+				}
+			}
 		}
 	}
 	sort.Slice(pulls, func(i, j int) bool { return pulls[i].Number < pulls[j].Number })
@@ -1329,7 +1350,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 					continue
 				}
 				seenHost[c.hs.host.Name] = true
-				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Result: "skipped", Reason: "merge-commit-unknown"})
+				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Branch: p.Head.Ref, Result: "skipped", Reason: "merge-commit-unknown"})
 			}
 			continue
 		}
@@ -1337,7 +1358,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 			WatchRevert(context.Context, string, int, string) (*github.Pull, error)
 		})
 		if !ok {
-			note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Result: "skipped", Reason: "revert-check-unavailable"})
+			note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Branch: p.Head.Ref, Result: "skipped", Reason: "revert-check-unavailable"})
 			continue
 		}
 		recovery, e := watcher.WatchRevert(ctx, r.Name, p.Number, p.MergeCommitSHA)
@@ -1371,7 +1392,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 				}
 			}
 			if reason != "" {
-				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Result: "skipped", Reason: reason})
+				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Branch: p.Head.Ref, Result: "skipped", Reason: reason})
 				continue
 			}
 		}
@@ -1385,7 +1406,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 				errs = append(errs, fmt.Errorf("PR %d watch verdict: %w", p.Number, e))
 			}
 			if !covers {
-				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Result: "skipped", Reason: "watch-pending"})
+				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Branch: p.Head.Ref, Result: "skipped", Reason: "watch-pending"})
 				continue
 			}
 		}
