@@ -829,6 +829,8 @@ A single PR's fetch failure never aborts the pass.
 | `drop` | `[]` | Host and job-name glob pairs eligible for deletion without Drive or hk upload, after age, pane, events, regular-file, and no-checkout checks. |
 | `max_drops_per_run` | `2000` | Maximum matching job dirs dropped in one archive-jobs run. |
 | `cache_paths` | Built-in Go, Node, Python, and tool cache directories | Directory paths matched by complete path segments inside the job folder. Matching files are excluded from Drive and listed once per matched cache root with reason `cache` and a file count. An explicit empty list disables cache exclusions; entries must be relative directory paths ending in `/` (maximum 64, each at most 4096 bytes). |
+| `omit_media` | `false` | When `true`, a job folder's images and video are not copied to Drive. They stay on the job host and are deleted with the folder; the record names only the count and bytes. The rule and its exceptions are in step 1 below. Off, the archive copies media as before. |
+| `media_keep` | `[]` | Shell globs matched against job names, as `exclude` is. A job whose name matches is copied whole, media included, even with `omit_media` on. Invalid globs are configuration errors. |
 
 The built-in `cache_paths` are `pkg/mod/`, `go-build/`, `.gocache/`,
 `gocache/`, `node_modules/`, `.npm/`, `.pnpm-store/`, `.yarn/cache/`,
@@ -881,7 +883,20 @@ Archiving runs these steps in order:
    archive a secret from outside the job dir). A regular file whose base name
    starts with `._` is macOS AppleDouble metadata: it is not copied to Drive
    or uploaded to hk, and is named in the manifest's `appledouble` list.
-   It is deleted with the job dir. The hk task id comes from the
+   It is deleted with the job dir. With `omit_media` on, a regular file whose
+   extension is a media type (`png jpg jpeg gif webp bmp tif tiff heic heif
+   avif tga exr hdr psd`, `mp4 mov m4v webm mkv avi`, in any case; `svg` is text
+   and always copied) is omitted instead of copied, unless the folder is copied
+   whole. A folder is copied whole when it has no entry under `events/` (not
+   made by a panewire job), when its name matches `media_keep`, or when it has
+   a regular file named `KEEP-WHOLE` at its root. The media rule comes after the
+   checkout, cache, credential, non-regular and AppleDouble rules and before
+   `drive_max_file_bytes`, so a large video is omitted media, not oversized, and
+   is not hashed. Omitted media is not listed in `files`, `oversized`,
+   `excluded` or `excluded_entries`; the plan and manifest list it in
+   `omitted_media` (path and size, no sha256) and `omitted_media_bytes`. The
+   hk note and the task comment get one line, `omitted_media: <n> files <b>
+   bytes`, with no file names. The hk task id comes from the
   job's panewire events (`events/*-job.task_link.json`, falling back to
   `*-job.claim.json`). The
    destination is `<drive_dir>/tasks/<task-id>/<job>/`.
@@ -890,8 +905,13 @@ Archiving runs these steps in order:
   `archive/no-task/<host>-<job>` without a task comment. A destination that already holds a `manifest.json` is
    a finished archive: when that manifest names the same job, host and task
    with the same archived files, oversized paths, sizes and fingerprints, and
-   the same excluded, skipped and AppleDouble lists, the plan is a delete-only
-   `resume` (contents must still match the manifest);
+   the same excluded, skipped, AppleDouble and omitted-media lists, the plan is a delete-only
+   `resume` (contents must still match the manifest). A media file the
+   manifest lists under `files` stays copied on resume even with `omit_media`
+   on, and its sha256 is checked before the delete; a file the manifest lists
+   under `omitted_media` must still be omitted, with the same path and size, or
+   the archive keeps the folder as `drive-dir-exists`. A resume reports the
+   omitted counts of the manifest;
    otherwise it is skipped as
    `drive-dir-exists`. Publication is serialized with an owner/timestamp lock
    under the archive's `.locks` directory, outside task/job names; a lock older
@@ -933,7 +953,8 @@ Archiving runs these steps in order:
    Reasons include `credential-path`, `git-tracked`, `secret-like:<pattern>`,
    `appledouble`, `oversized`, and `non-regular`. One hk note document per
    job (`archive/<task-id>/<job>`) contains counts, bytes, excluded names and
-   reasons, Drive path and manifest sha256. Unsafe checkouts record their state
+   reasons, Drive path and manifest sha256; with omitted media it also has the
+   one `omitted_media` count line. Unsafe checkouts record their state
    on the corresponding `git-tracked` exclusion. A short task comment names that
    document and Drive path. Replays after the published manifest resume only
    the delete and do not rewrite either hk record.
@@ -942,7 +963,8 @@ Archiving runs these steps in order:
    no manifest and the job is retried.
 7. **Delete**: the job dir is listed again and must be unchanged outside
    nested checkouts — a file added or modified since the plan was never
-   archived, so the job is kept as `job-changed`, including oversized files.
+   archived, so the job is kept as `job-changed`, including oversized files and
+   omitted media (compared by path, size and mtime).
    Checkout state is read for the manifest, but does not block source deletion.
    The job dir is removed with `rm -rf`. If that first removal fails, owner write and search
    permissions are restored on directories and regular files inside the job
@@ -1022,7 +1044,9 @@ The hosts are then walked from the one after the last host
 it entered, so a host late in `hosts` is not starved by the earlier ones; the
 next full run starts there, and a run that finishes every host returns to
 config order. A `--host` run neither reads nor writes that state. A `--dry-run` run reads it, so its preview lists hosts in the order the next apply run will use, and never writes it. The summary
-lists hosts it did not reach in `unscanned_hosts`; `eligible_left` counts
+lists hosts it did not reach in `unscanned_hosts`. With `omit_media`, the summary's
+`omitted_media_files` and `omitted_media_bytes` add up the media left on the job hosts
+by the jobs archived in the run (the planned ones without `--apply`); `eligible_left` counts
 eligible jobs left unprocessed on hosts whose pane scan and jobs listing
 completed. This includes the interrupted job and later jobs on a partly
 processed host. Hosts whose pane scan or jobs listing did not complete, and

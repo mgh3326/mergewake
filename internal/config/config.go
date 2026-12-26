@@ -848,6 +848,11 @@ type Archive struct {
 	Drop              []ArchiveDrop `yaml:"drop"`
 	MaxDropsPerRun    int           `yaml:"max_drops_per_run"`
 	CachePaths        []string      `yaml:"cache_paths"`
+	// OmitMedia keeps a job folder's images and video on the job host: they
+	// go with the folder when it is deleted, and the record names only counts.
+	OmitMedia bool `yaml:"omit_media"`
+	// MediaKeep lists shell globs on the job name whose folders are copied whole.
+	MediaKeep []string `yaml:"media_keep"`
 }
 
 type ArchiveDrop struct {
@@ -1762,6 +1767,11 @@ func validateArchive(a *Archive) error {
 	for _, pattern := range a.Exclude {
 		if _, err := path.Match(pattern, ""); err != nil {
 			return fmt.Errorf("reap.archive.exclude: invalid glob %q: %w", pattern, err)
+		}
+	}
+	for _, pattern := range a.MediaKeep {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("reap.archive.media_keep: invalid glob %q: %w", pattern, err)
 		}
 	}
 	if a.MaxDropsPerRun < 0 {

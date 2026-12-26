@@ -23,7 +23,8 @@ import (
 func (s *Service) archiver() *archive.Archiver {
 	a := s.Config.Reap.Archive
 	driveRead, _ := config.OptionalDuration(a.DriveReadTimeout)
-	return &archive.Archiver{Runner: s.Runner, DriveDir: a.DriveDir, SSH: a.ArchiveHost, Exclude: a.Exclude, CachePaths: a.CachePaths, TextMax: a.TextMaxBytes, DriveMaxFileBytes: a.DriveMaxFileBytes, DriveReadTimeout: driveRead}
+	return &archive.Archiver{Runner: s.Runner, DriveDir: a.DriveDir, SSH: a.ArchiveHost, Exclude: a.Exclude, CachePaths: a.CachePaths, TextMax: a.TextMaxBytes, DriveMaxFileBytes: a.DriveMaxFileBytes, DriveReadTimeout: driveRead,
+		OmitMedia: a.OmitMedia, MediaKeep: a.MediaKeep}
 }
 
 func (hs *reapHost) refreshArchiveUsage(ctx context.Context) error {
@@ -443,6 +444,9 @@ func (s *Service) ArchiveJobs(ctx context.Context, host string, olderThan time.D
 	var errs []error
 	counts := map[string]int{}
 	archivedThisRun, eligibleLeft := 0, 0
+	// omittedFiles and omittedBytes add up the media left on the job hosts by the
+	// archived jobs of this run, or by the planned ones without --apply.
+	omittedFiles, omittedBytes := 0, int64(0)
 	// entered is the gate boundary. rotationCursor advances past a started
 	// host even when its scan exceeds the budget.
 	entered := 0
@@ -723,6 +727,8 @@ hosts:
 					} else if !acting {
 						row.Result = "would-archive"
 						archivedThisRun++
+						omittedFiles += len(p.OmittedMedia)
+						omittedBytes += p.OmittedMediaBytes
 					} else if refreshErr := hs.refreshArchiveUsage(runCtx); refreshErr != nil {
 						if deadlineErr(refreshErr) {
 							stoppedOnBudget = true
@@ -783,6 +789,8 @@ hosts:
 						}
 						if row.Result == "archived" || row.Result == "archived-retained" {
 							archivedThisRun++
+							omittedFiles += res.OmittedMediaFiles
+							omittedBytes += res.OmittedMediaBytes
 						}
 					}
 				}
@@ -842,7 +850,9 @@ hosts:
 		StoppedOnBudget  bool              `json:"stopped_on_budget"`
 		UnscannedHosts   []string          `json:"unscanned_hosts,omitempty"`
 		UnscannedReasons map[string]string `json:"unscanned_host_reasons,omitempty"`
-	}{"archive-jobs", !acting, olderThan.String(), counts["archived"], counts["archived-retained"], counts["would-archive"], counts["dropped"], counts["would-drop"], counts["skipped"], len(errs), eligibleLeft, archiveEligibleScope, stoppedOnBudget, unscanned, unscannedReasons}
+		OmittedFiles     int               `json:"omitted_media_files,omitempty"`
+		OmittedBytes     int64             `json:"omitted_media_bytes,omitempty"`
+	}{"archive-jobs", !acting, olderThan.String(), counts["archived"], counts["archived-retained"], counts["would-archive"], counts["dropped"], counts["would-drop"], counts["skipped"], len(errs), eligibleLeft, archiveEligibleScope, stoppedOnBudget, unscanned, unscannedReasons, omittedFiles, omittedBytes}
 	if e := s.Print(summary); e != nil {
 		errs = append(errs, e)
 	}

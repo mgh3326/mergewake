@@ -354,6 +354,8 @@ func TestReapConfig(t *testing.T) {
 		{"archive negative max run", "reap:\n  archive: {max_run: -1s}\n", true},
 		{"archive invalid exclude", "reap:\n  archive: {exclude: ['[']}\n", true},
 		{"archive empty exclude", "reap:\n  archive: {exclude: []}\n", false},
+		{"archive omit media", "reap:\n  archive: {omit_media: true, media_keep: ['wk-keep-*']}\n", false},
+		{"archive invalid media keep", "reap:\n  archive: {media_keep: ['[']}\n", true},
 		{"archive cache paths", "reap:\n  archive: {cache_paths: [vendor/cache/]}\n", false},
 		{"archive empty cache paths", "reap:\n  archive: {cache_paths: []}\n", false},
 		{"archive invalid cache path", "reap:\n  archive: {cache_paths: ['../cache/']}\n", true},
