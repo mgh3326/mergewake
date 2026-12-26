@@ -129,6 +129,59 @@ type Archiver struct {
 	// DriveReadTimeout bounds each Drive read the planner makes; zero means
 	// DefaultDriveReadTimeout.
 	DriveReadTimeout time.Duration
+	// OmitMedia leaves a job folder's media on the job host (see keepWhole).
+	OmitMedia bool
+	// MediaKeep lists shell globs on the job name whose folders are copied whole.
+	MediaKeep []string
+}
+
+// keepWholeMarker is the root file a lane writes to have its folder's media copied.
+const keepWholeMarker = "KEEP-WHOLE"
+
+// mediaExtensions are the lower-case extensions of media files, matched in any case.
+var mediaExtensions = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true,
+	".tif": true, ".tiff": true, ".heic": true, ".heif": true, ".avif": true, ".tga": true,
+	".exr": true, ".hdr": true, ".psd": true,
+	".mp4": true, ".mov": true, ".m4v": true, ".webm": true, ".mkv": true, ".avi": true,
+}
+
+// isMedia reports whether a listed entry is a regular file with a media extension.
+func isMedia(f File) bool {
+	return f.kind == 'f' && mediaExtensions[strings.ToLower(path.Ext(f.Path))]
+}
+
+// keepWhole reports whether a job folder's media is copied with the rest. A
+// folder with no entry under events/ was not made by a panewire job, a job name
+// matching media_keep was named by its owner, and a KEEP-WHOLE file at the root
+// was marked by the lane that made it. The job name uses the same globs as exclude.
+func (a *Archiver) keepWhole(job string, files []File) bool {
+	if ExcludedName(a.MediaKeep, job) {
+		return true
+	}
+	hasEvents := false
+	for _, f := range files {
+		if strings.HasPrefix(f.Path, "events/") {
+			hasEvents = true
+		}
+		if f.kind == 'f' && f.Path == keepWholeMarker {
+			return true
+		}
+	}
+	return !hasEvents
+}
+
+// manifestCopies reports whether a finished manifest copied the file to Drive.
+func manifestCopies(m *manifest, rel string) bool {
+	if m == nil {
+		return false
+	}
+	for _, f := range m.Files {
+		if f.Path == rel {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultDriveReadTimeout bounds one planner read of a Drive file: an existence
@@ -167,24 +220,27 @@ type HostJobSummary struct {
 
 // Plan is what archiving one job would do; it is printed as-is for dry runs.
 type Plan struct {
-	Action          string      `json:"action"`
-	Job             string      `json:"job"`
-	Host            string      `json:"host"`
-	Dir             string      `json:"dir"`
-	Task            string      `json:"task"`
-	Dest            string      `json:"drive_dir"`
-	Files           int         `json:"files"`
-	Bytes           int64       `json:"bytes"`
-	OversizedBytes  int64       `json:"oversized_bytes"`
-	Oversized       []File      `json:"oversized"`
-	Move            []string    `json:"move"`
-	Text            []string    `json:"hk"`
-	Excluded        []string    `json:"excluded"`
-	ExcludedEntries []Exclusion `json:"excluded_entries,omitempty"`
-	Skipped         []string    `json:"skipped"`
-	AppleDouble     []string    `json:"appledouble"`
-	Delete          string      `json:"delete"`
-	Newest          int64       `json:"newest_mtime"`
+	Action         string `json:"action"`
+	Job            string `json:"job"`
+	Host           string `json:"host"`
+	Dir            string `json:"dir"`
+	Task           string `json:"task"`
+	Dest           string `json:"drive_dir"`
+	Files          int    `json:"files"`
+	Bytes          int64  `json:"bytes"`
+	OversizedBytes int64  `json:"oversized_bytes"`
+	Oversized      []File `json:"oversized"`
+	// OmittedMedia lists the media left on the job host (path and size only).
+	OmittedMedia      []File      `json:"omitted_media,omitempty"`
+	OmittedMediaBytes int64       `json:"omitted_media_bytes,omitempty"`
+	Move              []string    `json:"move"`
+	Text              []string    `json:"hk"`
+	Excluded          []string    `json:"excluded"`
+	ExcludedEntries   []Exclusion `json:"excluded_entries,omitempty"`
+	Skipped           []string    `json:"skipped"`
+	AppleDouble       []string    `json:"appledouble"`
+	Delete            string      `json:"delete"`
+	Newest            int64       `json:"newest_mtime"`
 	// Resume marks a job whose Drive copy and hk record already completed
 	// but whose local delete did not: applying it only deletes.
 	Resume          bool `json:"resume,omitempty"`
@@ -232,7 +288,10 @@ type Result struct {
 	Attachments []Attachment `json:"attachments,omitempty"`
 	Excluded    []string     `json:"excluded,omitempty"`
 	Retained    []Retention  `json:"retained,omitempty"`
-	Deleted     bool         `json:"deleted"`
+	// OmittedMediaFiles and OmittedMediaBytes count the media left on the job host.
+	OmittedMediaFiles int   `json:"omitted_media_files,omitempty"`
+	OmittedMediaBytes int64 `json:"omitted_media_bytes,omitempty"`
+	Deleted           bool  `json:"deleted"`
 }
 
 func local(ssh string) bool { return ssh == "" || ssh == "local" }
@@ -942,6 +1001,39 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			p.Newest = f.Mtime
 		}
 	}
+	// The destination and any finished manifest are read before the entries
+	// are classified: a resumed archive's manifest says which media was
+	// copied, and that decides how the media is split below.
+	if p.Task, err = a.task(ctx, h, dir, files); err != nil {
+		return nil, err
+	}
+	if p.Task == "" {
+		p.Dest = path.Join(a.DriveDir, "no-task", time.Unix(p.Newest, 0).UTC().Format("2006-01"), h.Name+"-"+job)
+	} else {
+		p.Dest = path.Join(a.DriveDir, "tasks", p.Task, job)
+	}
+	mpath := path.Join(p.Dest, "manifest.json")
+	written, err := a.driveExists(ctx, mpath)
+	if err != nil {
+		return nil, err
+	}
+	var prior *manifest
+	var priorRaw []byte
+	if written {
+		// manifest.json is written last, after the hk comment, so it marks a
+		// finished archive. Only the same job with the same files may resume
+		// to the delete; anything else never overwrites it.
+		priorRaw, err = a.driveManifest(ctx, mpath)
+		if err != nil {
+			return nil, err
+		}
+		var m manifest
+		if json.Unmarshal(priorRaw, &m) != nil {
+			return nil, &Skip{"drive-dir-exists"}
+		}
+		prior = &m
+	}
+	omit := a.OmitMedia && !a.keepWhole(job, files)
 	// Every entry is classified before any content is read, so the job's text
 	// candidates go to the host as one read. The exclusion entries and the
 	// move list are still built in listing order below, once the read has
@@ -951,6 +1043,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		reason      string // exclusion reason; empty when the entry is archived
 		skip        bool   // non-regular entry, named in Skipped
 		appleDouble bool   // macOS metadata, named in AppleDouble
+		omitted     bool   // media left on the job host, named in OmittedMedia
 		move        bool   // copied to Drive
 		text        bool   // content read and inspected
 	}
@@ -979,6 +1072,10 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			// macOS writes ._X beside X. Copied to a Drive folder, a ._X
 			// whose X is absent can fold into X's metadata and vanish.
 			d.reason, d.appleDouble = "appledouble", true
+		case omit && isMedia(f) && !manifestCopies(prior, f.Path):
+			// Media stays on the job host and leaves with the folder. A
+			// resumed archive that copied this file keeps it copied.
+			d.omitted = true
 		case a.DriveMaxFileBytes > 0 && f.Size > a.DriveMaxFileBytes:
 			d.reason = "oversized"
 			p.Oversized = append(p.Oversized, f)
@@ -998,6 +1095,9 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 	}
 	for _, d := range decisions {
 		switch {
+		case d.omitted:
+			p.OmittedMedia = append(p.OmittedMedia, d.file)
+			p.OmittedMediaBytes += d.file.Size
 		case d.skip:
 			p.Skipped = append(p.Skipped, d.file.Path)
 			p.ExcludedEntries = append(p.ExcludedEntries, Exclusion{Path: d.file.Path, Reason: "non-regular"})
@@ -1031,36 +1131,12 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			return nil, err
 		}
 	}
-	if p.Task, err = a.task(ctx, h, dir, files); err != nil {
-		return nil, err
-	}
-	if p.Task == "" {
-		p.Dest = path.Join(a.DriveDir, "no-task", time.Unix(p.Newest, 0).UTC().Format("2006-01"), h.Name+"-"+job)
-	} else {
-		p.Dest = path.Join(a.DriveDir, "tasks", p.Task, job)
-	}
-	mpath := path.Join(p.Dest, "manifest.json")
-	done, err := a.driveExists(ctx, mpath)
-	if err != nil {
-		return nil, err
-	}
-	if done {
-		// manifest.json is written last, after the hk comment, so it marks a
-		// finished archive. Only the same job with the same files may resume
-		// to the delete; anything else never overwrites it.
-		raw, err := a.driveManifest(ctx, mpath)
-		if err != nil {
-			return nil, err
-		}
-		var m manifest
-		if json.Unmarshal(raw, &m) != nil {
-			return nil, &Skip{"drive-dir-exists"}
-		}
-		filtered, ok := m.matches(p, a.CachePaths)
+	if prior != nil {
+		filtered, ok := prior.matches(p, a.CachePaths)
 		if !ok {
 			return nil, &Skip{"drive-dir-exists"}
 		}
-		p.Resume, p.done, p.doneRaw, p.doneView = true, &m, raw, filtered
+		p.Resume, p.done, p.doneRaw, p.doneView = true, prior, priorRaw, filtered
 	}
 	return p, nil
 }
@@ -1169,7 +1245,15 @@ func (m *manifest) matches(p *Plan, cachePaths []string) (*manifest, bool) {
 			oversized = append(oversized, f)
 		}
 	}
-	if m.Job != p.Job || m.Host != p.Host || m.Task != p.Task || len(files) != len(p.Move) || len(oversized) != len(p.Oversized) || !sameStrings(excluded, p.Excluded) || !sameStrings(skipped, p.Skipped) || !sameStrings(appleDouble, p.AppleDouble) {
+	omitted := make([]File, 0, len(m.OmittedMedia))
+	var omittedBytes int64
+	for _, f := range m.OmittedMedia {
+		if !isCachePath(f.Path, cachePaths) {
+			omitted = append(omitted, f)
+			omittedBytes += f.Size
+		}
+	}
+	if m.Job != p.Job || m.Host != p.Host || m.Task != p.Task || len(files) != len(p.Move) || len(oversized) != len(p.Oversized) || !sameStrings(excluded, p.Excluded) || !sameStrings(skipped, p.Skipped) || !sameStrings(appleDouble, p.AppleDouble) || !sameSizedFiles(omitted, p.OmittedMedia) {
 		return nil, false
 	}
 	for i, f := range oversized {
@@ -1189,6 +1273,8 @@ func (m *manifest) matches(p *Plan, cachePaths []string) (*manifest, bool) {
 	filtered := *m
 	filtered.Files = files
 	filtered.Oversized = oversized
+	filtered.OmittedMedia = omitted
+	filtered.OmittedMediaBytes = omittedBytes
 	filtered.Excluded = excluded
 	filtered.Skipped = skipped
 	filtered.AppleDouble = appleDouble
@@ -1197,6 +1283,19 @@ func (m *manifest) matches(p *Plan, cachePaths []string) (*manifest, bool) {
 		filtered.TotalBytes += f.Size
 	}
 	return &filtered, true
+}
+
+// sameSizedFiles compares two lists by path and size; sha256 is not part of it.
+func sameSizedFiles(a, b []File) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path || a[i].Size != b[i].Size {
+			return false
+		}
+	}
+	return true
 }
 
 func sameStrings(a, b []string) bool {
@@ -1486,6 +1585,9 @@ type manifest struct {
 	Skipped         []string    `json:"skipped"`
 	AppleDouble     []string    `json:"appledouble"`
 	Retained        []Retention `json:"retained,omitempty"`
+	// OmittedMedia lists the media left on the job host (path and size only).
+	OmittedMedia      []File `json:"omitted_media,omitempty"`
+	OmittedMediaBytes int64  `json:"omitted_media_bytes,omitempty"`
 }
 
 // commentFiles bounds the per-file sha256 list in the hk comment; the full
@@ -1501,6 +1603,9 @@ func comment(p *Plan) string {
 		fmt.Fprintf(&b, "mergewake archived job %s to Drive: %s\nrecord: archive/no-task/%s-%s\n", p.Job, p.Dest, p.Host, p.Job)
 	} else {
 		fmt.Fprintf(&b, "mergewake archived job %s to Drive: %s\nrecord: archive/%s/%s\n", p.Job, p.Dest, p.Task, p.Job)
+	}
+	if len(p.OmittedMedia) > 0 {
+		fmt.Fprintf(&b, "omitted_media: %d files %d bytes\n", len(p.OmittedMedia), p.OmittedMediaBytes)
 	}
 	return boundComment(b.String())
 }
@@ -1589,7 +1694,11 @@ func (a *Archiver) publish(ctx context.Context, p *Plan, m *manifest, addComment
 	sum := sha256.Sum256(mb)
 	manifestSHA := hex.EncodeToString(sum[:])
 	var summary strings.Builder
-	fmt.Fprintf(&summary, "job: %s\ntask: %s\ndrive_dir: %s\nmanifest_sha256: %s\nfiles: %d\ntotal_bytes: %d\nexcluded (%d):\n", p.Job, p.Task, p.Dest, manifestSHA, len(m.Files), m.TotalBytes, len(m.ExcludedEntries))
+	fmt.Fprintf(&summary, "job: %s\ntask: %s\ndrive_dir: %s\nmanifest_sha256: %s\nfiles: %d\ntotal_bytes: %d\n", p.Job, p.Task, p.Dest, manifestSHA, len(m.Files), m.TotalBytes)
+	if len(m.OmittedMedia) > 0 {
+		fmt.Fprintf(&summary, "omitted_media: %d files %d bytes\n", len(m.OmittedMedia), m.OmittedMediaBytes)
+	}
+	fmt.Fprintf(&summary, "excluded (%d):\n", len(m.ExcludedEntries))
 	for _, x := range m.ExcludedEntries {
 		fmt.Fprintf(&summary, "- %s %s", x.Path, x.Reason)
 		if x.Files > 0 {
@@ -1702,7 +1811,8 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		oversized[i].SHA256 = p.oversizedHashes[oversized[i].Path]
 	}
 	m := manifest{Version: 2, Job: p.Job, Host: p.Host, Task: p.Task, Source: p.Dir, SourceInstance: instance, ArchivedAt: now.UTC().Format(time.RFC3339),
-		Files: []File{}, Oversized: oversized, Excluded: p.Excluded, ExcludedEntries: p.ExcludedEntries, Skipped: p.Skipped, AppleDouble: p.AppleDouble}
+		Files: []File{}, Oversized: oversized, Excluded: p.Excluded, ExcludedEntries: p.ExcludedEntries, Skipped: p.Skipped, AppleDouble: p.AppleDouble,
+		OmittedMedia: p.OmittedMedia, OmittedMediaBytes: p.OmittedMediaBytes}
 	moving := map[string]bool{}
 	for _, rel := range p.Move {
 		moving[rel] = true
@@ -1738,7 +1848,8 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 	if err != nil {
 		return nil, err
 	}
-	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(m.Files), Bytes: m.TotalBytes, Manifest: manifestSHA, Excluded: p.Excluded, Retained: m.Retained}
+	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(m.Files), Bytes: m.TotalBytes, Manifest: manifestSHA, Excluded: p.Excluded, Retained: m.Retained,
+		OmittedMediaFiles: len(m.OmittedMedia), OmittedMediaBytes: m.OmittedMediaBytes}
 	return a.remove(ctx, p, res, &m)
 }
 
@@ -1747,7 +1858,8 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (*Result, error) {
 	m, view := p.done, p.doneView
 	sum := sha256.Sum256(p.doneRaw)
-	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(view.Files), Bytes: view.TotalBytes, Manifest: hex.EncodeToString(sum[:]), Excluded: view.Excluded, Retained: view.Retained}
+	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(view.Files), Bytes: view.TotalBytes, Manifest: hex.EncodeToString(sum[:]), Excluded: view.Excluded, Retained: view.Retained,
+		OmittedMediaFiles: len(view.OmittedMedia), OmittedMediaBytes: view.OmittedMediaBytes}
 	for _, f := range view.Files {
 		if src[f.Path] != f.SHA256 && !isCachePath(f.Path, a.CachePaths) {
 			cur, err := a.instance(ctx, p.host.SSH, p.Dir)
