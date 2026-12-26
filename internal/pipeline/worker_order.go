@@ -27,16 +27,25 @@ const (
 
 // classifyWorker is a candidate's class from its record entry (nil for none),
 // the newest closed PR number of its branch (0 for none), whether its branch has
-// an open PR and the pass's now. The first case that matches decides.
-func classifyWorker(e *workerSeenEntry, pr int, open bool, now time.Time) workerClass {
+// an open PR, whether the pass removes and its now. The first case that matches
+// decides.
+func classifyWorker(e *workerSeenEntry, pr int, open, acting bool, now time.Time) workerClass {
 	switch {
 	case open:
 		return workerLast
 	case e == nil || e.JudgedAt.IsZero():
 		return workerFirst
+	case e.OpenPR:
+		// The PR the record saw open is closed now, maybe under the same
+		// number and merged.
+		return workerFirst
 	case e.PR != pr:
 		return workerFirst
-	case e.Reason == workerSeenWouldRemove || e.Reason == "open-pr":
+	case e.Reason == "open-pr":
+		return workerFirst
+	case e.Reason == workerSeenWouldRemove && acting:
+		// A pass that does not remove would only plan it again, and it would
+		// take the cap and the share from the others.
 		return workerFirst
 	case workerDueByAge(e.Reason, e.JudgedAt, now):
 		return workerSecond
@@ -48,14 +57,14 @@ func classifyWorker(e *workerSeenEntry, pr int, open bool, now time.Time) worker
 // the number it leaves out as not due. cands are sorted by path and h is the
 // host's record. The first and the last class keep path order rotated to from,
 // the host's resume cursor; the second goes from the oldest judgment.
-func workerOrder(h workerSeenHost, cands []workerCand, inv *workerInventory, from string, now time.Time) (order []workerCand, notDue int) {
+func workerOrder(h workerSeenHost, cands []workerCand, inv *workerInventory, from string, acting bool, now time.Time) (order []workerCand, notDue int) {
 	var first, second, last []workerCand
 	for _, c := range cands {
 		pr := 0
 		if p := inv.newest[c.branch]; p != nil {
 			pr = p.Number
 		}
-		switch classifyWorker(h.entry(c), pr, inv.open[c.branch], now) {
+		switch classifyWorker(h.entry(c), pr, inv.open[c.branch], acting, now) {
 		case workerFirst:
 			first = append(first, c)
 		case workerSecond:

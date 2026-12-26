@@ -83,11 +83,12 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 	// its own shares or order.
 	due := w.dueCounts()
 	// Only a host the hub can list takes time, so only those divide it. dueLeft
-	// holds their due counts in turn order, the next host's first.
-	var dueLeft []int
+	// holds what the record says of them in turn order, the next host's first.
+	var dueLeft []workerHostDue
 	for _, hs := range order {
 		if workerListable(hs) {
-			dueLeft = append(dueLeft, due[hs.host.Name])
+			n, recorded := due[hs.host.Name]
+			dueLeft = append(dueLeft, workerHostDue{due: n, recorded: recorded})
 		}
 	}
 	// first is the first host this pass leaves without its turn: the one after
@@ -170,27 +171,39 @@ func workerListable(hs *reapHost) bool {
 	return ok && hs.viaHub && !hs.failed
 }
 
-// workerHostShare is the share of remaining that host, an index into due, gets
-// when due holds the due counts of the hosts left: half of remaining is divided
-// equally between them and half by their counts. With nothing due it is all
-// divided equally.
-func workerHostShare(remaining time.Duration, due []int, host int) time.Duration {
-	equal := remaining / time.Duration(len(due))
-	total := 0
-	for _, n := range due {
-		total += n
+// workerHostDue is what the record says of one host left to list: whether it
+// knows the host and how many of its checkouts are due. The zero value is a host
+// it knows nothing of.
+type workerHostDue struct {
+	due      int
+	recorded bool
+}
+
+// workerHostShare is the share of remaining that host, an index into hosts, gets
+// when hosts are those left. An unrecorded one gets an equal share: no count says
+// its listing is short, and one that does not fit records nothing. The recorded
+// ones divide what that leaves, half equally between them and half by their due
+// counts, or all equally with nothing due.
+func workerHostShare(remaining time.Duration, hosts []workerHostDue, host int) time.Duration {
+	equal := remaining / time.Duration(len(hosts))
+	recorded, total := 0, 0
+	for _, h := range hosts {
+		if h.recorded {
+			recorded++
+			total += h.due
+		}
 	}
-	if total == 0 {
+	if !hosts[host].recorded || total == 0 {
 		return equal
 	}
-	return (equal + remaining*time.Duration(due[host])/time.Duration(total)) / 2
+	theirs := remaining * time.Duration(recorded) / time.Duration(len(hosts))
+	return (theirs/time.Duration(recorded) + theirs*time.Duration(hosts[host].due)/time.Duration(total)) / 2
 }
 
 // reapHost lists and judges one host on its share of the stage, dueLeft holding
-// the due counts of the hosts left, this host's first, and records in next where
-// the host resumes. Listing uses at most half of the share; the rows it read by
-// then are judged.
-func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []int, next *workerCursor, note func(reapReceipt)) (workerRows, []error) {
+// the hosts left, this one first, and records in next where the host resumes.
+// Listing uses at most half of the share; the rows it read by then are judged.
+func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []workerHostDue, next *workerCursor, note func(reapReceipt)) (workerRows, []error) {
 	rows := workerRows{Kept: map[string]int{}}
 	var deadline time.Time
 	if b, _ := ctx.Value(reapBudgetKey{}).(reapBudget); !b.deadline.IsZero() {
@@ -236,7 +249,7 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []int, 
 	from := next.Hosts[hs.host.Name]
 	cands := resumeWorkerCands(found.cands, from)
 	if w.record.Hosts != nil {
-		cands, rows.NotDue = workerOrder(w.record.Hosts[hs.host.Name], found.cands, inv, from, w.now)
+		cands, rows.NotDue = workerOrder(w.record.Hosts[hs.host.Name], found.cands, inv, from, w.acting, w.now)
 	}
 	drain := w.s.Config.Reap.WorktreeDrain.DrainPerHost(config.DefaultWorktreeDrainPerHost)
 	for _, c := range cands {

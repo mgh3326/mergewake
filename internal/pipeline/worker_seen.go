@@ -32,9 +32,11 @@ type workerSeenHost struct {
 }
 
 // workerSeenEntry is one worker checkout, keyed by path: why it was kept and
-// since when. PR and JudgedAt are those of its last judgment. OpenPR is that
-// the last PR inventory read over it had an open PR from its branch: Reason can
-// name the pane evidence first, so it does not say.
+// since when. PR and JudgedAt are those of its last judgment; JudgedAt is zero
+// when there is none, or when the open PR it was seen with closed before the
+// checkout was judged again. OpenPR is that the last PR inventory read over it
+// had an open PR from its branch: Reason can name the pane evidence first, so it
+// does not say.
 type workerSeenEntry struct {
 	Branch    string    `json:"branch"`
 	PR        int       `json:"pr,omitempty"`
@@ -61,6 +63,8 @@ func workerDueAgeOf(reason string) time.Duration {
 	case
 		// What is waited for can happen on its own.
 		"watch-pending", "too-young", "recovery-open", "job-active", "pane-in-use", "pane-scan-failed", "busy",
+		// Waits only for the revert's own merge to be green.
+		"reverted",
 		// A read, or a call of the node, that failed.
 		"ancestry-unread", "branch-head-unread", "verdict-unread", "open-pr-unread", "revert-check-failed", "merge-commit-unknown",
 		"merged-at-unknown", "job-unreadable", "job-binding-error", "status-check-failed", "git-failed",
@@ -76,11 +80,19 @@ func workerDueByAge(reason string, judgedAt, now time.Time) bool {
 	return judgedAt.After(now) || now.Sub(judgedAt) >= workerDueAgeOf(reason)
 }
 
-// workerSeenDue counts the entries of h that are due at now: no open PR, and
-// never judged or due by age.
+// workerDueSeenAge is how old last_seen may be for an entry to be counted due:
+// one no listing has named for longer, as when a host's listing keeps failing,
+// does not hold a share of the stage.
+const workerDueSeenAge = 24 * time.Hour
+
+// workerSeenDue counts the entries of h that are due at now: no open PR, never
+// judged or due by age, and not last seen more than workerDueSeenAge ago.
 func workerSeenDue(h workerSeenHost, now time.Time) int {
 	n := 0
 	for _, e := range h.Entries {
+		if !e.LastSeen.IsZero() && now.Sub(e.LastSeen) > workerDueSeenAge {
+			continue
+		}
 		if !e.OpenPR && (e.JudgedAt.IsZero() || workerDueByAge(e.Reason, e.JudgedAt, now)) {
 			n++
 		}
@@ -98,9 +110,10 @@ func (h workerSeenHost) entry(c workerCand) *workerSeenEntry {
 }
 
 // dueCounts reads the record, once a pass: it keeps it for workerOrder and
-// returns each recorded host's due count. A stage that is not durable and a file
-// that is missing, cannot be read or does not decode leave no record and count
-// nothing; saveSeen reports the file.
+// returns each recorded host's due count; a host the record knows nothing of has
+// no key. A stage that is not durable and a file that is missing, cannot be read
+// or does not decode leave no record, so no host is recorded; saveSeen reports
+// the file.
 func (w *workerPass) dueCounts() map[string]int {
 	if !w.resumable {
 		return nil
@@ -113,6 +126,10 @@ func (w *workerPass) dueCounts() map[string]int {
 	w.record = seen
 	due := make(map[string]int, len(seen.Hosts))
 	for name, h := range seen.Hosts {
+		// A listing cut before its first row writes a host with neither.
+		if h.ListedAt.IsZero() && len(h.Entries) == 0 {
+			continue
+		}
 		due[name] = workerSeenDue(h, w.now)
 	}
 	return due
@@ -158,6 +175,12 @@ func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Ti
 		}
 		v.LastSeen = now
 		if sight.open != nil {
+			// The PR is no longer open and this pass did not reach the checkout:
+			// open_pr was all that said the judgment is out of date, so the
+			// judgment goes with it.
+			if v.OpenPR && !sight.open[c.branch] && !judged {
+				v.JudgedAt = time.Time{}
+			}
 			v.OpenPR = sight.open[c.branch]
 		}
 		if judged {
