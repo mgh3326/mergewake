@@ -1,0 +1,162 @@
+package archive
+
+import (
+	"maps"
+	"path"
+	"slices"
+	"strings"
+)
+
+// Reasons of the rebuildable-tree exclusions. A detected directory is left out
+// with its reason and file count; an empty lock file is only counted.
+const (
+	reasonPythonVenv   = "python-venv"
+	reasonPostgresData = "postgres-data"
+)
+
+// rebuildable holds the rules of one plan that leave out rebuildable trees.
+// dirs maps each detected directory to its reason; lockRule says whether empty
+// lock files are left out.
+type rebuildable struct {
+	dirs     map[string]string
+	lockRule bool
+}
+
+// rebuildableRules returns the rules for a plan. An explicit empty cache_paths
+// (a non-nil empty slice) turns both rules off, as it turns off the cache
+// paths. A finished manifest decides a resume: the directories it names are
+// the detected ones, and the empty lock rule is on only when it records a count.
+func (a *Archiver) rebuildableRules(files []File, checkouts map[string]bool, prior *manifest) rebuildable {
+	if a.CachePaths != nil && len(a.CachePaths) == 0 {
+		return rebuildable{dirs: map[string]string{}}
+	}
+	if prior == nil {
+		return rebuildable{dirs: detectDirs(files, checkouts), lockRule: true}
+	}
+	r := rebuildable{dirs: map[string]string{}, lockRule: prior.EmptyLockFiles > 0}
+	for _, x := range prior.ExcludedEntries {
+		if x.Reason == reasonPythonVenv || x.Reason == reasonPostgresData {
+			r.dirs[x.Path] = x.Reason
+		}
+	}
+	return r
+}
+
+// detectDirs finds the directories that hold a rebuildable tree, from the
+// listing alone: a regular pyvenv.cfg (python-venv), or a regular PG_VERSION
+// with a listed entry below global/ (postgres-data), which is the reason when
+// both markers sit in one directory. The job root is never such a directory,
+// and a marker inside a nested checkout does not count.
+func detectDirs(files []File, checkouts map[string]bool) map[string]string {
+	dirs := map[string]string{}
+	var pgDirs []string
+	for _, f := range files {
+		dir := path.Dir(f.Path)
+		if dir == "." || f.kind != 'f' || inCheckout(f.Path, checkouts) {
+			continue
+		}
+		switch path.Base(f.Path) {
+		case "pyvenv.cfg":
+			dirs[dir] = reasonPythonVenv
+		case "PG_VERSION":
+			pgDirs = append(pgDirs, dir)
+		}
+	}
+	for _, dir := range pgDirs {
+		if _, ok := dirs[dir]; !ok && hasEntryBelow(files, dir+"/global/") {
+			dirs[dir] = reasonPostgresData
+		}
+	}
+	return dirs
+}
+
+// hasEntryBelow reports whether the listing has an entry whose path starts with prefix.
+func hasEntryBelow(files []File, prefix string) bool {
+	for _, f := range files {
+		if strings.HasPrefix(f.Path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// emptyLockFile reports whether f is a zero-byte lock or count file of a tool:
+// a regular file whose base name starts with "." and ends in ".lock" or ".count".
+func emptyLockFile(f File) bool {
+	base := path.Base(f.Path)
+	return f.kind == 'f' && f.Size == 0 && strings.HasPrefix(base, ".") &&
+		(strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".count"))
+}
+
+// root names the directory a file is left out under, with its reason. Of a
+// cache root and a detected directory that both hold the file, the shorter one
+// wins and a tie goes to the cache root. ok is false when neither holds it.
+func (r rebuildable) root(a *Archiver, file string) (root, reason string, ok bool) {
+	cache, inCache := cacheRoot(file, a.CachePaths)
+	parts := strings.Split(file, "/")
+	for i := 1; i < len(parts); i++ {
+		dir := strings.Join(parts[:i], "/")
+		if detected, found := r.dirs[dir]; found {
+			if inCache && strings.Count(cache, "/")+1 <= i {
+				return cache, "cache", true
+			}
+			return dir, detected, true
+		}
+	}
+	if inCache {
+		return cache, "cache", true
+	}
+	return "", "", false
+}
+
+// covers reports whether a cache path or a detected directory leaves the file out.
+func (r rebuildable) covers(a *Archiver, file string) bool {
+	_, _, ok := r.root(a, file)
+	return ok
+}
+
+// exclusions returns one entry per root that leaves out at least one regular
+// file, sorted by path, with the file count. Files in a nested checkout are
+// left to its git-tracked entry.
+func (r rebuildable) exclusions(a *Archiver, files []File, checkouts map[string]bool) []Exclusion {
+	counts := map[string]int{}
+	reasons := map[string]string{}
+	for _, f := range files {
+		if inCheckout(f.Path, checkouts) || f.kind != 'f' {
+			continue
+		}
+		if root, reason, ok := r.root(a, f.Path); ok {
+			counts[root]++
+			reasons[root] = reason
+		}
+	}
+	out := make([]Exclusion, 0, len(counts))
+	for _, root := range slices.Sorted(maps.Keys(counts)) {
+		out = append(out, Exclusion{Path: root, Reason: reasons[root], Files: counts[root]})
+	}
+	return out
+}
+
+// detectedEntries returns the rebuildable-directory entries of a list, in order.
+func detectedEntries(list []Exclusion) []Exclusion {
+	var out []Exclusion
+	for _, x := range list {
+		if x.Reason == reasonPythonVenv || x.Reason == reasonPostgresData {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// sameExclusions compares two lists by path, reason and file count.
+func sameExclusions(a, b []Exclusion) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path || a[i].Reason != b[i].Reason || a[i].Files != b[i].Files {
+			return false
+		}
+	}
+	return true
+}

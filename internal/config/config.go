@@ -862,7 +862,7 @@ type ArchiveDrop struct {
 
 var DefaultArchiveExclude = []string{"pw-rollout-*", "pw-hk*", "events-lane"}
 
-var DefaultArchiveCachePaths = []string{"pkg/mod/", "go-build/", ".gocache/", "gocache/", "node_modules/", ".npm/", ".pnpm-store/", ".yarn/cache/", "__pycache__/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".venv/", ".cache/", ".gradle/caches/", ".m2/repository/", ".cargo/registry/", ".cargo/git/", "Library/Caches/"}
+var DefaultArchiveCachePaths = []string{"pkg/mod/", "go-build/", ".gocache/", "gocache/", "node_modules/", ".npm/", ".pnpm-store/", ".yarn/cache/", "__pycache__/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".venv/", ".cache/", ".gradle/caches/", ".m2/repository/", ".cargo/registry/", ".cargo/git/", "Library/Caches/", "pgdata/", "venv/"}
 
 // ArchiveTextCap bounds reap.archive.text_max_bytes below the runner's 4 MiB
 // output limit, since each text file is read back through it.
