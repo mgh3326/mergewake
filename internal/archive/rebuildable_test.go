@@ -387,3 +387,67 @@ func TestRebuildableOverlapRules(t *testing.T) {
 		}
 	}
 }
+
+// A regular file named like a cache directory is not a cache directory: it is
+// copied to Drive, and only a directory below the name is left out.
+func TestRebuildableRegularFilesNamedAsCacheRootsAreCopied(t *testing.T) {
+	e := setup(t)
+	dir := filepath.Join(e.jobs, "wk-named-files")
+	write(t, filepath.Join(dir, "pgdata"), "a note named pgdata\n")
+	write(t, filepath.Join(dir, "scripts/venv"), "a script named venv\n")
+	a := archiver(e, "")
+	p := plannedJob(t, e, a, "wk-named-files")
+	checkLines(t, "move", p.Move, []string{"pgdata", "scripts/venv"})
+	checkLines(t, "excluded", exclusionLines(p.ExcludedEntries), nil)
+	if _, err := a.Apply(context.Background(), p, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"pgdata", "scripts/venv"} {
+		if _, err := os.Stat(filepath.Join(p.Dest, rel)); err != nil {
+			t.Fatalf("%s did not reach Drive: %v", rel, err)
+		}
+	}
+}
+
+// A recorded detected directory is trusted only while its marker is still
+// there: a retry after the marker was swapped for another file keeps the folder.
+func TestRebuildableRetryRechecksRecordedMarker(t *testing.T) {
+	e := setup(t)
+	dir := filepath.Join(e.jobs, "wk-marker-swap")
+	rebuildableLayout(t, dir)
+	a := archiver(e, "")
+	failedDelete(t, e, a, "wk-marker-swap")
+	if err := os.Rename(filepath.Join(dir, "env/pyvenv.cfg"), filepath.Join(dir, "env/report.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Plan(context.Background(), reap.Host{Name: "h1", Jobs: e.jobs}, "wk-marker-swap"); err == nil || err.Error() != "skipped: drive-dir-exists" {
+		t.Fatalf("plan: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "env/report.md")); err != nil {
+		t.Fatalf("unarchived file removed: %v", err)
+	}
+}
+
+// A file the manifest copied under a no-rules archive, and that the defaults
+// now leave out as a cache file (nested under env/), is still compared with its
+// manifest sha256 before the delete.
+func TestRebuildableResumeComparesCopiedCacheNamedFiles(t *testing.T) {
+	e := setup(t)
+	dir := filepath.Join(e.jobs, "wk-copied-cache")
+	rebuildableLayout(t, dir)
+	old := archiver(e, "")
+	old.CachePaths = []string{}
+	failedDelete(t, e, old, "wk-copied-cache")
+	write(t, filepath.Join(dir, "env/lib/__pycache__/m.pyc"), "PYC\n") // same size, other content
+	a := archiver(e, "")
+	p := plannedJob(t, e, a, "wk-copied-cache")
+	if !p.Resume {
+		t.Fatal("resume not planned")
+	}
+	if _, err := a.Apply(context.Background(), p, time.Now()); err == nil || err.Error() != "skipped: drive-dir-exists" {
+		t.Fatalf("changed copied cache-named file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "env/lib/__pycache__/m.pyc")); err != nil {
+		t.Fatalf("folder not kept: %v", err)
+	}
+}

@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"maps"
 	"path"
 	"slices"
@@ -25,7 +26,8 @@ type rebuildable struct {
 // rebuildableRules returns the rules for a plan. An explicit empty cache_paths
 // (a non-nil empty slice) turns both rules off, as it turns off the cache
 // paths. A finished manifest decides a resume: the directories it names are
-// the detected ones, and the empty lock rule is on only when it records a count.
+// left out only while still detected, and the empty lock rule is on only when
+// it records a count.
 func (a *Archiver) rebuildableRules(files []File, checkouts map[string]bool, prior *manifest) rebuildable {
 	if a.CachePaths != nil && len(a.CachePaths) == 0 {
 		return rebuildable{dirs: map[string]string{}}
@@ -33,9 +35,13 @@ func (a *Archiver) rebuildableRules(files []File, checkouts map[string]bool, pri
 	if prior == nil {
 		return rebuildable{dirs: detectDirs(files, checkouts), lockRule: true}
 	}
+	// A recorded directory is left out only while its marker is still there
+	// with the same reason. One that is gone or changed is not left out, so its
+	// files are planned as copies, and matches refuses the resume.
+	now := detectDirs(files, checkouts)
 	r := rebuildable{dirs: map[string]string{}, lockRule: prior.EmptyLockFiles > 0}
 	for _, x := range prior.ExcludedEntries {
-		if x.Reason == reasonPythonVenv || x.Reason == reasonPostgresData {
+		if (x.Reason == reasonPythonVenv || x.Reason == reasonPostgresData) && now[x.Path] == x.Reason {
 			r.dirs[x.Path] = x.Reason
 		}
 	}
@@ -159,4 +165,47 @@ func sameExclusions(a, b []Exclusion) bool {
 		}
 	}
 	return true
+}
+
+// keptCopies lists the files the manifest copied that the current cache paths
+// now leave out, while they are still regular files in the job folder. A
+// resume keeps them out of the comparison of the planned copies, so their
+// content is checked against the manifest's sha256 on its own.
+func (a *Archiver) keptCopies(p *Plan, m *manifest) []string {
+	regular := map[string]bool{}
+	for _, f := range p.entries {
+		if f.kind == 'f' {
+			regular[f.Path] = true
+		}
+	}
+	var out []string
+	for _, f := range m.Files {
+		if regular[f.Path] && isCachePath(f.Path, a.CachePaths) {
+			out = append(out, f.Path)
+		}
+	}
+	return out
+}
+
+// keptUnchanged reports whether the kept copies still hash to what the manifest
+// archived. A changed one keeps the folder: its Drive copy is not the source.
+func (a *Archiver) keptUnchanged(ctx context.Context, p *Plan, m *manifest) (bool, error) {
+	kept := a.keptCopies(p, m)
+	if len(kept) == 0 {
+		return true, nil
+	}
+	current, err := a.hashes(ctx, p.host.SSH, p.Dir, kept)
+	if err != nil {
+		return false, err
+	}
+	archived := map[string]string{}
+	for _, f := range m.Files {
+		archived[f.Path] = f.SHA256
+	}
+	for _, name := range kept {
+		if current[name] != archived[name] {
+			return false, nil
+		}
+	}
+	return true, nil
 }

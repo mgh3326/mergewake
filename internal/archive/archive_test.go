@@ -448,7 +448,14 @@ func TestResumeOldManifestCacheFilesAndRejectOtherDifferences(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, rel := range []string{"node_modules/pkg/index.js", ".gocache/build.bin"} {
-			f := File{Path: rel, Size: int64(len("legacy cache")), SHA256: strings.Repeat("a", 64)}
+			// A legacy manifest recorded the copy's real size and sha256: a
+			// resume compares these cache-named copies with what is on disk.
+			body, err := os.ReadFile(filepath.Join(dir, rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(body)
+			f := File{Path: rel, Size: int64(len(body)), SHA256: hex.EncodeToString(sum[:])}
 			m.Files = append(m.Files, f)
 			// The raw manifest total includes the cache bytes, as the #592
 			// manifests did. Result.Bytes must leave them out.

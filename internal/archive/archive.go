@@ -338,7 +338,9 @@ func cacheRoot(file string, roots []string) (string, bool) {
 		if root == "" || len(rootSegs) == 0 {
 			continue
 		}
-		for i := 0; i+len(rootSegs) <= len(segs); i++ {
+		// A root is a directory, so something must sit below its last segment:
+		// a regular file named like a cache directory matches nothing.
+		for i := 0; i+len(rootSegs) < len(segs); i++ {
 			matches := true
 			for j := range rootSegs {
 				if segs[i+j] != rootSegs[j] {
@@ -1868,6 +1870,13 @@ func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (
 	sum := sha256.Sum256(p.doneRaw)
 	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(view.Files), Bytes: view.TotalBytes, Manifest: hex.EncodeToString(sum[:]), Excluded: view.Excluded, Retained: view.Retained,
 		OmittedMediaFiles: len(view.OmittedMedia), OmittedMediaBytes: view.OmittedMediaBytes}
+	kept, err := a.keptUnchanged(ctx, p, m)
+	if err != nil {
+		return nil, err
+	}
+	if !kept {
+		return res, &Skip{"drive-dir-exists"}
+	}
 	for _, f := range view.Files {
 		if src[f.Path] != f.SHA256 && !isCachePath(f.Path, a.CachePaths) {
 			cur, err := a.instance(ctx, p.host.SSH, p.Dir)
@@ -1986,8 +1995,10 @@ func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) er
 			}
 		}
 	}
-	if len(p.Move) > 0 {
-		current, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
+	// Copies a resume leaves out as cache files are compared with the copies.
+	names := append(append([]string(nil), p.Move...), a.keptCopies(p, m)...)
+	if len(names) > 0 {
+		current, err := a.hashes(ctx, p.host.SSH, p.Dir, names)
 		if err != nil {
 			return err
 		}
@@ -1995,7 +2006,7 @@ func (a *Archiver) sourceUnchanged(ctx context.Context, p *Plan, m *manifest) er
 		for _, f := range m.Files {
 			archived[f.Path] = f.SHA256
 		}
-		for _, name := range p.Move {
+		for _, name := range names {
 			if current[name] != archived[name] {
 				return &Skip{"job-changed"}
 			}
