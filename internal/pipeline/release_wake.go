@@ -184,14 +184,14 @@ func (s *Service) ReleaseWakePass(ctx context.Context, r config.Repo, o Options)
 		return err
 	}
 	if delivered {
-		if err := s.audit(r.Name, "release-wake-legacy-delivered", map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane, "event_id": legacyID}, false); err != nil {
+		if err := s.audit(r.Name, auditReleaseWakeLegacyDelivered, map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane, "event_id": legacyID}, false); err != nil {
 			return err
 		}
 	} else {
 		if err := s.Notifier.Notify(ctx, integrations.Event{ID: id, Text: text, Lane: lane, Type: "order", Priority: "normal"}); err != nil {
 			return err
 		}
-		if err := s.audit(r.Name, "release-wake", map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane}, false); err != nil {
+		if err := s.audit(r.Name, auditReleaseWake, map[string]any{"repo": r.Name, "tag": candidate.Release.TagName, "commit": candidate.Commit, "lane": lane}, false); err != nil {
 			return err
 		}
 	}

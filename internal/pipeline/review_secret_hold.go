@@ -182,7 +182,7 @@ func (s *Service) noticeSecretHold(ctx context.Context, r config.Repo, pr github
 	if e := s.Notifier.Notify(nctx, integrations.Event{ID: fmt.Sprintf("mergewake-review-secret-hold-%s-%d-%s", r.Name, pr.Number, pr.Head.SHA), Lane: lane, Type: "automation-failed", Text: text}); e != nil {
 		return fmt.Errorf("review secret hold notice to %s: %w", lane, e)
 	}
-	if e := s.audit(r.Name, "review-blocked-secret-like", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "kind": h.Kind, "lane": lane}, false); e != nil {
+	if e := s.audit(r.Name, auditReviewBlockedSecretLike, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "kind": h.Kind, "lane": lane}, false); e != nil {
 		return e
 	}
 	h.Notified = true

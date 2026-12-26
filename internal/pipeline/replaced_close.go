@@ -95,7 +95,7 @@ func (x *panewireExecutor) settleReplaced(ctx context.Context, m replacedClose) 
 	if jobErr != nil {
 		audit["error"] = jobErr.Error()
 	}
-	if err := x.s.audit(x.repo.Name, "reviewer-replaced-close", audit, false); err != nil {
+	if err := x.s.audit(x.repo.Name, auditReviewerReplacedClose, audit, false); err != nil {
 		jobErr = errors.Join(jobErr, err)
 	}
 	return res, jobErr

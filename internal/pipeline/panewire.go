@@ -720,14 +720,14 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 						// "diff --git" line (an unquoted spaced path) names
 						// no reliable include: the full checkout keeps the
 						// review lossless instead (hk 5102).
-						_ = s.audit(x.repo.Name, "reviewer-checkout-sparse-skipped", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "ambiguous-path"}, false)
+						_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "ambiguous-path"}, false)
 					case len(includes) > maxSparseIncludes:
-						_ = s.audit(x.repo.Name, "reviewer-checkout-sparse-skipped", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "too-many-paths", "changed": len(includes), "limit": maxSparseIncludes}, false)
+						_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "too-many-paths", "changed": len(includes), "limit": maxSparseIncludes}, false)
 					case !sparseValuesSafe(excludes, includes):
 						// A value that reads as a flag would corrupt the
 						// spawn-argv rewriters below; the full checkout
 						// keeps the review lossless instead (hk 5099).
-						_ = s.audit(x.repo.Name, "reviewer-checkout-sparse-skipped", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "flag-like-path", "changed": len(includes)}, false)
+						_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "flag-like-path", "changed": len(includes)}, false)
 					default:
 						spec.exclude = slices.Clone(excludes)
 						spec.include = includes
@@ -771,7 +771,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			// to the round-1 brief — the reviewer reads `git diff base...head`
 			// in its checkout, a superset of the delta — published the same
 			// way. The row keeps the fallback countable.
-			_ = x.s.audit(x.repo.Name, "review-brief-fallback", map[string]any{
+			_ = x.s.audit(x.repo.Name, auditReviewBriefFallback, map[string]any{
 				"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass,
 				"label": label, "round": x.round, "bytes": len(text),
 				"error": fleetevent.Redact(integrations.Detail(e)),
@@ -827,7 +827,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 				collected, remoteRecord, spawn = b, &late, false
 				current := rec
 				lateLabel, lateCurrent, lateRouting = old.Label, &current, old.Routing
-				if err := s.audit(x.repo.Name, "review-result-late-collected", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "late_label": old.Label, "seconds_past_budget": int(s.now().Sub(old.BudgetStart.Add(timeout)).Seconds())}, false); err != nil {
+				if err := s.audit(x.repo.Name, auditReviewResultLateCollected, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "late_label": old.Label, "seconds_past_budget": int(s.now().Sub(old.BudgetStart.Add(timeout)).Seconds())}, false); err != nil {
 					return out, err
 				}
 			}
@@ -888,7 +888,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 							until = rj.GoneSeenAt.Add(finishGrace)
 							goneGraceUntil = until
 							if firstGone {
-								if err := s.audit(x.repo.Name, "reviewer-finish-grace", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until, "pane_gone": true}, false); err != nil {
+								if err := s.audit(x.repo.Name, auditReviewerFinishGrace, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until, "pane_gone": true}, false); err != nil {
 									return out, err
 								}
 							}
@@ -909,7 +909,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 							}
 						}
 						if firstFinished {
-							if err := s.audit(x.repo.Name, "reviewer-finish-grace", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until}, false); err != nil {
+							if err := s.audit(x.repo.Name, auditReviewerFinishGrace, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until}, false); err != nil {
 								return out, err
 							}
 						}
@@ -1093,7 +1093,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			if !inRange {
 				// The flag is dropped, not the spawn: the pass still runs,
 				// held under the task's single reviewer reservation.
-				if auditErr := s.audit(x.repo.Name, "review-pass-out-of-range", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label}, false); auditErr != nil {
+				if auditErr := s.audit(x.repo.Name, auditReviewPassOutOfRange, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label}, false); auditErr != nil {
 					return out, auditErr
 				}
 			}
@@ -1121,12 +1121,12 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 				return out, e
 			}
 			if plan.supersedes != "" {
-				if e = s.audit(x.repo.Name, "reviewer-spawn-replaced", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "old_label": plan.supersedes, "label": label}, false); e != nil {
+				if e = s.audit(x.repo.Name, auditReviewerSpawnReplaced, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "old_label": plan.supersedes, "label": label}, false); e != nil {
 					return out, e
 				}
 			}
 			if len(plan.replaced) > 0 {
-				if e = s.audit(x.repo.Name, "review-replacement-pools", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": excludedPools, "unknown_pools": unknownPools}, false); e != nil {
+				if e = s.audit(x.repo.Name, auditReviewReplacementPools, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": excludedPools, "unknown_pools": unknownPools}, false); e != nil {
 					return out, e
 				}
 			}
@@ -1169,7 +1169,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 					if hubLacksSparseCheckout(refusal) {
 						reviewerSparses.refused()
 					}
-					_ = s.audit(x.repo.Name, "reviewer-checkout-sparse-refused", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": reason}, false)
+					_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseRefused, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": reason}, false)
 					rj.Args = full
 					if saveErr := x.saveReviewerJob(rj); saveErr != nil {
 						return b, saveErr
@@ -1185,7 +1185,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			if hubLacksCheckoutSpec(refusal) {
 				reviewerSpecs.refused()
 			}
-			_ = s.audit(x.repo.Name, "reviewer-checkout-spec-refused", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": reason}, false)
+			_ = s.audit(x.repo.Name, auditReviewerCheckoutSpecRefused, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": reason}, false)
 			legacy, ok := localArgs(a, filepath.Join(cfg.Checkouts, label))
 			if !ok {
 				return b, refusal
@@ -1266,7 +1266,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// duplicated. The record is rewritten to what is now sent, so later
 		// replays do not repeat the refused argv.
 		if e != nil && ctx.Err() == nil && slices.Contains(rj.Args, "--exclude-pool") && noCandidateRefusal(stdout, e) {
-			if auditErr := s.audit(x.repo.Name, "review-replacement-pool-fallback", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": argAfter(rj.Args, "--exclude-pool"), "exit": exitStatus(e), "reason": fleetevent.Redact(integrations.Detail(e))}, false); auditErr != nil {
+			if auditErr := s.audit(x.repo.Name, auditReviewReplacementPoolFallback, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": argAfter(rj.Args, "--exclude-pool"), "exit": exitStatus(e), "reason": fleetevent.Redact(integrations.Detail(e))}, false); auditErr != nil {
 				return out, errors.Join(auditErr, settleRetry())
 			}
 			// A resumed replay retries with the wait it was given now; its record
@@ -1500,7 +1500,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			}
 			return out, fmt.Errorf("%w: replacement %s not yet readable", errPassPending, replacement)
 		}
-		if err := s.audit(x.repo.Name, "review-reviewer-replaced", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "old_label": label, "new_label": replacement, "pool": pool}, false); err != nil {
+		if err := s.audit(x.repo.Name, auditReviewReviewerReplaced, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "old_label": label, "new_label": replacement, "pool": pool}, false); err != nil {
 			return out, err
 		}
 		// The replacement's budget starts at this handoff. The old reviewer's
@@ -1539,7 +1539,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// candidate is left at all does the pass wait for the pool's reset,
 		// as it always did (giveUpWait).
 		givenUp := &reviewQuotaStopped{label: label, pool: pool, resetAt: resetAt}
-		if e := s.audit(x.repo.Name, "review-quota-given-up", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "pool": pool, "reset_at": givenUp.resetText(), "replacements": rj.Replacements}, false); e != nil {
+		if e := s.audit(x.repo.Name, auditReviewQuotaGivenUp, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "pool": pool, "reset_at": givenUp.resetText(), "replacements": rj.Replacements}, false); e != nil {
 			return out, errors.Join(givenUp, e)
 		}
 		x.noteResultLost(plan, label, res.rec.Host, "quota give-up on pool "+quotaPoolText(pool))
@@ -1620,7 +1620,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		seat = res.rec.Profile
 	}
 	for _, d := range dropped {
-		_ = s.audit(x.repo.Name, "review-finding-dropped", map[string]any{"pr": pr.Number, "pass": plan.pass, "label": label, "path": d.Path, "line": d.Line, "reason": d.Reason}, false)
+		_ = s.audit(x.repo.Name, auditReviewFindingDropped, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": label, "path": d.Path, "line": d.Line, "reason": d.Reason}, false)
 	}
 	out.reviewer, out.executor, out.findings = "panewire", "panewire", findings
 	out.seat, out.pool = auditSeat(res.rec), res.rec.Pool
@@ -1651,7 +1651,7 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 	}
 	if rj.NudgedAt != nil {
 		// The findings are accepted: an audit that cannot write is not a reason to fail the pass.
-		_ = s.audit(x.repo.Name, "reviewer-nudge-outcome", map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "outcome": "result_found"}, false)
+		_ = s.audit(x.repo.Name, auditReviewerNudgeOutcome, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "outcome": "result_found"}, false)
 	}
 	x.auditReviewerSpawn(plan, rj.Label, closeRec.Host, checkoutModeRec(closeRec, string(stdout)))
 	x.note("collected", rj)
@@ -1995,7 +1995,7 @@ func (x *panewireExecutor) replaceDeadSpawn(ctx context.Context, plan *passPlan,
 	// keeps excluding their pools.
 	plan.replaced = mergeReplaced(plan.replaced, rj.Replaced)
 	reason := fleetevent.Redact(detail)
-	if e := s.audit(x.repo.Name, "reviewer-spawn-dead", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": rj.Label, "exit": code, "reason": reason}, false); e != nil {
+	if e := s.audit(x.repo.Name, auditReviewerSpawnDead, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": rj.Label, "exit": code, "reason": reason}, false); e != nil {
 		return out, e
 	}
 	// A replacement deferred to the next run builds its label from the clock,
@@ -2043,7 +2043,7 @@ func (x *panewireExecutor) replaceDeadSpawn(ctx context.Context, plan *passPlan,
 func (x *panewireExecutor) failEndedRequest(ctx context.Context, plan *passPlan, rj reviewerJob, code int, detail, leaseSHA string) error {
 	s, pr := x.s, x.pr
 	reason := fleetevent.Redact(detail)
-	if e := s.audit(x.repo.Name, "reviewer-spawn-dead", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": rj.Label, "exit": code, "reason": reason}, false); e != nil {
+	if e := s.audit(x.repo.Name, auditReviewerSpawnDead, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": rj.Label, "exit": code, "reason": reason}, false); e != nil {
 		return e
 	}
 	// The next run's label comes from the clock, which can still read the dead
@@ -2086,7 +2086,7 @@ func (x *panewireExecutor) releaseLease(ctx context.Context, plan *passPlan, lea
 	if detail != "" {
 		row["detail"] = detail
 	}
-	_ = x.s.audit(x.repo.Name, "review-lease-released", row, false)
+	_ = x.s.audit(x.repo.Name, auditReviewLeaseReleased, row, false)
 }
 
 // hkReadFailed reports an hk job read that failed for a reason other than a
@@ -2298,7 +2298,7 @@ func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan
 		return nil
 	}
 	skip := func(reason string) error {
-		return s.audit(x.repo.Name, "reviewer-nudge", map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "status": "skipped", "reason": reason}, false)
+		return s.audit(x.repo.Name, auditReviewerNudge, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "status": "skipped", "reason": reason}, false)
 	}
 	if rj.budgetStart().Add(timeout).Sub(now) < nudgeWait {
 		return skip("budget")
@@ -2313,7 +2313,7 @@ func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan
 	if e := x.saveReviewerJob(rj); e != nil {
 		return e
 	}
-	if e := s.audit(x.repo.Name, "reviewer-nudge", map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "status": "sent", "reason": ""}, false); e != nil {
+	if e := s.audit(x.repo.Name, auditReviewerNudge, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "status": "sent", "reason": ""}, false); e != nil {
 		return e
 	}
 	x.note("nudged", rj)
@@ -2352,7 +2352,7 @@ func quotaPoolText(pool string) string {
 // attempt's record goes with the lease, so the run after the pool's reset
 // starts a fresh reviewer with its one replacement unspent (hk 6023).
 func (x *panewireExecutor) giveUpWait(ctx context.Context, plan *passPlan, rj reviewerJob, stopped *reviewQuotaStopped, leaseSHA string) error {
-	if e := x.s.audit(x.repo.Name, "review-quota-stopped", map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": stopped.label, "pool": stopped.pool, "reset_at": stopped.resetText(), "replacement": rj.Label}, false); e != nil {
+	if e := x.s.audit(x.repo.Name, auditReviewQuotaStopped, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": stopped.label, "pool": stopped.pool, "reset_at": stopped.resetText(), "replacement": rj.Label}, false); e != nil {
 		return errors.Join(stopped, e)
 	}
 	if e := x.s.dropReviewerJob(x.repo.Name, x.pr.Number, plan.pass); e != nil {
@@ -2393,7 +2393,7 @@ func (x *panewireExecutor) replaceLostReviewer(ctx context.Context, plan *passPl
 	if saveErr := s.saveReplacedReviewers(x.repo.Name, pr.Number, plan.pass, plan.replaced); saveErr != nil {
 		return out, saveErr
 	}
-	auditErr := s.audit(x.repo.Name, "review-result-lost", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "label": lost.label, "record": lost.record, "profile": lost.profile, "report": lost.report, "collect_error": lost.cause.Error(), "recorded": rj.Recorded, "started": rj.Started, "budget_from": rj.budgetFrom()}, false)
+	auditErr := s.audit(x.repo.Name, auditReviewResultLost, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "label": lost.label, "record": lost.record, "profile": lost.profile, "report": lost.report, "collect_error": lost.cause.Error(), "recorded": rj.Recorded, "started": rj.Started, "budget_from": rj.budgetFrom()}, false)
 	noticeErr := s.notifyReviewResultLost(ctx, x.repo, pr, plan, lost)
 	if auditErr != nil || noticeErr != nil {
 		return out, errors.Join(lost, auditErr, noticeErr)
@@ -2415,7 +2415,7 @@ func (x *panewireExecutor) replaceLostReviewer(ctx context.Context, plan *passPl
 		return out, err
 	}
 	if rj.NudgedAt != nil {
-		if err := s.audit(x.repo.Name, "reviewer-nudge-outcome", map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "outcome": "lost"}, false); err != nil {
+		if err := s.audit(x.repo.Name, auditReviewerNudgeOutcome, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "outcome": "lost"}, false); err != nil {
 			return out, err
 		}
 	}
@@ -2509,7 +2509,7 @@ func (x *panewireExecutor) briefDoc(ctx context.Context, plan *passPlan, label, 
 	if reason != "" {
 		row["status"], row["reason"] = "fallback", reason
 	}
-	_ = x.s.audit(x.repo.Name, "review-brief-hk", row, false)
+	_ = x.s.audit(x.repo.Name, auditReviewBriefHK, row, false)
 	return "hk:doc/" + key, reason == ""
 }
 
@@ -2747,7 +2747,7 @@ func (x *panewireExecutor) remoteFindingsWithTimeout(ctx context.Context, plan *
 			}
 		}
 	}
-	_ = x.s.audit(x.repo.Name, "reviewer-remote-result", map[string]any{"pr": x.pr.Number, "pass": plan.pass, "label": label, "outcome": outcome}, false)
+	_ = x.s.audit(x.repo.Name, auditReviewerRemoteResult, map[string]any{"pr": x.pr.Number, "pass": plan.pass, "label": label, "outcome": outcome}, false)
 	switch outcome {
 	case "found", "not_found", "missing", "too_large", "not_json", "schema", "no_hub":
 		return findings, false, outcome
@@ -2943,7 +2943,7 @@ that are ignored.
 				source = fmt.Sprintf(" Deleted-file text is in base revision %s (paths: %s).", x.pr.Base.SHA, strings.Join(deletedPaths, ", "))
 			}
 			text += fmt.Sprintf("\nRedacted %d secret-like string%s in removed lines (paths: %s).%s\n", count, plural, strings.Join(paths, ", "), source)
-			_ = x.s.audit(x.repo.Name, "review-brief-redacted", map[string]any{
+			_ = x.s.audit(x.repo.Name, auditReviewBriefRedacted, map[string]any{
 				"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label,
 				"count": count, "paths": paths, "pattern_names": patterns,
 			}, false)
@@ -2952,7 +2952,7 @@ that are ignored.
 			// Removed lines of these files were withheld: their hunks were not
 			// covered by a scanned old side. Context and added lines are shown.
 			text += withheldNotice(red.oldSideSkipped)
-			_ = x.s.audit(x.repo.Name, "review-brief-oldside-fallback", map[string]any{
+			_ = x.s.audit(x.repo.Name, auditReviewBriefOldsideFallback, map[string]any{
 				"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label,
 				"files": red.oldSideSkipped,
 			}, false)

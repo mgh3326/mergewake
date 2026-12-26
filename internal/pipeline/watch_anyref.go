@@ -145,7 +145,7 @@ func (s *watchStream) anyRef(ctx context.Context, r config.Repo, p policy.Policy
 		// Nothing was sent: drop the record and hold the incident. The evidence
 		// stays unknown, so the stream is neither green nor red, and the audit
 		// row is written once, when the incident starts holding.
-		if e = s.audit(r.Name, "anyref-suite-unsupported", map[string]any{"repo": r.Name, "stream": unsupported.Stream, "options": unsupported.Options}, false); e != nil {
+		if e = s.audit(r.Name, auditAnyrefSuiteUnsupported, map[string]any{"repo": r.Name, "stream": unsupported.Stream, "options": unsupported.Options}, false); e != nil {
 			return "", false, e
 		}
 		st.Dispatches = st.Dispatches[:len(st.Dispatches)-1]

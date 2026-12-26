@@ -171,7 +171,7 @@ func (s *Service) stallClockError(ctx context.Context, r config.Repo, pr github.
 	if s.Log != nil {
 		s.Log.Warn("stall clock failed", "repo", r.Name, "pr", pr.Number, "cause", cause, "error", integrations.Detail(err))
 	}
-	return s.audit(r.Name, "pr-stall-error", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "cause": cause, "error": integrations.Detail(err)}, false)
+	return s.audit(r.Name, auditPRStallError, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "cause": cause, "error": integrations.Detail(err)}, false)
 }
 
 // idleReviewComment mirrors the gate's author checks: the configured review
@@ -206,7 +206,7 @@ func (s *Service) sendPRStallAt(ctx context.Context, r config.Repo, pr github.Pu
 	if err := s.Notifier.Notify(ctx, integrations.Event{ID: fmt.Sprintf("mergewake-pr-stalled-%s-%d-%s-%s-%d", r.Name, pr.Number, pr.Head.SHA, cause, since.UnixNano()), Text: text, Lane: lane, Type: eventType("blocked")}); err != nil {
 		return fmt.Errorf("%w: %s", errNotifyDelivery, integrations.Detail(err))
 	}
-	return s.audit(r.Name, "pr-notify", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "state": "stalled", "cause": cause, "lane": lane, "via": via, "sent": true}, false)
+	return s.audit(r.Name, auditPRNotify, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "state": "stalled", "cause": cause, "lane": lane, "via": via, "sent": true}, false)
 }
 
 // reviewStallAfter is how long one head may wait for its review before the
@@ -340,13 +340,13 @@ func (s *Service) NotifyReviewStall(ctx context.Context, r config.Repo, pr githu
 		// A refused delivery is no review failure: the next pass sends it
 		// again, and the row names the reason it did not land.
 		record["via"], record["error"] = "delivery-failed", e.Error()
-		return s.audit(r.Name, "pr-notify", record, false)
+		return s.audit(r.Name, auditPRNotify, record, false)
 	}
 	if !sent {
 		return nil
 	}
 	record["lane"], record["via"], record["sent"] = lane, via, true
-	return s.audit(r.Name, "pr-notify", record, false)
+	return s.audit(r.Name, auditPRNotify, record, false)
 }
 
 // reviewWaitName names the wait a RetryReview error reports, with the reason
@@ -466,7 +466,7 @@ func (s *Service) baseDropStalled(ctx context.Context, r config.Repo, pr github.
 	if err = sent.add(key); err != nil {
 		return "", "", false, err
 	}
-	if err = s.audit(r.Name, "pr-notify", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "state": "stalled", "cause": "base_change_verification", "lane": lane, "via": via, "sent": true}, false); err != nil {
+	if err = s.audit(r.Name, auditPRNotify, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "state": "stalled", "cause": "base_change_verification", "lane": lane, "via": via, "sent": true}, false); err != nil {
 		return "", "", false, err
 	}
 	return lane, via, true, nil

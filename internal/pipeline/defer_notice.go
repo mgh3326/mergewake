@@ -283,7 +283,7 @@ func (s *Service) deferNoticeFailed(r config.Repo, pr int, key string, err error
 	if s.Log != nil {
 		s.Log.Warn("defer notice failed", "pr", pr, "key", key, "error", detail)
 	}
-	if aerr := s.audit(r.Name, "defer-notice-failed", map[string]any{"pr": pr, "key": key, "error": detail}, false); aerr != nil && s.Log != nil {
+	if aerr := s.audit(r.Name, auditDeferNoticeFailed, map[string]any{"pr": pr, "key": key, "error": detail}, false); aerr != nil && s.Log != nil {
 		s.Log.Warn("defer notice audit failed", "pr", pr, "key", key, "error", aerr)
 	}
 }
@@ -427,7 +427,7 @@ func (s *Service) deliverDeferNotices(ctx context.Context, r config.Repo, pr git
 	}
 	capReached := !led.CapAudited && len(led.Sent)+len(pending) > maxDeferNoticeKeys
 	if capReached {
-		if err := s.audit(r.Name, "defer-notice-cap", map[string]any{"pr": pr.Number}, false); err != nil {
+		if err := s.audit(r.Name, auditDeferNoticeCap, map[string]any{"pr": pr.Number}, false); err != nil {
 			return err
 		}
 		led.CapAudited = true

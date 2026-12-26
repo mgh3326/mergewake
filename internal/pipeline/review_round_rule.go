@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -173,7 +174,7 @@ func (s *Service) roundHoldNotifyFailed(r config.Repo, pr github.Pull, rounds in
 	if s.Log != nil {
 		s.Log.Warn("round-hold decision notify failed", "pr", pr.Number, "error", detail)
 	}
-	if aerr := s.audit(r.Name, "round-hold-notify-failed", map[string]any{"pr": pr.Number, "round": rounds, "error": detail}, o.DryRun); aerr != nil && s.Log != nil {
+	if aerr := s.audit(r.Name, auditRoundHoldNotifyFailed, map[string]any{"pr": pr.Number, "round": rounds, "error": detail}, o.DryRun); aerr != nil && s.Log != nil {
 		s.Log.Warn("round-hold notify audit failed", "pr", pr.Number, "error", aerr)
 	}
 }
@@ -395,7 +396,7 @@ func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, s
 		if count == 0 && len(st.LadderHeldFindings) == 0 {
 			return false, nil
 		}
-		if err := s.audit(r.Name, "ladder-hold-expired", fields, o.DryRun); err != nil || !o.Reporting() {
+		if err := s.audit(r.Name, auditLadderHoldExpired, fields, o.DryRun); err != nil || !o.Reporting() {
 			return false, err
 		}
 		st.LadderHoldExpired = true
@@ -407,7 +408,7 @@ func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, s
 	// nothing held extended nothing, so it does not use up the one audit.
 	if !st.LadderHoldExtended && s.now().Sub(since) >= ladderHoldBound && (count > 0 || len(st.LadderHeldFindings) > 0) {
 		fields["reason"] = st.LadderDeferredReason
-		if err := s.audit(r.Name, "ladder-hold-extended", fields, o.DryRun); err != nil {
+		if err := s.audit(r.Name, auditLadderHoldExtended, fields, o.DryRun); err != nil {
 			return true, err
 		}
 		if o.Reporting() {
@@ -424,7 +425,7 @@ func (s *Service) holdLadderFindings(r config.Repo, pr github.Pull, o Options, s
 	}
 	if !recorded {
 		fields["head"], fields["findings"] = head, count
-		if err := s.audit(r.Name, "ladder-hold", fields, o.DryRun); err != nil {
+		if err := s.audit(r.Name, auditLadderHold, fields, o.DryRun); err != nil {
 			return true, err
 		}
 	}
@@ -544,7 +545,7 @@ func (s *Service) roundRuleStateError(repo string, pr int, err error, dry bool) 
 	if s.Log != nil {
 		s.Log.Warn("round-rule state unavailable", "repo", repo, "pr", pr, "error", detail)
 	}
-	if ae := s.audit(repo, "round-rule-state-error", map[string]any{"pr": pr, "error": detail}, dry); ae != nil && s.Log != nil {
+	if ae := s.audit(repo, auditRoundRuleStateError, map[string]any{"pr": pr, "error": detail}, dry); ae != nil && s.Log != nil {
 		s.Log.Warn("round-rule state audit failed", "repo", repo, "pr", pr, "error", ae)
 	}
 }
@@ -762,7 +763,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
 		if st.LadderNoJobHead != pr.Head.SHA {
 			st.LadderNoJobHead = pr.Head.SHA
-			_ = s.audit(r.Name, "ladder-no-job", map[string]any{"pr": pr.Number, "round": ladderRound, "head": pr.Head.SHA, "task": task}, o.DryRun)
+			_ = s.audit(r.Name, auditLadderNoJob, map[string]any{"pr": pr.Number, "round": ladderRound, "head": pr.Head.SHA, "task": task}, o.DryRun)
 		}
 		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 		return false
@@ -773,21 +774,21 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 
 	data, fit, err := buildFindingsFile(fb)
 	if err != nil {
-		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
+		_ = s.audit(r.Name, auditEscalateAuthorError, map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
 		return false
 	}
 
 	cleanRepo := strings.ReplaceAll(r.Name, "/", "-")
 	tmp, err := os.CreateTemp("", fmt.Sprintf("mw-findings-%s-%d-*.json", cleanRepo, pr.Number))
 	if err != nil {
-		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
+		_ = s.audit(r.Name, auditEscalateAuthorError, map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
 		return false
 	}
 	defer os.Remove(tmp.Name())
 
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		_ = s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
+		_ = s.audit(r.Name, auditEscalateAuthorError, map[string]any{"pr": pr.Number, "error": err.Error()}, o.DryRun)
 		return false
 	}
 	tmp.Close()
@@ -816,7 +817,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	}
 	if err != nil {
 		st.ladderPreflightFailedThisPass = true
-		auditErr := s.audit(r.Name, "escalate-author-error", map[string]any{"pr": pr.Number, "round": ladderRound, "error": err.Error()}, o.DryRun)
+		auditErr := s.audit(r.Name, auditEscalateAuthorError, map[string]any{"pr": pr.Number, "round": ladderRound, "error": err.Error()}, o.DryRun)
 		saveErr := s.saveRoundRuleState(r.Name, pr.Number, *st)
 		st.ladderPreflightErr = errors.Join(err, auditErr, saveErr)
 		return false
@@ -831,7 +832,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		st.LadderHoldExpired = false
 		st.LadderBusy = false
 		st.LadderDeferredReason, st.LadderDeferredExpires = "", ""
-		_ = s.audit(r.Name, "ladder-skipped-closed", map[string]any{
+		_ = s.audit(r.Name, auditLadderSkippedClosed, map[string]any{
 			"pr": pr.Number, "round": ladderRound, "state": fresh.State, "merged": fresh.Merged,
 		}, o.DryRun)
 		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
@@ -873,7 +874,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		st.LadderLanded = true
 		st.ladderKeptThreads = append([]string(nil), fit.keptRefs...)
 		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
-		_ = s.audit(r.Name, "ladder-escalated", map[string]any{
+		_ = s.audit(r.Name, auditLadderEscalated, map[string]any{
 			"pr":                pr.Number,
 			"round":             ladderRound,
 			"rc":                0,
@@ -906,10 +907,10 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		if code == "pane_busy" || code == "staged_expired" || code == "worktree_unreadable" {
 			// Keep the step owed and wait for a new done head before
 			// calling again. Notice delivery has its own retry schedule.
-			command := "ladder-transient-retry"
+			command := auditLadderTransientRetry
 			calls := &st.LadderTransientCalls
 			if code == "pane_busy" {
-				command = "ladder-pane-busy-retry"
+				command = auditLadderPaneBusyRetry
 				calls = &st.LadderPaneBusyCalls
 			}
 			(*calls)++
@@ -974,7 +975,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			st.LadderRefusalEventSent = false
 		}
 		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
-		_ = s.audit(r.Name, "ladder-intact", intact, o.DryRun)
+		_ = s.audit(r.Name, auditLadderIntact, intact, o.DryRun)
 		if !relayed {
 			s.sendLadderRefusalDecision(ctx, r, pr, ladderRound, o, st)
 		}
@@ -992,7 +993,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 			st.LadderDeferredExpires = expires
 			st.LadderOutput = outputStr
 			s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
-			_ = s.audit(r.Name, "ladder-deferred", map[string]any{
+			_ = s.audit(r.Name, auditLadderDeferred, map[string]any{
 				"pr":                pr.Number,
 				"round":             ladderRound,
 				"rc":                exitCode,
@@ -1015,7 +1016,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 		}
 		if now.Sub(st.LadderPendingSince) < ladderPendingBound {
 			s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
-			_ = s.audit(r.Name, "ladder-pending", map[string]any{
+			_ = s.audit(r.Name, auditLadderPending, map[string]any{
 				"pr":                pr.Number,
 				"round":             ladderRound,
 				"rc":                exitCode,
@@ -1034,7 +1035,7 @@ func (s *Service) escalateAuthorLadder(ctx context.Context, r config.Repo, pr gi
 	default:
 		st.setEscalated(true, now, outputStr)
 		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
-		_ = s.audit(r.Name, "escalate-author-error", map[string]any{
+		_ = s.audit(r.Name, auditEscalateAuthorError, map[string]any{
 			"pr":                pr.Number,
 			"round":             ladderRound,
 			"rc":                exitCode,
@@ -1089,7 +1090,7 @@ func (s *Service) emitLadderRefusalDecision(ctx context.Context, r config.Repo, 
 	ctx, cancel := reportContext(ctx)
 	defer cancel()
 	if err := s.Notifier.Notify(ctx, integrations.Event{ID: notice.ID, Lane: lane, Type: "decision", Text: text}); err != nil {
-		_ = s.audit(r.Name, "ladder-refusal-notify-failed", map[string]any{"pr": pr.Number, "round": notice.Round, "error": roundHoldNotifyDetail(err)}, o.DryRun)
+		_ = s.audit(r.Name, auditLadderRefusalNotifyFailed, map[string]any{"pr": pr.Number, "round": notice.Round, "error": roundHoldNotifyDetail(err)}, o.DryRun)
 		return false
 	}
 	return true
@@ -1106,7 +1107,7 @@ func (s *Service) ladderEnded(ctx context.Context, r config.Repo, pr github.Pull
 	st.setEscalated(true, now, output)
 	st.LadderEndedNoSuccessor = true
 	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
-	_ = s.audit(r.Name, "ladder-ended-no-successor", map[string]any{
+	_ = s.audit(r.Name, auditLadderEndedNoSuccessor, map[string]any{
 		"pr":                pr.Number,
 		"round":             ladderRound,
 		"rc":                exitCode,
@@ -1145,7 +1146,7 @@ func (s *Service) sendLadderEndedDecision(ctx context.Context, r config.Repo, pr
 		if s.Log != nil {
 			s.Log.Warn("ladder-ended decision notify failed", "pr", pr.Number, "error", detail)
 		}
-		if aerr := s.audit(r.Name, "ladder-ended-notify-failed", map[string]any{"pr": pr.Number, "error": detail}, o.DryRun); aerr != nil && s.Log != nil {
+		if aerr := s.audit(r.Name, auditLadderEndedNotifyFailed, map[string]any{"pr": pr.Number, "error": detail}, o.DryRun); aerr != nil && s.Log != nil {
 			s.Log.Warn("ladder-ended notify audit failed", "pr", pr.Number, "error", aerr)
 		}
 		return
@@ -1363,7 +1364,7 @@ func (s *Service) refreshRoundHold(ctx context.Context, r config.Repo, pr github
 	if err := s.saveRoundRuleState(r.Name, pr.Number, *st); err != nil {
 		return fmt.Errorf("%w: save round hold release: %v", errRoundHoldState, err)
 	}
-	_ = s.audit(r.Name, "round-hold-release", map[string]any{"pr": pr.Number, "by": by, "hold": st.HoldCount}, false)
+	_ = s.audit(r.Name, auditRoundHoldRelease, map[string]any{"pr": pr.Number, "by": by, "hold": st.HoldCount}, false)
 	return nil
 }
 
@@ -1435,7 +1436,7 @@ func (s *Service) checkRoundHoldGate(ctx context.Context, r config.Repo, pr gith
 			if err := s.saveRoundRuleState(r.Name, pr.Number, st); err != nil {
 				return fmt.Errorf("%w: save round hold state: %v", errRoundHoldState, err)
 			}
-			_ = s.audit(r.Name, "round-hold", map[string]any{"pr": pr.Number, "hold": st.HoldCount, "round": rounds}, false)
+			_ = s.audit(r.Name, auditRoundHold, map[string]any{"pr": pr.Number, "hold": st.HoldCount, "round": rounds}, false)
 		}
 	}
 	if st.held() && !st.released() {
@@ -1452,7 +1453,7 @@ func blockRoundHold(v *gateVerdict) {
 	v.Reasons = append(v.Reasons, "round_hold")
 	v.Review.Block = "round_hold"
 	v.Review.Hold = "round_hold"
-	v.State = "blocked"
+	v.State = prstatus.Blocked
 }
 
 // sendRound5Decision sends exactly one decision event for compatibility.

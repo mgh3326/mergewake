@@ -101,7 +101,7 @@ func (s *Service) Watch(ctx context.Context, r config.Repo, o Options) (retErr e
 	defer func() {
 		retErr = errors.Join(retErr, finishErr)
 		if retErr != nil {
-			retErr = errors.Join(retErr, s.audit(r.Name, "watch-error", map[string]any{"error": retErr.Error()}, o.DryRun))
+			retErr = errors.Join(retErr, s.audit(r.Name, auditWatchError, map[string]any{"error": retErr.Error()}, o.DryRun))
 		}
 	}()
 	head, e := s.GH.Head(ctx, r.Name, r.Branch)
@@ -310,7 +310,7 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 				}
 			}
 		}
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	if ci != github.Red {
 		// A status-only re-run can leave the aggregate pending through a sibling
@@ -318,7 +318,7 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 		if mixedHead {
 			return s.recoverHeadCulprit(ctx, r, p, head, checks, result, o, inc)
 		}
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	s.feedBranchCI(ctx, r, head, checks, o)
 	active, e := s.GH.RecoveryActive(ctx, r.Name)
@@ -368,7 +368,7 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 		if notify {
 			return s.reportWatch(ctx, r, result, head+":"+reason, o)
 		}
-		if e = s.audit(r.Name, "watch", result, o.DryRun); e != nil {
+		if e = s.audit(r.Name, auditWatch, result, o.DryRun); e != nil {
 			return e
 		}
 		if !result.Shadow && !o.DryRun {
@@ -590,10 +590,10 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 		if needsDesk {
 			return s.reportWatch(ctx, r, result, "recovery:"+culprit+":confirm:"+reason, o)
 		}
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	if s.blocked {
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	return s.openRevert(ctx, r, head, checks, culprit, *origin, task, result, o)
 }
@@ -603,7 +603,7 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 // a main that already moved or went green.
 func (s *watchStream) openRevert(ctx context.Context, r config.Repo, head string, checks []string, culprit string, origin github.Pull, task string, result watchResult, o Options) error {
 	result.Action = "open-revert-pr"
-	if e := s.audit(r.Name, "watch", result, o.DryRun); e != nil {
+	if e := s.audit(r.Name, auditWatch, result, o.DryRun); e != nil {
 		return e
 	}
 	if result.Shadow || o.DryRun {
@@ -688,7 +688,7 @@ func (s *watchStream) openRevert(ctx context.Context, r config.Repo, head string
 	// The outcome is stored before anything announces it: the merged notice
 	// reads it later, on a pass that never saw the reopen.
 	recorded := s.recordTaskReopen(r.Name, outcome)
-	return errors.Join(s.audit(r.Name, "watch", result, false), reopen, recorded, s.Sink.Record(reportCtx, "mergewake/recovery/"+culprit, data), s.Notifier.Notify(reportCtx, integrations.Event{ID: "mergewake-revert-" + culprit, Type: "culprit-hold", Text: note}))
+	return errors.Join(s.audit(r.Name, auditWatch, result, false), reopen, recorded, s.Sink.Record(reportCtx, "mergewake/recovery/"+culprit, data), s.Notifier.Notify(reportCtx, integrations.Event{ID: "mergewake-revert-" + culprit, Type: "culprit-hold", Text: note}))
 }
 
 // redOutside names the red checks of sha that are in checks but not in
@@ -726,7 +726,7 @@ func (s *Service) reportWatch(ctx context.Context, r config.Repo, result watchRe
 // each episode reaches the notifier under its own ID; an empty episode keeps the
 // head-only ID every other outcome uses.
 func (s *Service) reportWatchEpisode(ctx context.Context, r config.Repo, result watchResult, key, episode string, o Options) error {
-	if e := s.audit(r.Name, "watch", result, o.DryRun); e != nil {
+	if e := s.audit(r.Name, auditWatch, result, o.DryRun); e != nil {
 		return e
 	}
 	if result.Shadow || o.DryRun {
@@ -800,7 +800,7 @@ func (s *Service) reportMainWatchHold(ctx context.Context, r config.Repo, result
 		if episode.AnnouncedPairs[class] == pair || episode.Suppressed[pair] {
 			return nil
 		}
-		if err = s.audit(r.Name, "watch-hold-suppressed", map[string]any{"head": result.Head, "reason": result.Reason, "episode": episode.ID}, false); err != nil {
+		if err = s.audit(r.Name, auditWatchHoldSuppressed, map[string]any{"head": result.Head, "reason": result.Reason, "episode": episode.ID}, false); err != nil {
 			return err
 		}
 		data, _ := json.Marshal(result)

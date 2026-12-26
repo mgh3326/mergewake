@@ -681,7 +681,7 @@ func (s *Service) auditOutsideFindings(r config.Repo, pr github.Pull, v gateVerd
 			continue
 		}
 		changed = true
-		if err := s.audit(r.Name, "outside-finding", map[string]any{
+		if err := s.audit(r.Name, auditOutsideFinding, map[string]any{
 			"pr":       pr.Number,
 			"ref":      f.Ref,
 			"path":     f.Path,

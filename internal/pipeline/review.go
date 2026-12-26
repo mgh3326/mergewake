@@ -516,7 +516,7 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 			}
 			var lost *reviewResultLost
 			if errors.As(e, &lost) {
-				auditErr := s.audit(r.Name, "review-result-lost", map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "label": lost.label, "record": lost.record, "profile": lost.profile, "report": lost.report, "collect_error": lost.cause.Error()}, false)
+				auditErr := s.audit(r.Name, auditReviewResultLost, map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "label": lost.label, "record": lost.record, "profile": lost.profile, "report": lost.report, "collect_error": lost.cause.Error()}, false)
 				noticeErr := s.notifyReviewResultLost(ctx, r, pr, plan, lost)
 				return errors.Join(e, auditErr, noticeErr)
 			}
@@ -546,7 +546,7 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 		selected := out.reviewer
 		if selected == "" {
 			s.reviewMissingEvent(r.Name, n, plan.pass, "review_missing", skips, "")
-			e = s.audit(r.Name, "review-skipped", map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "skipped": skips}, false)
+			e = s.audit(r.Name, auditReviewSkipped, map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "skipped": skips}, false)
 			return errors.Join(withErrorDetail(fmt.Errorf("%w: no reviewer produced pass %d (%s)", ErrReviewUnavailable, plan.pass, describeSkips(skips)), skipsDetail(skips)), e)
 		}
 		// A finding the other pass kept first is dropped here, as when the
@@ -682,7 +682,7 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 		if len(skips) > 0 {
 			event["skipped"] = skips
 		}
-		return s.audit(r.Name, "review", event, false)
+		return s.audit(r.Name, auditReview, event, false)
 	}
 	for _, plan := range plans {
 		plan.lens = lens(plan)

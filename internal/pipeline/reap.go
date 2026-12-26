@@ -947,7 +947,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 	defer func() {
 		failures := ReapNonBudgetErrors(retErr)
 		if failures != nil {
-			failures = errors.Join(failures, s.audit(r.Name, "reap-error", map[string]any{"error": failures.Error()}, o.DryRun))
+			failures = errors.Join(failures, s.audit(r.Name, auditReapError, map[string]any{"error": failures.Error()}, o.DryRun))
 		}
 		left, inflight := passState.snapshot()
 		// A budget error with no recorded stop is an external operation cut by
@@ -1152,7 +1152,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 			out = append(out, e)
 		}
 		if !repeat {
-			if e := s.audit(r.Name, "reviewer-reap", map[string]any{
+			if e := s.audit(r.Name, auditReviewerReap, map[string]any{
 				"pr": v.PR, "label": v.Label, "host": v.Host, "pane": v.Pane, "worktree": v.Worktree, "result": v.Result, "reason": v.Reason,
 			}, o.DryRun); e != nil {
 				out = append(out, e)
@@ -1668,5 +1668,5 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		// did while the pass still had budget; the pass itself completed.
 		ShareCut string `json:"share_cut,omitempty"`
 	}{"reap", r.Name, !acting, scanned, planned, removed, deleted, archived, skipped, len(errs), reach, passState.shareCut()}
-	return errors.Join(append(errs, s.audit(r.Name, "reap", result, o.DryRun))...)
+	return errors.Join(append(errs, s.audit(r.Name, auditReap, result, o.DryRun))...)
 }

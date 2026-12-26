@@ -73,7 +73,7 @@ func (s *Service) auditDeferNoticeSettling(r config.Repo, pr github.Pull) error 
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := s.audit(r.Name, "defer-notice-settling", map[string]any{"pr": pr.Number, "head": pr.Head.SHA}, false); err != nil {
+	if err := s.audit(r.Name, auditDeferNoticeSettling, map[string]any{"pr": pr.Number, "head": pr.Head.SHA}, false); err != nil {
 		return err
 	}
 	return fsutil.Atomic(path, nil, 0600)
@@ -159,7 +159,7 @@ func (s *Service) sweepMergedDeferNotices(ctx context.Context, r config.Repo, cl
 		}
 		cancelDiscovery()
 		if errors.Is(err, github.ErrClosedListingTruncated) {
-			if auditErr := s.audit(r.Name, "defer-notice-listing-truncated", map[string]any{"branch": r.Branch}, false); auditErr != nil {
+			if auditErr := s.audit(r.Name, auditDeferNoticeListingTruncated, map[string]any{"branch": r.Branch}, false); auditErr != nil {
 				s.deferNoticeFailed(r, 0, "listing audit", auditErr)
 			}
 			err = nil

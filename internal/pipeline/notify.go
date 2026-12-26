@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -42,7 +43,7 @@ var laneName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options) (retErr error) {
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, s.audit(r.Name, "pr-notify-error", map[string]any{"pr": n, "error": integrations.Detail(retErr)}, o.DryRun))
+			retErr = errors.Join(retErr, s.audit(r.Name, auditPRNotifyError, map[string]any{"pr": n, "error": integrations.Detail(retErr)}, o.DryRun))
 		}
 	}()
 	if !s.Config.Daemon.PR.Notify.On() {
@@ -80,7 +81,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		// (overdue.go noteOpenPass). The clocks are a side record, so an error
 		// is audited and the verdict still goes out.
 		if e := s.noteOpenPass(r, pr); e != nil {
-			_ = s.audit(r.Name, "merge-overdue-error", map[string]any{"pr": n, "head": pr.Head.SHA, "error": integrations.Detail(e)}, false)
+			_ = s.audit(r.Name, auditMergeOverdueError, map[string]any{"pr": n, "head": pr.Head.SHA, "error": integrations.Detail(e)}, false)
 		}
 		if e := notifyStep(ctx, "idle", func() error { return s.notifyPRIdle(ctx, r, pr) }); e != nil {
 			if err := s.stallClockError(ctx, r, pr, prIdleCause, e); err != nil {
@@ -166,14 +167,14 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		BaseDropError   string   `json:"base_drop_error,omitempty"`
 	}{PR: n, Head: pr.Head.SHA, State: v.State, Reasons: v.Reasons, ChecksCancelled: v.Review.ChecksCancelled, ChecksSkipped: v.Review.ChecksSkipped, ReviewBlock: v.Review.Block, BaseBehind: v.Review.BaseBehind, BaseDropError: v.BaseDropError}
 	if !o.Reporting() {
-		return s.audit(r.Name, "pr-notify", record, o.DryRun)
+		return s.audit(r.Name, auditPRNotify, record, o.DryRun)
 	}
 	s.mergeOverdue(ctx, r, pr, p, v)
 	if e := notifyStep(ctx, "age_check", func() error { return s.ageCheckFailures(ctx, r, pr, v.Reasons) }); e != nil {
 		return e
 	}
-	if v.State == "pending" {
-		return s.audit(r.Name, "pr-notify", record, false)
+	if v.State == prstatus.Pending {
+		return s.audit(r.Name, auditPRNotify, record, false)
 	}
 	summary := pr.Title
 	// identity is the summary as it was before the conflict ESC took the
@@ -184,7 +185,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	findingsBlocked := len(v.Holds) > 0 || slices.ContainsFunc(v.Reasons, func(reason string) bool {
 		return strings.HasPrefix(reason, "blocking_findings:") || strings.HasPrefix(reason, "triage_unanswered:")
 	})
-	if v.State == "blocked" {
+	if v.State == prstatus.Blocked {
 		reasons, waiting := splitInternalWaits(v.Reasons, v.Review.Block)
 		all := reasons
 		// The conflict went out as its ESC; the BLOCKED carries the rest.
@@ -199,7 +200,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 						return e
 					}
 					record.Via, record.Error = "delivery-failed", e.Error()
-					return s.audit(r.Name, "pr-notify", record, false)
+					return s.audit(r.Name, auditPRNotify, record, false)
 				}
 				if sent {
 					record.Reasons, record.Lane, record.Via, record.Sent = []string{unverifiedBaseDrop(v.Reasons)}, lane, via, true
@@ -207,7 +208,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 			}
 			if len(reasons) == 0 && !conflicted {
 				if unverifiedBaseDrop(v.Reasons) != "" {
-					return s.audit(r.Name, "pr-notify", record, false)
+					return s.audit(r.Name, auditPRNotify, record, false)
 				}
 				since, e := s.reviewWaitSince(r, pr)
 				if e != nil {
@@ -223,18 +224,18 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 						return e
 					}
 					record.Via, record.Error = "delivery-failed", e.Error()
-					return s.audit(r.Name, "pr-notify", record, false)
+					return s.audit(r.Name, auditPRNotify, record, false)
 				}
 				if !sent {
 					return nil
 				}
 				record.Reasons, record.Lane, record.Via, record.Sent = []string{"review_stalled"}, lane, via, true
-				return s.audit(r.Name, "pr-notify", record, false)
+				return s.audit(r.Name, auditPRNotify, record, false)
 			}
 		}
 		if conflicted && len(reasons) == 0 {
 			record.Suppressed = "conflict ESC"
-			return s.audit(r.Name, "pr-notify", record, false)
+			return s.audit(r.Name, auditPRNotify, record, false)
 		}
 		cancelled := make(map[string]bool, len(v.Review.ChecksCancelled))
 		for _, name := range v.Review.ChecksCancelled {
@@ -274,19 +275,19 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 			identity += " | " + detail
 		}
 	}
-	if n := len(v.Review.ChecksSkipped); v.State == "ready" && n > 0 {
+	if n := len(v.Review.ChecksSkipped); v.State == prstatus.Ready && n > 0 {
 		summary += fmt.Sprintf(" | %d required check(s) skipped: %s", n, strings.Join(v.Review.ChecksSkipped, ", "))
 	}
-	if n := v.Review.Findings.DismissedBlocking; v.State == "ready" && n > 0 {
+	if n := v.Review.Findings.DismissedBlocking; v.State == prstatus.Ready && n > 0 {
 		// A dismissed critical/high no longer holds the gate; the desk still
 		// checks the dismissal's evidence before merging.
 		summary += fmt.Sprintf(" | %d critical/high dismissed: check the evidence", n)
 	}
 	// A mixed verdict keeps the route its conflict gave it: the author's.
-	designDispute := v.State == "blocked" && !conflicted && hasOutsideDispute(v.Outside)
-	author := v.State == "blocked" && !designDispute && (conflicted || authorAction(summary))
+	designDispute := v.State == prstatus.Blocked && !conflicted && hasOutsideDispute(v.Outside)
+	author := v.State == prstatus.Blocked && !designDispute && (conflicted || authorAction(summary))
 	var notice func(room int) string
-	if v.State == "blocked" {
+	if v.State == prstatus.Blocked {
 		notice = func(room int) string { return holdingNotice(v, pr.Head.SHA, room) }
 	}
 	if identity == "" {
@@ -302,7 +303,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		// The decision to stop retrying a failing delivery is logged once per
 		// (PR, head, verdict): laneEvent dedupes further attempts.
 		record.Via, record.Error = "delivery-failed", e.Error()
-		return s.audit(r.Name, "pr-notify", record, false)
+		return s.audit(r.Name, auditPRNotify, record, false)
 	}
 	if lane == "" && via == "" {
 		// A skip or failure decision for this verdict was already logged.
@@ -312,7 +313,7 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 	if len(authorScanFailures(ctx)) > 0 {
 		record.FailedHosts = authorScanFailures(ctx)
 	}
-	return s.audit(r.Name, "pr-notify", record, false)
+	return s.audit(r.Name, auditPRNotify, record, false)
 }
 
 func baseChangeDropNotice(v gateVerdict, branches ...string) string {
@@ -587,7 +588,7 @@ func (s *Service) recordOnlyEvent(ctx context.Context, r config.Repo, pr github.
 		Sent        bool     `json:"sent"`
 		Suppressed  string   `json:"suppressed"`
 	}{PR: pr.Number, Head: pr.Head.SHA, State: state, Summary: summary, BaseBehind: baseBehind, Lane: workerLane, Via: workerVia, FailedHosts: authorScanFailures(ctx), Suppressed: "record only"}
-	if e = s.audit(r.Name, "pr-notify", record, false); e != nil {
+	if e = s.audit(r.Name, auditPRNotify, record, false); e != nil {
 		return "", "", false, e
 	}
 	return "", "", false, nil
@@ -704,7 +705,7 @@ func (s *Service) retryMerged(ctx context.Context, r config.Repo, entry mergedPe
 	// A delivered notice is never recorded as given up; it finishes as sent below.
 	if !entry.Notified && s.now().Sub(entry.MergedAt) > 24*time.Hour {
 		record := mergedRecord{PR: entry.PR, Head: entry.Head, State: "merged", Summary: entry.Summary, Sent: false, Suppressed: "gave up after 24 hours"}
-		if e = s.audit(r.Name, "pr-notify", record, false); e != nil {
+		if e = s.audit(r.Name, auditPRNotify, record, false); e != nil {
 			return "", "", false, e
 		}
 		if e = sent.add(key); e != nil {
@@ -737,7 +738,7 @@ func (s *Service) retryMerged(ctx context.Context, r config.Repo, entry mergedPe
 	if record.Suppressed == "" && lane == "" {
 		record.Suppressed = "no design lane"
 	}
-	if e = s.audit(r.Name, "pr-notify", record, false); e != nil {
+	if e = s.audit(r.Name, auditPRNotify, record, false); e != nil {
 		return lane, via, delivered, e
 	}
 	if e = sent.add(key); e != nil {

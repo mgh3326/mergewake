@@ -38,7 +38,7 @@ func (s *Service) watchNotifyChecks(ctx context.Context, r config.Repo, p policy
 		return
 	}
 	if e := s.notifyChecksPass(ctx, r, p, head, o); e != nil {
-		_ = s.audit(r.Name, "notify-check-error", map[string]any{"head": head, "error": integrations.Detail(e)}, false)
+		_ = s.audit(r.Name, auditNotifyCheckError, map[string]any{"head": head, "error": integrations.Detail(e)}, false)
 	}
 }
 
@@ -141,7 +141,7 @@ func (s *Service) notifyCheckRed(ctx context.Context, r config.Repo, name, head 
 			Lane: s.ownerLane(r),
 			Type: "info",
 		}),
-		s.audit(r.Name, "notify-check", map[string]any{
+		s.audit(r.Name, auditNotifyCheck, map[string]any{
 			"check": name, "head": head, "first_red": st.FirstRed, "last_green": st.LastGreen, "merges": prs,
 		}, false),
 	)

@@ -834,42 +834,42 @@ func (s *Service) livenessForDay(repos []config.Repo, day string) (*LivenessDayR
 
 				if rowDay == day {
 					// M1: review-pass
-					if row.Command == "review-start" && v.Head != "" {
+					if row.Command == auditReviewStart && v.Head != "" {
 						m1Starts[keyHead] = v.PR
-					} else if (row.Command == "review" || row.Command == "review-skipped") && v.Head != "" {
+					} else if (row.Command == auditReview || row.Command == auditReviewSkipped) && v.Head != "" {
 						m1Done[keyHead] = true
 					}
 
 					// M2: reviewer-landing
-					if row.Command == "review-brief-hk" && v.Label != "" {
+					if row.Command == auditReviewBriefHK && v.Label != "" {
 						m2Briefs[v.Label] = true
-					} else if row.Command == "reviewer-spawn" && v.Label != "" {
+					} else if row.Command == reviewerSpawnCommand && v.Label != "" {
 						m2Landed[v.Label] = true
 					}
 
 					// M3: findings-delivery
-					if (row.Command == "review" && v.Findings > 0 && v.Head != "") || (row.Command == "review-round-finding" && v.Head != "") {
+					if (row.Command == auditReview && v.Findings > 0 && v.Head != "") || (row.Command == auditReviewRoundFinding && v.Head != "") {
 						m3Critical[keyHead] = true
 					}
 					// An ack credits only the head it was sent for; a
 					// delivery's Heads list also spans later heads it stayed open across.
-					if row.Command == "findings-delivered" || row.Command == "findings-acked" {
+					if row.Command == auditFindingsDelivered || row.Command == auditFindingsAcked {
 						if v.Head != "" {
 							m3Delivered[keyHead] = true
 						}
 					}
-					if row.Command == "findings-delivered" {
+					if row.Command == auditFindingsDelivered {
 						for _, h := range v.Heads {
 							m3Delivered[r.Name+"#"+h] = true
 						}
 					}
 
 					// M4: merge
-					if row.Command == "land" && v.Action == "merge" && v.PR > 0 {
+					if row.Command == auditLand && v.Action == "merge" && v.PR > 0 {
 						m4Land[keyPR] = true
-					} else if row.Command == "pr-notify" && v.State == "merged" && v.PR > 0 {
+					} else if row.Command == auditPRNotify && v.State == "merged" && v.PR > 0 {
 						m4Merged[keyPR] = true
-					} else if row.Command == "hk-task-event" && v.Source == "mergewake.merge" && v.Ref != "" {
+					} else if row.Command == auditHKTaskEvent && v.Source == "mergewake.merge" && v.Ref != "" {
 						if idx := strings.LastIndex(v.Ref, "/pull/"); idx != -1 {
 							p := v.Ref[idx+len("/pull/"):]
 							m4Merged[r.Name+"#"+p] = true
@@ -877,10 +877,10 @@ func (s *Service) livenessForDay(repos []config.Repo, day string) (*LivenessDayR
 					}
 
 					// M7: watch-revert
-					if row.Command == "watch" {
+					if row.Command == auditWatch {
 						m7RepoWatches[r.Name]++
 					}
-					if (row.Command == "pr-notify" && v.State == "merged" && (v.PR > 0 || v.Head != "")) || (row.Command == "land" && v.Action == "merge" && (v.PR > 0 || v.Head != "")) {
+					if (row.Command == auditPRNotify && v.State == "merged" && (v.PR > 0 || v.Head != "")) || (row.Command == auditLand && v.Action == "merge" && (v.PR > 0 || v.Head != "")) {
 						k := keyPR
 						if v.PR == 0 && v.Head != "" {
 							k = keyHead
@@ -890,22 +890,22 @@ func (s *Service) livenessForDay(repos []config.Repo, day string) (*LivenessDayR
 
 					// M8: lane-notices
 					switch row.Command {
-					case "pr-notify", "review-blocked", "conflict-esc":
+					case auditPRNotify, auditReviewBlocked, auditConflictEsc:
 						m8Attempts++
-					case "pr-notify-error", "conflict-esc-failed", "pr-stall-error":
+					case auditPRNotifyError, auditConflictEscFailed, auditPRStallError:
 						m8Attempts++
 						m8Errors++
 					}
 
 					// M9: task-events
 					switch row.Command {
-					case "hk-task-event":
+					case auditHKTaskEvent:
 						m9Attempts++
 						if v.Error == "" && len(v.Result) > 0 && string(v.Result) != "null" {
 							m9Successes++
 							m9Succeeded[v.Source+"\x00"+v.Task+"\x00"+v.Ref] = true
 						}
-					case "task-event-fields-refused":
+					case auditTaskEventFieldsRefused:
 						// Counted after the scan: a refusal for an event
 						// that posted successfully is the same event,
 						// not a second attempt.
@@ -913,12 +913,12 @@ func (s *Service) livenessForDay(repos []config.Repo, day string) (*LivenessDayR
 					}
 
 					// M10: outcome-publish errors
-					if row.Command == "outcome-publish-error" {
+					if row.Command == auditOutcomePublishError {
 						m10Errors++
 					}
 
 					// M12: reviewer-problem events by cause (notice-cause rows)
-					if row.Command == "notice-cause" && v.Cause != "" {
+					if row.Command == auditNoticeCause && v.Cause != "" {
 						m12Events[v.Cause]++
 						m12RepoEvents[r.Name+"\x00"+v.Cause]++
 						if v.Sent {
@@ -930,19 +930,19 @@ func (s *Service) livenessForDay(repos []config.Repo, day string) (*LivenessDayR
 
 				// M11: review-retry tracks deferrals and resolutions across history up to endOfDay
 				if row.Time.UTC().Before(endOfDay) {
-					if row.Command == "review-retry-deferred" && v.Head != "" {
+					if row.Command == auditReviewRetryDeferred && v.Head != "" {
 						if _, exists := m11Deferred[keyHead]; !exists {
 							m11Deferred[keyHead] = deferredEntry{repo: r.Name, pr: v.PR, head: v.Head, first: row.Time.UTC()}
 						}
 					}
-					if (row.Command == "review" || row.Command == "escalate-author" || row.Command == "review-skipped") && v.Head != "" {
+					if (row.Command == auditReview || row.Command == "escalate-author" || row.Command == auditReviewSkipped) && v.Head != "" {
 						m11Resolved[keyHead] = true
 					}
-					if row.Command == "reviewer-head-moved" && v.OldHead != "" {
+					if row.Command == auditReviewerHeadMoved && v.OldHead != "" {
 						m11Resolved[r.Name+"#"+v.OldHead] = true
 					}
-					if (row.Command == "pr-notify" && (v.State == "closed" || v.State == "merged")) ||
-						(row.Command == "land" && v.Action == "merge") ||
+					if (row.Command == auditPRNotify && (v.State == "closed" || v.State == "merged")) ||
+						(row.Command == auditLand && v.Action == "merge") ||
 						row.Command == "pr-closed" {
 						if v.PR > 0 {
 							m11PRResolved[fmt.Sprintf("%s#%d", r.Name, v.PR)] = true

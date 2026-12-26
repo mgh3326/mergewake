@@ -46,7 +46,7 @@ func (s *Service) trackHead(ctx context.Context, r config.Repo, pr github.Pull, 
 			return e
 		}
 		fields := map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "previous_head": prev.Head, "cause": cause}
-		if e := s.audit(r.Name, "head-after-clean", fields, o.DryRun); e != nil {
+		if e := s.audit(r.Name, auditHeadAfterClean, fields, o.DryRun); e != nil {
 			return e
 		}
 	}

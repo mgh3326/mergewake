@@ -184,7 +184,7 @@ func (s *Service) settleMergeKeeping(ctx context.Context, r config.Repo, pr gith
 // landed attempt stays pending, so every later pass keeps holding the PR, and
 // its settlement is audited on each pass. A kept attempt stays on disk too.
 func (s *Service) endMergeAttempt(r config.Repo, n int, state, commit string, dry, keep bool) error {
-	if e := s.audit(r.Name, "merge-settled", map[string]any{"pr": n, "state": state, "commit": commit}, dry); e != nil {
+	if e := s.audit(r.Name, auditMergeSettled, map[string]any{"pr": n, "state": state, "commit": commit}, dry); e != nil {
 		return e
 	}
 	if dry || keep || state == "landed" {

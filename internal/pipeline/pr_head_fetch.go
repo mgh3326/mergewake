@@ -52,7 +52,7 @@ func (s *Service) fetchPRHead(ctx context.Context, root, repo string, pr github.
 	if firstDetail != "" {
 		row["detail"] = firstDetail
 	}
-	_ = s.audit(repo, "pr-head-fallback", row, false)
+	_ = s.audit(repo, auditPRHeadFallback, row, false)
 	if e != nil && firstDetail != "" {
 		// The fallback's own git stderr, when it has any, comes after the first
 		// fetch's.

@@ -76,5 +76,5 @@ func (s *Service) writeStatus(r config.Repo, snap prstatus.Snapshot) bool {
 }
 
 func (s *Service) statusError(r config.Repo, n int, e error) {
-	_ = s.audit(r.Name, "pr-status-error", map[string]any{"pr": n, "error": integrations.Detail(e)}, false)
+	_ = s.audit(r.Name, auditPRStatusError, map[string]any{"pr": n, "error": integrations.Detail(e)}, false)
 }

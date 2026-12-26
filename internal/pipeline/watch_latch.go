@@ -66,7 +66,7 @@ func (s *Service) clearRecoveryLatch(ctx context.Context, r config.Repo, head st
 		if e = s.Notifier.Notify(reportCtx, integrations.Event{ID: "mergewake-latch-cleared-" + r.Name + "-" + strconv.Itoa(pr.Number), Type: "info", Text: note}); e != nil {
 			return e
 		}
-		if e = s.audit(r.Name, "recovery-latch-cleared", latchCleared{Culprit: culprit, RevertPR: pr.Number, Head: head}, false); e != nil {
+		if e = s.audit(r.Name, auditRecoveryLatchCleared, latchCleared{Culprit: culprit, RevertPR: pr.Number, Head: head}, false); e != nil {
 			return e
 		}
 		if e = sent.add(key); e != nil {

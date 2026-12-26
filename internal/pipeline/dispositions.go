@@ -372,7 +372,7 @@ func (s *Service) recordDispositionBlocks(r config.Repo, pr github.Pull, blocks 
 		for _, bl := range b.lines {
 			raws = append(raws, bl.line.raw)
 		}
-		errs = errors.Join(errs, s.audit(r.Name, "disposition-block", map[string]any{
+		errs = errors.Join(errs, s.audit(r.Name, auditDispositionBlock, map[string]any{
 			"pr": pr.Number, "comment": b.comment.ID, "lines": raws,
 			"accepted": len(b.lines) - b.refused(), "refused": b.refused(),
 		}, false))
@@ -383,7 +383,7 @@ func (s *Service) recordDispositionBlocks(r config.Repo, pr github.Pull, blocks 
 			led.Notes = append(led.Notes, dispositionNote{
 				Key: b.key + "#" + strconv.Itoa(i), Thread: bl.thread, Ref: bl.line.ref(), Reason: bl.reason,
 			})
-			errs = errors.Join(errs, s.audit(r.Name, "disposition-block-refused", map[string]any{
+			errs = errors.Join(errs, s.audit(r.Name, auditDispositionBlockRefused, map[string]any{
 				"pr": pr.Number, "comment": b.comment.ID, "thread": bl.line.ref(), "reason": bl.reason,
 			}, false))
 		}

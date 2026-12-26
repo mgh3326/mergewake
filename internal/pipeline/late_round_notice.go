@@ -53,7 +53,7 @@ func (s *Service) roundFindingFactsFromAudit(repo string, pr int, head string, r
 			integrations.ReviewFindingRecord
 		} `json:"value"`
 	}) error {
-		if row.Command != "review-round-finding" || row.Value.PR != pr || row.Value.Head != head || row.Value.Round != round {
+		if row.Command != auditReviewRoundFinding || row.Value.PR != pr || row.Value.Head != head || row.Value.Round != round {
 			return nil
 		}
 		if _, ok := posted[row.Value.Pass]; ok {
@@ -105,11 +105,11 @@ func (s *Service) notifyCompletedLateRound(ctx context.Context, r config.Repo, p
 	}
 	facts, err := s.roundFindingFactsFromAudit(r.Name, pr.Number, pr.Head.SHA, round, posted)
 	if err != nil {
-		_ = s.audit(r.Name, "late-round-facts-error", map[string]any{"pr": pr.Number, "round": round, "error": integrations.Detail(err)}, false)
+		_ = s.audit(r.Name, auditLateRoundFactsError, map[string]any{"pr": pr.Number, "round": round, "error": integrations.Detail(err)}, false)
 	} else if len(facts) == 0 {
 		facts = fallback
 	}
 	if err := s.notifyLateRoundFindings(ctx, r, pr, round, facts); err != nil {
-		_ = s.audit(r.Name, "late-round-notice-error", map[string]any{"pr": pr.Number, "round": round, "error": integrations.Detail(err)}, false)
+		_ = s.audit(r.Name, auditLateRoundNoticeError, map[string]any{"pr": pr.Number, "round": round, "error": integrations.Detail(err)}, false)
 	}
 }

@@ -148,7 +148,7 @@ func (x *panewireExecutor) closeReviewerPane(parent context.Context, p reviewerP
 		// A forced close that does not close the pane is a skip, never a pass
 		// failure: the replacement has already been decided.
 		if p.force && !closed {
-			_ = x.s.audit(x.repo.Name, "reviewer-close-skipped", map[string]any{"pr": x.pr.Number, "head": p.head, "pass": p.pass, "label": p.label, "pane": p.placement.PaneID, "reason": c.row.Reason}, false)
+			_ = x.s.audit(x.repo.Name, auditReviewerCloseSkipped, map[string]any{"pr": x.pr.Number, "head": p.head, "pass": p.pass, "label": p.label, "pane": p.placement.PaneID, "reason": c.row.Reason}, false)
 		}
 	}()
 	if !p.confirmed {
@@ -337,7 +337,7 @@ func (c *reviewerCleanup) record(result, reason string) {
 	}
 	c.row.Result, c.row.Reason = result, reason
 	_ = c.x.s.reapNote(c.row, false)
-	_ = c.x.s.audit(c.x.repo.Name, "reviewer-cleanup", map[string]any{
+	_ = c.x.s.audit(c.x.repo.Name, auditReviewerCleanup, map[string]any{
 		"pr":     c.x.pr.Number,
 		"head":   c.p.head,
 		"pass":   c.p.pass,
