@@ -45,6 +45,11 @@ type workerSeenEntry struct {
 	LastSeen  time.Time `json:"last_seen"`
 	JudgedAt  time.Time `json:"judged_at,omitzero"`
 	OpenPR    bool      `json:"open_pr,omitempty"`
+	// Common is the git common dir of the clone the checkout was last seen in:
+	// a gone entry's clone must have been listed in the pass that proves it gone
+	// (workerGoneRows). An entry without it, written by an older version, proves
+	// nothing.
+	Common string `json:"common,omitempty"`
 }
 
 // A judged checkout is due again at the due age of the reason it was kept for:
@@ -146,6 +151,12 @@ type workerSighting struct {
 	// open is the branches with an open PR, nil when the pass did not read the
 	// inventory.
 	open map[string]bool
+	// named is every path a listing of this host read in this pass, whatever
+	// its branch or head, and clones is the common dir of every clone whose
+	// listing was read to the end and was neither refused nor left inconclusive.
+	// Both are kept for workerGoneRows.
+	named  map[string]bool
+	clones map[string]bool
 }
 
 // The reasons of a kept entry no row names.
@@ -174,6 +185,7 @@ func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Ti
 			v = *e
 		}
 		v.LastSeen = now
+		v.Common = c.common
 		if sight.open != nil {
 			// The PR is no longer open and this pass did not reach the checkout:
 			// open_pr was all that said the judgment is out of date, so the

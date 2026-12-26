@@ -266,7 +266,7 @@ func TestWorkerSeenGoneCheckout(t *testing.T) {
 				t.Fatal(errs)
 			}
 			want := workerSeenEntry{Branch: "wk/a1", Reason: "job-active:claimed",
-				FirstSeen: first, LastSeen: first, JudgedAt: first}
+				FirstSeen: first, LastSeen: first, JudgedAt: first, Common: "/work/project/.git"}
 			if got := f.seenFile(t).Hosts["node"]; got.Entries[gone] != want || !got.ListedAt.Equal(first) {
 				t.Fatalf("pass 1 record %+v, want %+v", got, want)
 			}
@@ -344,7 +344,7 @@ func TestWorkerSeenIncompletePaneScan(t *testing.T) {
 
 			got, first := pass(1, 0)
 			want := workerSeenEntry{Branch: "wk/c1", Reason: "job-active:claimed",
-				FirstSeen: first, LastSeen: first, JudgedAt: first}
+				FirstSeen: first, LastSeen: first, JudgedAt: first, Common: "/other/project/.git"}
 			if got.Entries[checkout] != want || !got.ListedAt.Equal(first) {
 				t.Fatalf("pass 1 record %+v, want %+v", got, want)
 			}
@@ -424,7 +424,7 @@ func TestWorkerSeenCutCandidate(t *testing.T) {
 		t.Fatalf("rows %+v, want b1's only", rows)
 	}
 	if got, want := f.seenFile(t).Hosts["second"].Entries[cut], (workerSeenEntry{Branch: "wk/b2",
-		Reason: "not-judged", FirstSeen: first, LastSeen: first}); got != want {
+		Reason: "not-judged", FirstSeen: first, LastSeen: first, Common: "/b/project/.git"}); got != want {
 		t.Fatalf("cut entry %+v, want %+v", got, want)
 	}
 	var raw struct {
@@ -440,7 +440,7 @@ func TestWorkerSeenCutCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := slices.Sorted(maps.Keys(raw.Hosts["second"].Entries[cut]))
-	if want := []string{"branch", "first_seen", "last_seen", "reason"}; !slices.Equal(keys, want) {
+	if want := []string{"branch", "common", "first_seen", "last_seen", "reason"}; !slices.Equal(keys, want) {
 		t.Fatalf("cut entry keys %v, want %v", keys, want)
 	}
 
@@ -450,7 +450,7 @@ func TestWorkerSeenCutCandidate(t *testing.T) {
 		t.Fatal(errs)
 	}
 	if got, want := f.seenFile(t).Hosts["second"].Entries[cut], (workerSeenEntry{Branch: "wk/b2",
-		Reason: "job-active:claimed", FirstSeen: first, LastSeen: later, JudgedAt: later}); got != want {
+		Reason: "job-active:claimed", FirstSeen: first, LastSeen: later, JudgedAt: later, Common: "/b/project/.git"}); got != want {
 		t.Fatalf("judged entry %+v, want %+v", got, want)
 	}
 }
@@ -615,7 +615,7 @@ func TestWorkerSeenDryRunAndShadow(t *testing.T) {
 			t.Fatalf("shadow removed %v", got)
 		}
 		want := workerSeenEntry{Branch: "wk/a1", PR: 41, Reason: "would-remove",
-			FirstSeen: now, LastSeen: now, JudgedAt: now}
+			FirstSeen: now, LastSeen: now, JudgedAt: now, Common: "/work/project/.git"}
 		if got := f.seenFile(t).Hosts["node"].Entries[path]; got != want {
 			t.Fatalf("entry %+v, want %+v", got, want)
 		}

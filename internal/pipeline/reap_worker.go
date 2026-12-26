@@ -220,8 +220,10 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []worke
 	// A clone other than <work_root>/<repo> is known only from a pane's tree,
 	// so only a complete pane scan makes a listing whole.
 	scanned := !hs.usageUnknown && agentTreesInspected(hs, hs.panes) && agentTreesInspected(hs, hs.all)
-	sight := &workerSighting{cands: found.cands, whole: !found.failed && !found.partial && scanned, judged: map[string]reapReceipt{}}
+	sight := &workerSighting{cands: found.cands, whole: !found.failed && !found.partial && scanned, judged: map[string]reapReceipt{},
+		named: found.named, clones: found.clones}
 	w.seen[hs.host.Name] = sight
+	w.workerGoneRows(hs, sight, note, &errs)
 
 	var inv *workerInventory
 	if len(found.cands) > 0 {
@@ -434,6 +436,11 @@ type workerListing struct {
 	// stays.
 	failed bool
 	errs   []error
+	// named is every path a clone's listing read this pass named, whatever its
+	// branch or head, refused clones included; clones is the common dir of each
+	// clone listed to the end and neither refused nor left inconclusive.
+	named  map[string]bool
+	clones map[string]bool
 }
 
 // discover lists every clone's registered worktrees on the hub host and keeps
@@ -442,7 +449,7 @@ type workerListing struct {
 // receipt or job record names is still found. listCtx bounds the listing and ctx
 // the identity proof of a guessed clone.
 func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note func(reapReceipt)) workerListing {
-	var out workerListing
+	out := workerListing{named: map[string]bool{}, clones: map[string]bool{}}
 	lister, ok := hs.ops.(reap.StatusFreeLister)
 	if !ok {
 		return out
@@ -500,6 +507,7 @@ func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note f
 		out.rows += len(rows)
 		var listed []workerCand
 		for _, row := range rows {
+			out.named[filepath.Clean(row.Path)] = true
 			if row.Detached || !strings.HasPrefix(row.Branch, workerBranchPrefix) {
 				continue
 			}
@@ -513,6 +521,9 @@ func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note f
 				job: strings.TrimPrefix(row.Branch, workerBranchPrefix), common: clone.common})
 		}
 		if len(listed) == 0 {
+			// Read to the end and holding no worker worktree: the clone counts as
+			// listed, so a checkout that was its last one can be proven gone.
+			out.clones[clone.common] = true
 			continue
 		}
 		if !clone.trusted {
@@ -565,6 +576,7 @@ func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note f
 				continue
 			}
 		}
+		out.clones[clone.common] = true
 		for _, c := range listed {
 			seenPath[c.path] = true
 			out.cands = append(out.cands, c)
