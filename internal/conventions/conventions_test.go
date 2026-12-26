@@ -45,7 +45,6 @@ var longFuncs = []string{
 	"internal/pipeline.recovery",
 	"internal/pipeline.redactRemovedDiffLinesOldSide",
 	"internal/pipeline.removeRemote",
-	"internal/pipeline.runPass",
 	"internal/pipeline.verdictEvent",
 	"internal/pipeline.visit",
 	"internal/pipeline.watch",

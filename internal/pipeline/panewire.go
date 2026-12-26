@@ -463,29 +463,27 @@ func parseQuotaStop(job integrations.JobRecord) (pool string, resetAt time.Time,
 }
 
 func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim func() (string, bool, error)) (passOutcome, error) {
-	s, cfg, pr := x.s, x.s.Config.Review.Panewire, x.pr
-	out := passOutcome{}
+	run := &passRun{x: x, plan: plan}
+	run.s, run.cfg, run.pr = x.s, x.s.Config.Review.Panewire, x.pr
 	// Review bounds its context by review.timeout; a caller without a deadline
 	// gets the same bound, so the pane wait always has one.
 	if _, ok := ctx.Deadline(); !ok {
-		timeout, e := config.Duration(s.Config.Review.Timeout)
+		timeout, e := config.Duration(run.s.Config.Review.Timeout)
 		if e != nil {
-			return out, e
+			return run.out, e
 		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	// profile is the launch profile in the reviewer's hk job record; it stays
-	// empty until a spawned pane's record has been read.
-	profile := ""
+	defer run.exit()
 	// skipWith records a skip whose detail is git's redacted stderr tail. The
 	// detail stays out of the reason, which reaches comments and events.
 	skipWith := func(detail, format string, args ...any) (passOutcome, error) {
 		// Reasons can carry a command's stderr and reach the decision log
 		// and the review-skipped audit: redact them here.
-		out.skips = append(out.skips, reviewSkip{Reviewer: "panewire", Reason: fleetevent.Redact(fmt.Sprintf(format, args...)), Detail: detail, Host: cfg.Host, Profile: profile})
-		return out, nil
+		run.out.skips = append(run.out.skips, reviewSkip{Reviewer: "panewire", Reason: fleetevent.Redact(fmt.Sprintf(format, args...)), Detail: detail, Host: run.cfg.Host, Profile: run.profile})
+		return run.out, nil
 	}
 	skip := func(format string, args ...any) (passOutcome, error) {
 		return skipWith("", format, args...)
@@ -503,195 +501,272 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		}
 		return fmt.Sprintf("panewire reviewer spawn needs %s in the environment (unset or empty); run mergewake with the same hub environment as the daemon", strings.Join(missing, " and "))
 	}
-	root := config.Expand(x.repo.Root)
-	if root == "" {
-		return skip("repo root unset; no checkout for the PR head")
+	if end := run.identify(ctx, skip); end != nil {
+		return end.out, end.err
 	}
-	task, e := x.task(ctx)
+	if end := run.takeLease(ctx, claim, skip, hubMissing); end != nil {
+		return end.out, end.err
+	}
+	if end := run.renewResumed(ctx); end != nil {
+		return end.out, end.err
+	}
+	run.nameJob(ctx)
+	if end := run.prepareCheckout(ctx, skipWith, skip); end != nil {
+		return end.out, end.err
+	}
+	if end := run.publish(ctx, skip); end != nil {
+		return end.out, end.err
+	}
+	if end := run.readResumed(ctx); end != nil {
+		return end.out, end.err
+	}
+	if run.resumed && !run.spawn {
+		run.stdout = []byte(run.rj.Spawned)
+	}
+	if run.spawn {
+		if end := run.awaitPlaced(ctx, skip, hubMissing); end != nil {
+			return end.out, end.err
+		}
+		if end := run.budgetWait(ctx, skip); end != nil {
+			return end.out, end.err
+		}
+		if end := run.recordSpawn(ctx); end != nil {
+			return end.out, end.err
+		}
+		run.preparePlacement(ctx)
+		if end := run.submit(ctx); end != nil {
+			return end.out, end.err
+		}
+		if end := run.awaitResult(ctx, skip); end != nil {
+			return end.out, end.err
+		}
+		if end := run.afterSpawn(); end != nil {
+			return end.out, end.err
+		}
+	}
+	if end := run.collect(ctx); end != nil {
+		return end.out, end.err
+	}
+	if end := run.acceptResult(ctx, skip); end != nil {
+		return end.out, end.err
+	}
+	end := run.acceptFindings(ctx, skip)
+	return end.out, end.err
+}
+
+// identify reads what the spawn is asked with: the task, its bound job, the
+// grade and the builder family. A PR panewire cannot place is skipped.
+func (run *passRun) identify(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	run.root = config.Expand(run.x.repo.Root)
+	if run.root == "" {
+		return endPass(skip("repo root unset; no checkout for the PR head"))
+	}
+	var e error
+	run.task, e = run.x.task(ctx)
 	if e != nil {
-		return skip("task trailer unreadable: %v", e)
+		return endPass(skip("task trailer unreadable: %v", e))
 	}
-	if task == "" {
-		return skip("no Mergewake-Task trailer")
+	if run.task == "" {
+		return endPass(skip("no Mergewake-Task trailer"))
 	}
-	jobs, ok := s.Sink.(interface {
+	jobs, ok := run.s.Sink.(interface {
 		TaskJob(context.Context, string) (string, string, error)
 	})
 	if !ok {
-		return skip("task sink cannot read task jobs")
+		return endPass(skip("task sink cannot read task jobs"))
 	}
-	parent, title, e := jobs.TaskJob(ctx, task)
+	var title string
+	run.parent, title, e = jobs.TaskJob(ctx, run.task)
 	if e != nil {
-		return skip("task %s unreadable: %v", task, e)
+		return endPass(skip("task %s unreadable: %v", run.task, e))
 	}
 	tier, ok := taskScale(title)
 	if !ok {
-		return skip("task %s title has no grade/T marker", task)
+		return endPass(skip("task %s title has no grade/T marker", run.task))
 	}
-	scale := tier
+	run.scale = tier
 	// panewire's explicit --grade overrides the task title's grade, so a raise
 	// is stated only when it is stronger than the title's grade (the floor).
-	titleGrade := strings.ToUpper(taskMarkerMatch(title)[1])
+	run.titleGrade = strings.ToUpper(taskMarkerMatch(title)[1])
 	// The builder's hk job record carries the family panewire actually launched
 	// with; a builder from before job records leaves none, and the
 	// trailer/commit inference still answers. A task with no bound job (a
 	// builder that was not launched through panewire) is still reviewed: the
 	// pass runs as a top-level job and keeps the author's family.
-	builderFamily := x.builderFamily(ctx, parent)
+	run.builderFamily = run.x.builderFamily(ctx, run.parent)
 	// panewire replicates a checkout on another host only as a worktree of a
 	// branch that origin carries, so a fork's head cannot be placed there.
 	// A deleted fork has "head.repo": null, which decodes to an empty name.
-	branch, headRepo := pr.Head.Ref, pr.Head.Repo.FullName
+	branch, headRepo := run.pr.Head.Ref, run.pr.Head.Repo.FullName
 	if headRepo == "" {
-		return skip("head repository is gone (deleted fork); panewire cannot replicate it")
+		return endPass(skip("head repository is gone (deleted fork); panewire cannot replicate it"))
 	}
-	if branch == "" || !strings.EqualFold(headRepo, x.repo.Name) {
-		return skip("head branch is not in %s (fork PR); panewire cannot replicate it", x.repo.Name)
+	if branch == "" || !strings.EqualFold(headRepo, run.x.repo.Name) {
+		return endPass(skip("head branch is not in %s (fork PR); panewire cannot replicate it", run.x.repo.Name))
 	}
+	return nil
+}
+
+// takeLease reads the pass's local record and claims its lease. A pass another
+// run holds is left pending.
+func (run *passRun) takeLease(ctx context.Context, claim func() (string, bool, error), skip func(format string, args ...any) (passOutcome, error), hubMissing func() string) *passEnd {
+	var e error
 	// Read the local record first: an active ownerless lease can be ours.
-	rj, resumed, e := x.reviewerJob(ctx, plan.pass)
+	run.rj, run.resumed, e = run.x.reviewerJob(ctx, run.plan.pass)
 	if e != nil {
-		return out, e
+		return endPass(run.out, e)
 	}
-	if resumed {
+	if run.resumed {
 		// The plan is rebuilt on each evaluation, while a resumed reviewer job
 		// retains the durable replacement count used by every lost-result path.
-		plan.replacements = max(plan.replacements, rj.Replacements)
-	} else if plan.supersedes == "" {
+		run.plan.replacements = max(run.plan.replacements, run.rj.Replacements)
+	} else if run.plan.supersedes == "" {
 		// A dead spawn deferred to this run left its label: the fresh spawn
 		// supersedes it instead of reusing it, and inherits the dead record's
 		// replacement budget untouched.
-		if d, ok, e := x.deadLabel(plan.pass); e != nil {
-			return out, e
+		if d, ok, e := run.x.deadLabel(run.plan.pass); e != nil {
+			return endPass(run.out, e)
 		} else if ok {
-			plan.supersedes = d.Label
-			plan.replacements = max(plan.replacements, d.Replacements)
+			run.plan.supersedes = d.Label
+			run.plan.replacements = max(run.plan.replacements, d.Replacements)
 		}
 	}
 	// A fresh pass fails before the claim and the reviewer record; a resumed
 	// one checks where it would re-attach, below.
-	if reason := hubMissing(); !resumed && reason != "" {
-		return skip("%s", reason)
+	if reason := hubMissing(); !run.resumed && reason != "" {
+		return endPass(skip("%s", reason))
 	}
-	leaseSHA, acquired, e := claim()
+	run.leaseSHA, run.acquired, e = claim()
 	if e != nil {
-		return out, e
+		return endPass(run.out, e)
 	}
-	if !acquired && (!resumed || leaseSHA == "" || rj.LeaseSHA != leaseSHA) {
-		return out, errPassPending
+	if !run.acquired && (!run.resumed || run.leaseSHA == "" || run.rj.LeaseSHA != run.leaseSHA) {
+		return endPass(run.out, errPassPending)
 	}
 	// A held head is not checked out, briefed or spawned again. A pass that has
 	// a reviewer record of its own skips this check: the record is collected below.
-	if _, own, _ := x.ownReviewerJob(plan.pass); !own {
-		if e := s.checkSecretHold(ctx, x.repo, pr); e != nil {
-			x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
-			return out, e
+	if _, own, _ := run.x.ownReviewerJob(run.plan.pass); !own {
+		if e := run.s.checkSecretHold(ctx, run.x.repo, run.pr); e != nil {
+			run.x.releaseLease(ctx, run.plan, run.leaseSHA, "review-blocked-secret-like", "")
+			return endPass(run.out, e)
 		}
 	}
+	return nil
+}
+
+// renewResumed reads a resumed reviewer's hk record and keeps its lease alive.
+func (run *passRun) renewResumed(ctx context.Context) *passEnd {
+	var e error
 	// A resumed pass reads its reviewer's hk record before it renews: a pass
 	// that is unreadable or stalled must not keep its lease alive, or a fresh
 	// pass would wait a whole TTL behind a record that cannot finish.
-	var rec integrations.JobRecord
-	var recErr error
-	if resumed {
-		rec, recErr = x.job(ctx, rj.Label)
+	if run.resumed {
+		run.rec, run.recErr = run.x.job(ctx, run.rj.Label)
 		// A reviewer's hk record proves it really landed, even when no run of
 		// this evaluation spawned it. That landing starts a new attempt, so the
 		// failure count of the earlier one must not hold it; Placed keeps the
 		// reset to one per reviewer, since a record whose reviewer keeps
 		// running is read on every evaluation.
 		// A reviewer on a pane for this head is a landing that lifts its hold.
-		if recErr == nil && rec.PaneID != "" {
-			if e = s.clearSecretHold(x.repo.Name, pr.Number, pr.Head.SHA); e != nil {
-				return out, e
+		if run.recErr == nil && run.rec.PaneID != "" {
+			if e = run.s.clearSecretHold(run.x.repo.Name, run.pr.Number, run.pr.Head.SHA); e != nil {
+				return endPass(run.out, e)
 			}
 		}
-		if recErr == nil && rec.State != "" && !rj.Placed {
+		if run.recErr == nil && run.rec.State != "" && !run.rj.Placed {
 			attemptOf(ctx).reviewerPlaced()
-			rj.Placed = true
-			if e = x.saveReviewerJob(rj); e != nil {
-				return out, e
+			run.rj.Placed = true
+			if e = run.x.saveReviewerJob(run.rj); e != nil {
+				return endPass(run.out, e)
 			}
 		}
 	}
-	if resumed && !acquired {
-		renew, e := x.keepsLease(rec, recErr, rj)
+	if run.resumed && !run.acquired {
+		renew, e := run.x.keepsLease(run.rec, run.recErr, run.rj)
 		if e != nil {
-			return out, e
+			return endPass(run.out, e)
 		}
 		if renew {
-			renewer, ok := s.GH.(interface {
+			renewer, ok := run.s.GH.(interface {
 				RenewReviewLease(context.Context, string, string, string) (string, bool, error)
 			})
 			if !ok {
-				return out, errors.New("GitHub client cannot renew review leases")
+				return endPass(run.out, errors.New("GitHub client cannot renew review leases"))
 			}
 			var renewed bool
-			leaseSHA, renewed, e = renewer.RenewReviewLease(ctx, x.repo.Name, claimRef(pr.Number, pr.Head.SHA, plan.pass), leaseSHA)
+			run.leaseSHA, renewed, e = renewer.RenewReviewLease(ctx, run.x.repo.Name, claimRef(run.pr.Number, run.pr.Head.SHA, run.plan.pass), run.leaseSHA)
 			if e != nil {
-				return out, e
+				return endPass(run.out, e)
 			}
 			if !renewed {
-				return out, errPassPending
+				return endPass(run.out, errPassPending)
 			}
 		}
 	}
-	if resumed {
-		rj.LeaseSHA = leaseSHA
-		if e = x.saveReviewerJob(rj); e != nil {
-			return out, e
+	if run.resumed {
+		run.rj.LeaseSHA = run.leaseSHA
+		if e = run.x.saveReviewerJob(run.rj); e != nil {
+			return endPass(run.out, e)
 		}
 	}
+	return nil
+}
+
+// nameJob settles the reviewer's label and paths.
+func (run *passRun) nameJob(ctx context.Context) {
 	// A fresh run that took the lease and skips before it has recorded a
 	// reviewer job leaves no pane and no record to wait for: the lease is
 	// expired at once instead of holding the PR for its whole TTL. A resumed
 	// pass, or a run past the record, is left to the spawn's own handling.
-	reviewerRecorded := resumed
-	if acquired && !resumed {
-		defer func() {
-			if !reviewerRecorded && len(out.skips) > 0 {
-				last := out.skips[len(out.skips)-1]
-				x.releaseLease(ctx, plan, leaseSHA, last.Reason, last.Detail)
+	run.reviewerRecorded = run.resumed
+	if run.acquired && !run.resumed {
+		run.onExit(func() {
+			if !run.reviewerRecorded && len(run.out.skips) > 0 {
+				last := run.out.skips[len(run.out.skips)-1]
+				run.x.releaseLease(ctx, run.plan, run.leaseSHA, last.Reason, last.Detail)
 			}
-		}()
+		})
 	}
-	stamp := s.now().Unix() + int64(plan.replacements)
-	if supersedes, ok := parseReviewerLabel(plan.supersedes); ok && supersedes.pr == pr.Number && supersedes.sha7 == short7(pr.Head.SHA) && supersedes.pass == plan.pass {
+	stamp := run.s.now().Unix() + int64(run.plan.replacements)
+	if supersedes, ok := parseReviewerLabel(run.plan.supersedes); ok && supersedes.pr == run.pr.Number && supersedes.sha7 == short7(run.pr.Head.SHA) && supersedes.pass == run.plan.pass {
 		stamp = max(stamp, supersedes.started.Unix()+1)
 	}
-	label := reviewerLabelName(pr.Number, short7(pr.Head.SHA), plan.pass, stamp)
-	if label == plan.supersedes {
+	run.label = reviewerLabelName(run.pr.Number, short7(run.pr.Head.SHA), run.plan.pass, stamp)
+	if run.label == run.plan.supersedes {
 		// Preserve collision avoidance for supersedes labels whose stamp cannot be parsed.
-		label = reviewerLabelName(pr.Number, short7(pr.Head.SHA), plan.pass, stamp+1)
+		run.label = reviewerLabelName(run.pr.Number, short7(run.pr.Head.SHA), run.plan.pass, stamp+1)
 	}
-	checkout := filepath.Join(cfg.Checkouts, label)
-	if resumed {
-		label, checkout = rj.Label, rj.Checkout
+	run.checkout = filepath.Join(run.cfg.Checkouts, run.label)
+	if run.resumed {
+		run.label, run.checkout = run.rj.Label, run.rj.Checkout
 	}
-	plan.label = label
-	jobDir := filepath.Join(cfg.Jobs, label)
-	reportPath := filepath.Join(jobDir, "report.md")
-	briefPath := filepath.Join(jobDir, "review-brief.md")
-	git := func(c context.Context, args ...string) (string, error) {
-		b, e := s.gitIn(c, root, args...)
+	run.plan.label = run.label
+	run.jobDir = filepath.Join(run.cfg.Jobs, run.label)
+	run.reportPath = filepath.Join(run.jobDir, "report.md")
+	run.briefPath = filepath.Join(run.jobDir, "review-brief.md")
+	run.git = func(c context.Context, args ...string) (string, error) {
+		b, e := run.s.gitIn(c, run.root, args...)
 		return strings.TrimSpace(string(b)), e
 	}
-	cleanup := func() {
-		if checkout == "" {
+	run.cleanup = func() {
+		if run.checkout == "" {
 			// A spec-placed reviewer holds no local checkout to release.
 			return
 		}
 		// The pane is finished or abandoned; the deadline may already be spent.
 		c, cancel := reportContext(ctx)
 		defer cancel()
-		_, _ = git(c, "worktree", "remove", "--force", checkout)
+		_, _ = run.git(c, "worktree", "remove", "--force", run.checkout)
 	}
-	// spec is the checkout a spawn names instead of -c <checkout>; nil keeps
-	// today's local checkout.
-	var spec *reviewerCheckoutSpec
-	if !resumed {
-		if e = os.MkdirAll(jobDir, 0700); e != nil {
-			return skip("job dir: %v", e)
+}
+
+// prepareCheckout fetches the head and settles where the reviewer reads it: a
+// checkout spec the node prepares, or a local worktree.
+func (run *passRun) prepareCheckout(ctx context.Context, skipWith func(detail string, format string, args ...any) (passOutcome, error), skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	var e error
+	if !run.resumed {
+		if e = os.MkdirAll(run.jobDir, 0700); e != nil {
+			return endPass(skip("job dir: %v", e))
 		}
 		// The head lands in a real ref either way: panewire's node fetches the
 		// ref a checkout spec names and stands at the exact commit. The leading
@@ -699,20 +774,20 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// branch when GitHub has no pull/<n>/head, and only while the branch is
 		// at the exact head; the ref it settled on travels with the spec.
 		var ref string
-		if ref, e = s.fetchPRHead(ctx, root, x.repo.Name, pr); e != nil {
-			return skipWith(errorDetailOf(e), "%v", e)
+		if ref, e = run.s.fetchPRHead(ctx, run.root, run.x.repo.Name, run.pr); e != nil {
+			return endPass(skipWith(errorDetailOf(e), "%v", e))
 		}
 		if !reviewerSpecs.legacy() {
-			if origin := s.specOrigin(ctx, root); origin != "" {
-				spec = &reviewerCheckoutSpec{origin: origin, commit: pr.Head.SHA, ref: ref}
-				if excludes := x.repo.Review.CheckoutExclude; len(excludes) > 0 && !reviewerSparses.legacy() {
-					includes, includesOK := sparseIncludePaths(x.fullDiff)
+			if origin := run.s.specOrigin(ctx, run.root); origin != "" {
+				run.spec = &reviewerCheckoutSpec{origin: origin, commit: run.pr.Head.SHA, ref: ref}
+				if excludes := run.x.repo.Review.CheckoutExclude; len(excludes) > 0 && !reviewerSparses.legacy() {
+					includes, includesOK := sparseIncludePaths(run.x.fullDiff)
 					// The round diff is only a fallback for an empty full
 					// diff: when the full PR patch is ambiguous it already
 					// covers every changed path, so its subset must not
 					// stand in for it.
 					if includesOK && len(includes) == 0 {
-						includes, includesOK = sparseIncludePaths(x.diff)
+						includes, includesOK = sparseIncludePaths(run.x.diff)
 					}
 					switch {
 					case !includesOK:
@@ -720,126 +795,132 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 						// "diff --git" line (an unquoted spaced path) names
 						// no reliable include: the full checkout keeps the
 						// review lossless instead (hk 5102).
-						_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "ambiguous-path"}, false)
+						_ = run.s.audit(run.x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "reason": "ambiguous-path"}, false)
 					case len(includes) > maxSparseIncludes:
-						_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "too-many-paths", "changed": len(includes), "limit": maxSparseIncludes}, false)
+						_ = run.s.audit(run.x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "reason": "too-many-paths", "changed": len(includes), "limit": maxSparseIncludes}, false)
 					case !sparseValuesSafe(excludes, includes):
 						// A value that reads as a flag would corrupt the
 						// spawn-argv rewriters below; the full checkout
 						// keeps the review lossless instead (hk 5099).
-						_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": "flag-like-path", "changed": len(includes)}, false)
+						_ = run.s.audit(run.x.repo.Name, auditReviewerCheckoutSparseSkipped, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "reason": "flag-like-path", "changed": len(includes)}, false)
 					default:
-						spec.exclude = slices.Clone(excludes)
-						spec.include = includes
+						run.spec.exclude = slices.Clone(excludes)
+						run.spec.include = includes
 					}
 				}
-				checkout = ""
+				run.checkout = ""
 			}
 		}
-		if spec == nil {
-			if e = os.MkdirAll(cfg.Checkouts, 0700); e != nil {
-				return skip("checkout dir: %v", e)
+		if run.spec == nil {
+			if e = os.MkdirAll(run.cfg.Checkouts, 0700); e != nil {
+				return endPass(skip("checkout dir: %v", e))
 			}
 			// The checkout is detached: C creates no local branch, and the
 			// author's branch checked out in another worktree is no obstacle.
 			// panewire resolves the same detached spec (origin, sha, fetch
 			// "pull/<n>/head" or the branch) from this worktree and prepares the
 			// same detached worktree remotely.
-			if _, e = git(ctx, "worktree", "add", "--detach", checkout, pr.Head.SHA); e != nil {
-				cleanup()
-				return skipWith(gitStderrDetail(e), "checkout PR head %s: %v", short7(pr.Head.SHA), e)
+			if _, e = run.git(ctx, "worktree", "add", "--detach", run.checkout, run.pr.Head.SHA); e != nil {
+				run.cleanup()
+				return endPass(skipWith(gitStderrDetail(e), "checkout PR head %s: %v", short7(run.pr.Head.SHA), e))
 			}
 		}
 	}
 	// A local pane runs in this checkout: the cleanup keeps the checkout until
 	// the pane is gone. A resumed job's pane may still run in it.
-	keepCheckout := resumed
-	defer func() {
-		if !keepCheckout {
-			cleanup()
+	run.keepCheckout = run.resumed
+	run.onExit(func() {
+		if !run.keepCheckout {
+			run.cleanup()
 		}
-	}()
+	})
+	return nil
+}
+
+// publish writes and publishes a fresh pass's brief.
+func (run *passRun) publish(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	var e error
 	// Only a fresh pass publishes its brief: a resumed one replays the
 	// recorded spawn arguments, -p included, and never PUTs it again.
-	if !resumed {
-		text := x.brief(ctx, plan, label, jobDir, builderFamily)
+	if !run.resumed {
+		text := run.x.brief(ctx, run.plan, run.label, run.jobDir, run.builderFamily)
 		var p string
-		p, e = x.publishBrief(ctx, plan, label, task, briefPath, jobDir, text)
-		if errors.Is(e, errBriefPublish) && x.delta && len(text) > inlineBriefLimit {
+		p, e = run.x.publishBrief(ctx, run.plan, run.label, run.task, run.briefPath, run.jobDir, text)
+		if errors.Is(e, errBriefPublish) && run.x.delta && len(text) > inlineBriefLimit {
 			// hk attachments can refuse every put (a monthly byte limit): the
 			// oversize brief is almost all inline delta, so the pass falls back
 			// to the round-1 brief — the reviewer reads `git diff base...head`
 			// in its checkout, a superset of the delta — published the same
 			// way. The row keeps the fallback countable.
-			_ = x.s.audit(x.repo.Name, auditReviewBriefFallback, map[string]any{
-				"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass,
-				"label": label, "round": x.round, "bytes": len(text),
+			_ = run.x.s.audit(run.x.repo.Name, auditReviewBriefFallback, map[string]any{
+				"pr": run.x.pr.Number, "head": run.x.pr.Head.SHA, "pass": run.plan.pass,
+				"label": run.label, "round": run.x.round, "bytes": len(text),
 				"error": fleetevent.Redact(integrations.Detail(e)),
 			}, false)
-			fallback := x.briefDelta(ctx, plan, label, jobDir, builderFamily, false, x.fallbackContext())
-			if p, e = x.publishBrief(ctx, plan, label, task, briefPath, jobDir, fallback); e != nil {
-				return skip("%v", e)
+			fallback := run.x.briefDelta(ctx, run.plan, run.label, run.jobDir, run.builderFamily, false, run.x.fallbackContext())
+			if p, e = run.x.publishBrief(ctx, run.plan, run.label, run.task, run.briefPath, run.jobDir, fallback); e != nil {
+				return endPass(skip("%v", e))
 			}
 		} else if e != nil {
-			return skip("%v", e)
+			return endPass(skip("%v", e))
 		}
-		briefPath = p
+		run.briefPath = p
 	}
 
+	return nil
+}
+
+// readResumed answers a resumed pass from its reviewer's record: it collects a
+// result, replaces a lost reviewer, or leaves spawn set to re-attach.
+func (run *passRun) readResumed(ctx context.Context) *passEnd {
 	// A resumed job that already finished answers through its record below,
 	// with no spawn. One still live is re-attached by replaying its spawn,
 	// until it has been live longer than the stale bound.
-	spawn := true
-	revisit := revisitOf(ctx)
-	async := revisit != nil
-	placed := true
-	var collected []byte
-	var remoteRecord *integrations.JobRecord
-	// lateLabel names the replaced reviewer whose late result completed this
-	// pass; lateCurrent is the replacement's own record, which the pass closes.
-	var lateLabel string
-	var lateCurrent *integrations.JobRecord
-	var lateRouting *reviewRouting
-	if resumed {
+	run.spawn = true
+	run.revisit = revisitOf(ctx)
+	run.async = run.revisit != nil
+	run.placed = true
+
+	if run.resumed {
 		// A done context decides nothing about the reviewer: an hk or node read
 		// it cut short is no unreadable hk and no missing result. The record
 		// stays, with no lost notice, wait, nudge or replacement, and the next
 		// run reads again. The same check follows each node read below.
 		if err := ctx.Err(); err != nil {
-			return out, fmt.Errorf("panewire reviewer %s: %w", label, err)
+			return endPass(run.out, fmt.Errorf("panewire reviewer %s: %w", run.label, err))
 		}
 		// The record is answered in this order, and the total budget comes after
 		// the first two: collect a completed job or an available result, give a
 		// finished pane without a result its grace before replacement, then
 		// count a record older than review.timeout since landing as lost.
-		timeout, err := config.Duration(s.Config.Review.Timeout)
+		timeout, err := config.Duration(run.s.Config.Review.Timeout)
 		if err != nil {
-			return out, err
+			return endPass(run.out, err)
 		}
-		overBudget := s.now().Sub(rj.budgetStart()) >= timeout
-		e := recErr
-		state := rec.State
+		overBudget := run.s.now().Sub(run.rj.budgetStart()) >= timeout
+		e := run.recErr
+		state := run.rec.State
 		// A reviewer this pass replaced for a lost result may finish validly
 		// while its replacement runs. Its result completes the pass; the
 		// replacement's own job is then closed as collected.
-		if e == nil && !terminalJob(state) && len(rj.Replaced) > 0 {
-			if b, late, old := x.lateReviewerResult(ctx, plan, rj); b != nil {
-				collected, remoteRecord, spawn = b, &late, false
-				current := rec
-				lateLabel, lateCurrent, lateRouting = old.Label, &current, old.Routing
-				if err := s.audit(x.repo.Name, auditReviewResultLateCollected, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "late_label": old.Label, "seconds_past_budget": int(s.now().Sub(old.BudgetStart.Add(timeout)).Seconds())}, false); err != nil {
-					return out, err
+		if e == nil && !terminalJob(state) && len(run.rj.Replaced) > 0 {
+			if b, late, old := run.x.lateReviewerResult(ctx, run.plan, run.rj); b != nil {
+				run.collected, run.remoteRecord, run.spawn = b, &late, false
+				current := run.rec
+				run.lateLabel, run.lateCurrent, run.lateRouting = old.Label, &current, old.Routing
+				if err := run.s.audit(run.x.repo.Name, auditReviewResultLateCollected, map[string]any{"pr": run.x.pr.Number, "head": run.x.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "late_label": old.Label, "seconds_past_budget": int(run.s.now().Sub(old.BudgetStart.Add(timeout)).Seconds())}, false); err != nil {
+					return endPass(run.out, err)
 				}
 			}
 		}
-		if e == nil && collected == nil && state != "completed" && state != "escalated" && state != "lost" {
-			finished, gone, running, err := x.reviewerFinished(ctx, rec, rj)
+		if e == nil && run.collected == nil && state != "completed" && state != "escalated" && state != "lost" {
+			finished, gone, running, err := run.x.reviewerFinished(ctx, run.rec, run.rj)
 			if err != nil {
-				return out, err
+				return endPass(run.out, err)
 			}
-			if clearFinishedSeenAt(&rj, running) {
-				if err := x.saveReviewerJob(rj); err != nil {
-					return out, err
+			if clearFinishedSeenAt(&run.rj, running) {
+				if err := run.x.saveReviewerJob(run.rj); err != nil {
+					return endPass(run.out, err)
 				}
 			}
 			// An escalated or lost job is held for the operator by the switch below,
@@ -847,690 +928,753 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 			if finished || (overBudget && state != "escalated" && state != "lost") {
 				// The hk record is read again, then the reviewer's host: no
 				// findings lane or job-dir file is read.
-				fresh, err := x.job(ctx, label)
+				fresh, err := run.x.job(ctx, run.label)
 				if err != nil {
-					return out, err
+					return endPass(run.out, err)
 				}
 				if fresh.State == "completed" || fresh.State == "escalated" || fresh.State == "lost" {
-					state, spawn = fresh.State, false
-				} else if b, retry, _ := x.remoteFindings(ctx, plan, fresh, label); b != nil {
-					collected, remoteRecord, spawn = b, &fresh, false
+					state, run.spawn = fresh.State, false
+				} else if b, retry, _ := run.x.remoteFindings(ctx, run.plan, fresh, run.label); b != nil {
+					run.collected, run.remoteRecord, run.spawn = b, &fresh, false
 				} else if err := ctx.Err(); err != nil {
-					return out, fmt.Errorf("panewire reviewer %s: %w", label, err)
-				} else if retry && s.now().Sub(rj.budgetStart())/2 < timeout {
+					return endPass(run.out, fmt.Errorf("panewire reviewer %s: %w", run.label, err))
+				} else if retry && run.s.now().Sub(run.rj.budgetStart())/2 < timeout {
 					// Give transient read errors one additional review budget to recover.
-					return out, errPassPending
+					return endPass(run.out, errPassPending)
 				} else {
-					cause := lostPaneFinished
-					switch {
-					case finished:
-					case fresh.Host == "":
-						cause = lostNeverPlaced
-					default:
-						cause = lostOverdue
-					}
-					firstFinished := finished && rj.FinishedSeenAt == nil
-					firstGone := finished && gone && rj.GoneSeenAt == nil
-					now := s.now()
-					if firstFinished {
-						rj.FinishedSeenAt = &now
-					}
-					if firstGone {
-						rj.GoneSeenAt = &now
-						if err := x.saveReviewerJob(rj); err != nil {
-							return out, err
-						}
-					}
-					var until, goneGraceUntil time.Time
-					if finished {
-						until = rj.FinishedSeenAt.Add(finishGrace)
-						if rj.GoneSeenAt != nil && rj.GoneSeenAt.After(*rj.FinishedSeenAt) {
-							until = rj.GoneSeenAt.Add(finishGrace)
-							goneGraceUntil = until
-							if firstGone {
-								if err := s.audit(x.repo.Name, auditReviewerFinishGrace, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until, "pane_gone": true}, false); err != nil {
-									return out, err
-								}
-							}
-						}
-					}
-					// A reviewer whose pane is idle or done may only have
-					// its output left to write. Give an already nudged
-					// reviewer its full wait even if its pane vanished.
-					if finished && (!gone || rj.NudgedAt != nil) {
-						if err := x.nudgeIdleReviewer(ctx, plan, rj, timeout, goneGraceUntil, revisit); err != nil {
-							return out, err
-						}
-					}
-					if finished && s.now().Before(until) {
-						if !firstGone {
-							if err := x.saveReviewerJob(rj); err != nil {
-								return out, err
-							}
-						}
-						if firstFinished {
-							if err := s.audit(x.repo.Name, auditReviewerFinishGrace, map[string]any{"pr": x.pr.Number, "head": x.pr.Head.SHA, "pass": plan.pass, "label": label, "until": until}, false); err != nil {
-								return out, err
-							}
-						}
-						if revisit != nil {
-							revisit(x.repo.Name, x.pr.Number, label, until.Add(revisitMargin))
-						}
-						return out, errPassPending
-					}
-					if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
-						return out, herr
-					}
-					return x.replaceLostReviewer(ctx, plan, rj, fresh, cause, leaseSHA)
+					return run.replaceUnanswered(ctx, timeout, finished, gone, fresh)
 				}
 			}
 		} else if errors.Is(e, integrations.ErrJobNotFound) && overBudget {
 			// No job record means no hub claim to release: the record goes and the
 			// pass is replaced once.
-			if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
-				return out, herr
+			if held, herr := run.x.holdIfRefused(ctx, run.plan, run.rj, run.leaseSHA); held {
+				return endPass(run.out, herr)
 			}
-			return x.replaceLostReviewer(ctx, plan, rj, integrations.JobRecord{}, "reviewer job record missing past the review deadline", leaseSHA)
+			return endPass(run.x.replaceLostReviewer(ctx, run.plan, run.rj, integrations.JobRecord{}, "reviewer job record missing past the review deadline", run.leaseSHA))
 		} else if hkReadFailed(e) {
 			// hk cannot answer for this job, which says nothing about the
 			// reviewer: its result may already sit on its host, which the
 			// spawn receipt names.
-			host := x.logJobReadError(rj, e)
+			host := run.x.logJobReadError(run.rj, e)
 			var b []byte
 			if host != "" {
-				b, _, _ = x.remoteFindings(ctx, plan, integrations.JobRecord{Host: host}, label)
+				b, _, _ = run.x.remoteFindings(ctx, run.plan, integrations.JobRecord{Host: host}, run.label)
 			}
 			switch {
 			case b != nil:
 				// The result stands in for the record, as a remote result does.
-				collected, remoteRecord, spawn = b, &integrations.JobRecord{Host: host}, false
+				run.collected, run.remoteRecord, run.spawn = b, &integrations.JobRecord{Host: host}, false
 			case ctx.Err() != nil:
-				return out, fmt.Errorf("panewire reviewer %s: %w", label, ctx.Err())
+				return endPass(run.out, fmt.Errorf("panewire reviewer %s: %w", run.label, ctx.Err()))
 			case overBudget:
-				if held, herr := x.holdIfRefused(ctx, plan, rj, leaseSHA); held {
-					return out, herr
+				if held, herr := run.x.holdIfRefused(ctx, run.plan, run.rj, run.leaseSHA); held {
+					return endPass(run.out, herr)
 				}
-				return x.replaceLostReviewer(ctx, plan, rj, integrations.JobRecord{}, "reviewer job unreadable in hk past the review deadline", leaseSHA)
-			case async:
-				return out, x.pending(revisit, rj, "unreadable in hk")
+				return endPass(run.x.replaceLostReviewer(ctx, run.plan, run.rj, integrations.JobRecord{}, "reviewer job unreadable in hk past the review deadline", run.leaseSHA))
+			case run.async:
+				return endPass(run.out, run.x.pending(run.revisit, run.rj, "unreadable in hk"))
 			}
 		}
 		switch {
 		case e == nil && (state == "completed" || state == "escalated" || state == "lost"):
-			spawn = false
+			run.spawn = false
 		case errors.Is(e, integrations.ErrJobNotFound):
-			state, placed = "without a job record", false
+			state, run.placed = "without a job record", false
 		case e != nil:
 			state = "unreadable in hk"
 		}
-		if spawn {
-			bound, e := s.reviewerStaleAfter()
+		if run.spawn {
+			bound, e := run.s.reviewerStaleAfter()
 			if e != nil {
-				return out, e
+				return endPass(run.out, e)
 			}
-			if s.now().Sub(rj.Recorded) > bound {
-				return out, x.reviewerStale(ctx, rj, state, bound)
+			if run.s.now().Sub(run.rj.Recorded) > bound {
+				return endPass(run.out, run.x.reviewerStale(ctx, run.rj, state, bound))
 			}
 		}
 	}
-	note := ""
-	var stdout []byte
-	if resumed && !spawn {
-		stdout = []byte(rj.Spawned)
+	return nil
+}
+
+// replaceUnanswered gives a finished reviewer its grace to write a result and
+// replaces one that has none.
+func (run *passRun) replaceUnanswered(ctx context.Context, timeout time.Duration, finished bool, gone bool, fresh integrations.JobRecord) *passEnd {
+	cause := lostPaneFinished
+	switch {
+	case finished:
+	case fresh.Host == "":
+		cause = lostNeverPlaced
+	default:
+		cause = lostOverdue
 	}
-	if spawn {
-		// A reviewer the hub knows runs on its own: its finish, or its timer,
-		// brings the PR back. Only a record with no job behind it replays the
-		// spawn, in case the daemon stopped before it ran.
-		//
-		// A placed record whose hk job names no pane has not landed: the hub can
-		// still refuse its request after accepting it (hk 5005), and then nothing
-		// brings the PR back. Its status is read like an unplaced record's. A
-		// landed record never reads the hub, and an unreadable hk record stays
-		// pending as before.
-		unlanded := placed && recErr == nil && !terminalJob(rec.State) && (rec.Host == "" || rec.PaneID == "")
-		if async && resumed && placed && !unlanded {
-			return out, x.pending(revisit, rj, "still running")
+	firstFinished := finished && run.rj.FinishedSeenAt == nil
+	firstGone := finished && gone && run.rj.GoneSeenAt == nil
+	now := run.s.now()
+	if firstFinished {
+		run.rj.FinishedSeenAt = &now
+	}
+	if firstGone {
+		run.rj.GoneSeenAt = &now
+		if err := run.x.saveReviewerJob(run.rj); err != nil {
+			return endPass(run.out, err)
 		}
-		if reason := hubMissing(); reason != "" {
-			return skip("%s", reason)
-		}
-		// A request the hub already ended is not replayed: a replay submits it
-		// again, which starts a fresh attempt re-refused on every evaluation
-		// (hk 5001). The hub operation the receipt names says whether it ended,
-		// and an ended one fails the pass here rather than spawning a
-		// replacement that no one counts.
-		if async && resumed && (!placed || unlanded) {
-			if code, why, status, ended := x.reviewerRequestEnded(ctx, rj); ended {
-				if kind, refused := secretRefusalKind(status); refused {
-					return out, x.holdSecretRefusal(ctx, plan, rj, kind, leaseSHA)
+	}
+	var until, goneGraceUntil time.Time
+	if finished {
+		until = run.rj.FinishedSeenAt.Add(finishGrace)
+		if run.rj.GoneSeenAt != nil && run.rj.GoneSeenAt.After(*run.rj.FinishedSeenAt) {
+			until = run.rj.GoneSeenAt.Add(finishGrace)
+			goneGraceUntil = until
+			if firstGone {
+				if err := run.s.audit(run.x.repo.Name, auditReviewerFinishGrace, map[string]any{"pr": run.x.pr.Number, "head": run.x.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "until": until, "pane_gone": true}, false); err != nil {
+					return endPass(run.out, err)
 				}
-				if e := x.failEndedRequest(ctx, plan, rj, code, why, leaseSHA); e != nil {
-					return out, e
-				}
-				return skip("reviewer job %s: %s; its replacement spawns on the next run", rj.Label, why)
-			}
-			if placed {
-				return out, x.pending(revisit, rj, "still running")
 			}
 		}
-		// The pane wait leaves time to validate and post the findings: a minute,
-		// or a quarter of what is left when that is shorter.
-		deadline, _ := ctx.Deadline()
-		left := time.Until(deadline)
-		wait := min(reviewerPassWait, left-min(postReserve, left/4))
-		// A fresh request expires with the pass budget: a request still parked
-		// after the pass has ended would land on no one (hk 5428).
-		expires := left
-		if resumed {
-			timeout, err := config.Duration(s.Config.Review.Timeout)
-			if err != nil {
-				return out, err
-			}
-			wait = min(wait, timeout-s.now().Sub(rj.budgetStart()))
+	}
+	// A reviewer whose pane is idle or done may only have
+	// its output left to write. Give an already nudged
+	// reviewer its full wait even if its pane vanished.
+	if finished && (!gone || run.rj.NudgedAt != nil) {
+		if err := run.x.nudgeIdleReviewer(ctx, run.plan, run.rj, timeout, goneGraceUntil, run.revisit); err != nil {
+			return endPass(run.out, err)
 		}
-		if wait < minReviewerWait {
-			if resumed {
-				return out, fmt.Errorf("%w: no time left to re-attach reviewer job %s", ErrReviewUnavailable, label)
+	}
+	if finished && run.s.now().Before(until) {
+		if !firstGone {
+			if err := run.x.saveReviewerJob(run.rj); err != nil {
+				return endPass(run.out, err)
 			}
-			return skip("no time left to wait for a reviewer pane")
 		}
-		var args []string
-		if resumed {
-			// A replay sends the recorded spawn again without the wait flags:
-			// --expires is part of the submission panewire fingerprints, so the
-			// recorded value stays.
-			args = withoutWaitFlags(rj.Args)
+		if firstFinished {
+			if err := run.s.audit(run.x.repo.Name, auditReviewerFinishGrace, map[string]any{"pr": run.x.pr.Number, "head": run.x.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "until": until}, false); err != nil {
+				return endPass(run.out, err)
+			}
+		}
+		if run.revisit != nil {
+			run.revisit(run.x.repo.Name, run.x.pr.Number, run.label, until.Add(revisitMargin))
+		}
+		return endPass(run.out, errPassPending)
+	}
+	if held, herr := run.x.holdIfRefused(ctx, run.plan, run.rj, run.leaseSHA); held {
+		return endPass(run.out, herr)
+	}
+	return endPass(run.x.replaceLostReviewer(ctx, run.plan, run.rj, fresh, cause, run.leaseSHA))
+}
+
+// awaitPlaced leaves a reviewer the hub already runs alone, and ends the pass
+// on a request the hub ended.
+func (run *passRun) awaitPlaced(ctx context.Context, skip func(format string, args ...any) (passOutcome, error), hubMissing func() string) *passEnd {
+	// A reviewer the hub knows runs on its own: its finish, or its timer,
+	// brings the PR back. Only a record with no job behind it replays the
+	// spawn, in case the daemon stopped before it ran.
+	//
+	// A placed record whose hk job names no pane has not landed: the hub can
+	// still refuse its request after accepting it (hk 5005), and then nothing
+	// brings the PR back. Its status is read like an unplaced record's. A
+	// landed record never reads the hub, and an unreadable hk record stays
+	// pending as before.
+	unlanded := run.placed && run.recErr == nil && !terminalJob(run.rec.State) && (run.rec.Host == "" || run.rec.PaneID == "")
+	if run.async && run.resumed && run.placed && !unlanded {
+		return endPass(run.out, run.x.pending(run.revisit, run.rj, "still running"))
+	}
+	if reason := hubMissing(); reason != "" {
+		return endPass(skip("%s", reason))
+	}
+	// A request the hub already ended is not replayed: a replay submits it
+	// again, which starts a fresh attempt re-refused on every evaluation
+	// (hk 5001). The hub operation the receipt names says whether it ended,
+	// and an ended one fails the pass here rather than spawning a
+	// replacement that no one counts.
+	if run.async && run.resumed && (!run.placed || unlanded) {
+		if code, why, status, ended := run.x.reviewerRequestEnded(ctx, run.rj); ended {
+			if kind, refused := secretRefusalKind(status); refused {
+				return endPass(run.out, run.x.holdSecretRefusal(ctx, run.plan, run.rj, kind, run.leaseSHA))
+			}
+			if e := run.x.failEndedRequest(ctx, run.plan, run.rj, code, why, run.leaseSHA); e != nil {
+				return endPass(run.out, e)
+			}
+			return endPass(skip("reviewer job %s: %s; its replacement spawns on the next run", run.rj.Label, why))
+		}
+		if run.placed {
+			return endPass(run.out, run.x.pending(run.revisit, run.rj, "still running"))
+		}
+	}
+	return nil
+}
+
+// budgetWait bounds how long this pass waits for its reviewer.
+func (run *passRun) budgetWait(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	// The pane wait leaves time to validate and post the findings: a minute,
+	// or a quarter of what is left when that is shorter.
+	deadline, _ := ctx.Deadline()
+	left := time.Until(deadline)
+	run.wait = min(reviewerPassWait, left-min(postReserve, left/4))
+	// A fresh request expires with the pass budget: a request still parked
+	// after the pass has ended would land on no one (hk 5428).
+	run.expires = left
+	if run.resumed {
+		timeout, err := config.Duration(run.s.Config.Review.Timeout)
+		if err != nil {
+			return endPass(run.out, err)
+		}
+		run.wait = min(run.wait, timeout-run.s.now().Sub(run.rj.budgetStart()))
+	}
+	if run.wait < minReviewerWait {
+		if run.resumed {
+			return endPass(run.out, fmt.Errorf("%w: no time left to re-attach reviewer job %s", ErrReviewUnavailable, run.label))
+		}
+		return endPass(skip("no time left to wait for a reviewer pane"))
+	}
+	return nil
+}
+
+// recordSpawn builds the spawn's arguments and records the job before it is
+// submitted.
+func (run *passRun) recordSpawn(ctx context.Context) *passEnd {
+	var e error
+
+	if run.resumed {
+		// A replay sends the recorded spawn again without the wait flags:
+		// --expires is part of the submission panewire fingerprints, so the
+		// recorded value stays.
+		run.args = withoutWaitFlags(run.rj.Args)
+	} else {
+		// The lost reviewers of this pass outlive the record they were replaced
+		// under: a fresh spawn after a refused or dead one still excludes their pools.
+		durable, loadErr := run.s.loadReplacedReviewers(run.x.repo.Name, run.pr.Number, run.plan.pass, run.pr.Head.SHA)
+		if loadErr != nil {
+			return endPass(run.out, loadErr)
+		}
+		run.plan.replaced = mergeReplaced(run.plan.replaced, durable)
+		run.args = []string{"spawn"}
+		if run.spec != nil {
+			run.args = append(run.args, run.spec.args()...)
 		} else {
-			// The lost reviewers of this pass outlive the record they were replaced
-			// under: a fresh spawn after a refused or dead one still excludes their pools.
-			durable, loadErr := s.loadReplacedReviewers(x.repo.Name, pr.Number, plan.pass, pr.Head.SHA)
-			if loadErr != nil {
-				return out, loadErr
-			}
-			plan.replaced = mergeReplaced(plan.replaced, durable)
-			args = []string{"spawn"}
-			if spec != nil {
-				args = append(args, spec.args()...)
-			} else {
-				args = append(args, "-c", checkout)
-			}
-			args = append(args, "-m", "auto", "-p", briefPath)
-			if cfg.Workspace != "" {
-				args = append(args, "-w", cfg.Workspace)
-			}
-			args = append(args, "-l", label, "--t", scale, "--task", task)
-			sendGrade := x.spawnGrade != "" && !gradeStronger(titleGrade, x.spawnGrade)
-			if sendGrade {
-				args = append(args, "--grade", x.spawnGrade)
-			}
-			if parent != "" {
-				args = append(args, "--builder-job", parent)
-			}
-			args = append(args, "--builder-family", panewireAuthorFamily(builderFamily), "--report", reportPath, "--host", cfg.Host, "--expires", reviewerExpires(expires))
-			if cfg.Owner != "" {
-				args = append(args, "--owner", cfg.Owner)
-			}
-			if supportsOwnerNotify(ctx, s.Runner, cfg.Command) {
-				args = append(args, "--owner-notify", "final")
-			}
-			if cfg.Host != "auto" {
-				args = append(args, "--override-reason", "mergewake review: configured review.panewire.host")
-			}
-			if len(cfg.ExcludeHosts) > 0 {
-				args = append(args, "--exclude-host", strings.Join(cfg.ExcludeHosts, ","))
-			}
-			// A replacement leaves out the quota pools its lost reviewers ran on,
-			// so placement does not pick the same pool again. A reviewer whose pool
-			// its record did not name excludes nothing, and the spawn audits it.
-			excludedPools, unknownPools := replacedPools(plan.replaced, pr.Head.SHA)
-			if len(excludedPools) > 0 {
-				args = append(args, "--exclude-pool", strings.Join(excludedPools, ","))
-			}
-			// The record names the job before it is spawned, so a wait that
-			// ends early leaves a job the next run can resume.
-			roleArgs, inRange := reviewerRoleArgs(plan.pass)
-			if !inRange {
-				// The flag is dropped, not the spawn: the pass still runs,
-				// held under the task's single reviewer reservation.
-				if auditErr := s.audit(x.repo.Name, auditReviewPassOutOfRange, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label}, false); auditErr != nil {
-					return out, auditErr
-				}
-			}
-			// The job audits the grade panewire routes this spawn at: the --grade
-			// sent, else the task title's grade, which panewire uses when no
-			// --grade is sent. The PR grade stays only when the title has none.
-			// The shared routing decision stays as the run made it.
-			routing := x.routing
-			if routing != nil {
-				decided := *routing
-				switch {
-				case sendGrade:
-					decided.GradeAsked = x.spawnGrade
-				case titleGrade != "":
-					decided.GradeAsked = titleGrade
-				}
-				routing = &decided
-			}
-			rj = reviewerJob{PR: pr.Number, Head: pr.Head.SHA, LeaseSHA: leaseSHA, Pass: plan.pass, Label: label, Checkout: checkout, Args: append(slices.Clone(args), roleArgs...), Recorded: s.now(), Replacements: plan.replacements, Supersedes: plan.supersedes, Replaced: plan.replaced, Routing: routing}
-			if e = x.saveReviewerJob(rj); e != nil {
-				return out, e
-			}
-			// The fresh record is written: a dead-label marker it answered is spent.
-			if e = s.dropDeadLabel(x.repo.Name, pr.Number, plan.pass); e != nil {
-				return out, e
-			}
-			if plan.supersedes != "" {
-				if e = s.audit(x.repo.Name, auditReviewerSpawnReplaced, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "old_label": plan.supersedes, "label": label}, false); e != nil {
-					return out, e
-				}
-			}
-			if len(plan.replaced) > 0 {
-				if e = s.audit(x.repo.Name, auditReviewReplacementPools, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": excludedPools, "unknown_pools": unknownPools}, false); e != nil {
-					return out, e
-				}
-			}
-			reviewerRecorded = true
-			args = rj.Args
+			run.args = append(run.args, "-c", run.checkout)
 		}
-		// A spawn only places the reviewer: an event-driven pass returns once it
-		// is placed, and a synchronous one waits for the reviewer below.
-		phases := daemon.PhasesOf(ctx)
-		var spawnTook time.Duration
-		defer func() { phases.Spawned(spawnTook) }()
-		launch := func(c context.Context, a []string) ([]byte, error) {
-			began := phases.Now()
-			defer func() { spawnTook += phases.Now().Sub(began) }()
-			return panewireSpawnCompat.launch(c, s.Runner, cfg.Command, a)
+		run.args = append(run.args, "-m", "auto", "-p", run.briefPath)
+		if run.cfg.Workspace != "" {
+			run.args = append(run.args, "-w", run.cfg.Workspace)
 		}
-		// place answers panewire's refusal of a checkout spec. The hub feature
-		// check runs before the request is submitted, so nothing was placed and
-		// no job exists: the pass makes the local checkout it always made,
-		// re-records the argv in the -c form and asks again. A refusal that names
-		// the hub's or the CLI's missing flag is remembered for reviewerSpecTTL;
-		// any other spec refusal is not, so a corrected spec is tried again.
-		// A sparse refusal retries the full spec through place itself, so a
-		// full-spec refusal still reaches the local checkout below.
-		var place func(c context.Context, a []string) ([]byte, error)
-		place = func(c context.Context, a []string) ([]byte, error) {
-			b, refusal := launch(c, a)
-			if refusal != nil && slices.Contains(a, "--owner-notify") && ownerNotifyRefused(refusal) {
-				legacy := withoutFlag(a, "--owner-notify")
-				rj.Args = withoutFlag(rj.Args, "--owner-notify")
-				if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-					return b, saveErr
-				}
-				note = "the hub does not support owner notification; the reviewer was placed without it"
-				return place(c, legacy)
+		run.args = append(run.args, "-l", run.label, "--t", run.scale, "--task", run.task)
+		sendGrade := run.x.spawnGrade != "" && !gradeStronger(run.titleGrade, run.x.spawnGrade)
+		if sendGrade {
+			run.args = append(run.args, "--grade", run.x.spawnGrade)
+		}
+		if run.parent != "" {
+			run.args = append(run.args, "--builder-job", run.parent)
+		}
+		run.args = append(run.args, "--builder-family", panewireAuthorFamily(run.builderFamily), "--report", run.reportPath, "--host", run.cfg.Host, "--expires", reviewerExpires(run.expires))
+		if run.cfg.Owner != "" {
+			run.args = append(run.args, "--owner", run.cfg.Owner)
+		}
+		if supportsOwnerNotify(ctx, run.s.Runner, run.cfg.Command) {
+			run.args = append(run.args, "--owner-notify", "final")
+		}
+		if run.cfg.Host != "auto" {
+			run.args = append(run.args, "--override-reason", "mergewake review: configured review.panewire.host")
+		}
+		if len(run.cfg.ExcludeHosts) > 0 {
+			run.args = append(run.args, "--exclude-host", strings.Join(run.cfg.ExcludeHosts, ","))
+		}
+		// A replacement leaves out the quota pools its lost reviewers ran on,
+		// so placement does not pick the same pool again. A reviewer whose pool
+		// its record did not name excludes nothing, and the spawn audits it.
+		excludedPools, unknownPools := replacedPools(run.plan.replaced, run.pr.Head.SHA)
+		if len(excludedPools) > 0 {
+			run.args = append(run.args, "--exclude-pool", strings.Join(excludedPools, ","))
+		}
+		// The record names the job before it is spawned, so a wait that
+		// ends early leaves a job the next run can resume.
+		roleArgs, inRange := reviewerRoleArgs(run.plan.pass)
+		if !inRange {
+			// The flag is dropped, not the spawn: the pass still runs,
+			// held under the task's single reviewer reservation.
+			if auditErr := run.s.audit(run.x.repo.Name, auditReviewPassOutOfRange, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label}, false); auditErr != nil {
+				return endPass(run.out, auditErr)
 			}
-			if refusal != nil && checkoutSparseRefused(refusal) {
-				if full, ok := sparseFallbackArgs(a); ok {
-					reason := fleetevent.Redact(integrations.Detail(refusal))
-					if hubLacksSparseCheckout(refusal) {
-						reviewerSparses.refused()
-					}
-					_ = s.audit(x.repo.Name, auditReviewerCheckoutSparseRefused, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": reason}, false)
-					rj.Args = full
-					if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-						return b, saveErr
-					}
-					note = "the hub carries no sparse checkout; the reviewer was placed from a full checkout"
-					return place(c, full)
-				}
+		}
+		// The job audits the grade panewire routes this spawn at: the --grade
+		// sent, else the task title's grade, which panewire uses when no
+		// --grade is sent. The PR grade stays only when the title has none.
+		// The shared routing decision stays as the run made it.
+		routing := run.x.routing
+		if routing != nil {
+			decided := *routing
+			switch {
+			case sendGrade:
+				decided.GradeAsked = run.x.spawnGrade
+			case run.titleGrade != "":
+				decided.GradeAsked = run.titleGrade
 			}
-			if refusal == nil || !checkoutSpecRefused(refusal) {
-				return b, refusal
+			routing = &decided
+		}
+		run.rj = reviewerJob{PR: run.pr.Number, Head: run.pr.Head.SHA, LeaseSHA: run.leaseSHA, Pass: run.plan.pass, Label: run.label, Checkout: run.checkout, Args: append(slices.Clone(run.args), roleArgs...), Recorded: run.s.now(), Replacements: run.plan.replacements, Supersedes: run.plan.supersedes, Replaced: run.plan.replaced, Routing: routing}
+		if e = run.x.saveReviewerJob(run.rj); e != nil {
+			return endPass(run.out, e)
+		}
+		// The fresh record is written: a dead-label marker it answered is spent.
+		if e = run.s.dropDeadLabel(run.x.repo.Name, run.pr.Number, run.plan.pass); e != nil {
+			return endPass(run.out, e)
+		}
+		if run.plan.supersedes != "" {
+			if e = run.s.audit(run.x.repo.Name, auditReviewerSpawnReplaced, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "old_label": run.plan.supersedes, "label": run.label}, false); e != nil {
+				return endPass(run.out, e)
 			}
-			reason := fleetevent.Redact(integrations.Detail(refusal))
-			if hubLacksCheckoutSpec(refusal) {
-				reviewerSpecs.refused()
+		}
+		if len(run.plan.replaced) > 0 {
+			if e = run.s.audit(run.x.repo.Name, auditReviewReplacementPools, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "excluded_pools": excludedPools, "unknown_pools": unknownPools}, false); e != nil {
+				return endPass(run.out, e)
 			}
-			_ = s.audit(x.repo.Name, auditReviewerCheckoutSpecRefused, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "reason": reason}, false)
-			legacy, ok := localArgs(a, filepath.Join(cfg.Checkouts, label))
-			if !ok {
-				return b, refusal
-			}
-			pc, cancel := reportContext(c)
-			checkout = filepath.Join(cfg.Checkouts, label)
-			prepErr := x.localReviewerCheckout(pc, checkout)
-			cancel()
-			if prepErr != nil {
-				checkout = ""
-				return b, &checkoutSpecFallbackFailed{spec: reason, err: prepErr}
-			}
-			rj.Args = legacy
-			rj.Checkout = checkout
-			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
+		}
+		run.reviewerRecorded = true
+		run.args = run.rj.Args
+	}
+	return nil
+}
+
+// preparePlacement sets up the calls that submit the request and note its
+// landing.
+func (run *passRun) preparePlacement(ctx context.Context) {
+	// A spawn only places the reviewer: an event-driven pass returns once it
+	// is placed, and a synchronous one waits for the reviewer below.
+	phases := daemon.PhasesOf(ctx)
+	var spawnTook time.Duration
+	run.onExit(func() { phases.Spawned(spawnTook) })
+	run.launch = func(c context.Context, a []string) ([]byte, error) {
+		began := phases.Now()
+		defer func() { spawnTook += phases.Now().Sub(began) }()
+		return panewireSpawnCompat.launch(c, run.s.Runner, run.cfg.Command, a)
+	}
+	// place answers panewire's refusal of a checkout spec. The hub feature
+	// check runs before the request is submitted, so nothing was placed and
+	// no job exists: the pass makes the local checkout it always made,
+	// re-records the argv in the -c form and asks again. A refusal that names
+	// the hub's or the CLI's missing flag is remembered for reviewerSpecTTL;
+	// any other spec refusal is not, so a corrected spec is tried again.
+	// A sparse refusal retries the full spec through place itself, so a
+	// full-spec refusal still reaches the local checkout below.
+	run.place = func(c context.Context, a []string) ([]byte, error) {
+		b, refusal := run.launch(c, a)
+		if refusal != nil && slices.Contains(a, "--owner-notify") && ownerNotifyRefused(refusal) {
+			legacy := withoutFlag(a, "--owner-notify")
+			run.rj.Args = withoutFlag(run.rj.Args, "--owner-notify")
+			if saveErr := run.x.saveReviewerJob(run.rj); saveErr != nil {
 				return b, saveErr
 			}
-			note = "the hub carries no checkout spec; the reviewer was placed from a local checkout"
-			return launch(c, legacy)
+			run.note = "the hub does not support owner notification; the reviewer was placed without it"
+			return run.place(c, legacy)
 		}
-		// The spawn is accepted once panewire placed the reviewer: its call
-		// returned, or its wait ended on a pane that runs on. That moment is when
-		// the reviewer landed, so Started starts its review budget. A resumed job
-		// was placed by an earlier evaluation: Started is set only when no landing
-		// was seen yet.
-		accepted := func() {
-			if rj.Started == nil {
-				landed := s.now()
-				rj.Started = &landed
-			}
-			if !resumed {
-				headLatencyOf(ctx).spawnAccepted(plan.pass, phases.Now())
-				// A synchronous pass has seen its request land, and a receipt that
-				// names a pane and its host proves the placement too. An
-				// asynchronous spawn's call returns as soon as the hub accepted
-				// the request, which the hub can still refuse (hk 5005): that landing is
-				// seen on the resumed run, from the reviewer's hk record.
-				if _, placed := spawnPlacement(string(stdout)); placed || !async {
-					attemptOf(ctx).reviewerPlaced()
-					rj.Placed = true
+		if refusal != nil && checkoutSparseRefused(refusal) {
+			if full, ok := sparseFallbackArgs(a); ok {
+				reason := fleetevent.Redact(integrations.Detail(refusal))
+				if hubLacksSparseCheckout(refusal) {
+					reviewerSparses.refused()
 				}
-			}
-		}
-		// A synchronous pass waits for its reviewer no longer than this budget.
-		waitEnd := time.Now().Add(wait)
-		// A fresh spawn reserves the head's retry right before it is submitted,
-		// after every preparation write, so no failure above leaves it reserved.
-		// The reservation covers every request this pass submits (the placement,
-		// its pool fallback and a worker-seat launch) and is settled once the last
-		// of them has returned: spent if the hub accepted any of those requests.
-		reserved := false
-		if !resumed {
-			if reserved, e = s.reserveSecretRetry(ctx, x.repo, pr); e != nil {
-				// The record saved above names a spawn that was never submitted: it goes.
-				if dropErr := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); dropErr != nil {
-					return out, dropErr
+				_ = run.s.audit(run.x.repo.Name, auditReviewerCheckoutSparseRefused, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "reason": reason}, false)
+				run.rj.Args = full
+				if saveErr := run.x.saveReviewerJob(run.rj); saveErr != nil {
+					return b, saveErr
 				}
-				x.releaseLease(ctx, plan, leaseSHA, "review-blocked-secret-like", "")
-				return out, e
+				run.note = "the hub carries no sparse checkout; the reviewer was placed from a full checkout"
+				return run.place(c, full)
 			}
 		}
-		retryAccepted := false
-		settleRetry := func() error {
-			if !reserved {
-				return nil
-			}
-			reserved = false
-			return s.settleSecretRetry(x.repo, pr, retryAccepted)
+		if refusal == nil || !checkoutSpecRefused(refusal) {
+			return b, refusal
 		}
-		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
-		stdout, e = place(runCtx, args)
-		retryAccepted = retryAccepted || spawnRequestID.Match(stdout)
-		tracing.Finish(runSpan)
-		// The pool exclusion of a replacement can leave panewire no candidate at
-		// all. The pass must not wait on that forever, so the spawn is placed
-		// once more without the exclusion, on a fresh or a resumed replay alike:
-		// exit 80 and 81 refuse before any pane exists, so no request is
-		// duplicated. The record is rewritten to what is now sent, so later
-		// replays do not repeat the refused argv.
-		if e != nil && ctx.Err() == nil && slices.Contains(rj.Args, "--exclude-pool") && noCandidateRefusal(stdout, e) {
-			if auditErr := s.audit(x.repo.Name, auditReviewReplacementPoolFallback, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "excluded_pools": argAfter(rj.Args, "--exclude-pool"), "exit": exitStatus(e), "reason": fleetevent.Redact(integrations.Detail(e))}, false); auditErr != nil {
-				return out, errors.Join(auditErr, settleRetry())
-			}
-			// A resumed replay retries with the wait it was given now; its record
-			// keeps the recorded wait, as every replay does.
-			retry := withoutFlag(rj.Args, "--exclude-pool")
-			if resumed {
-				retry = withoutFlag(args, "--exclude-pool")
-			}
-			rj.Args = withoutFlag(rj.Args, "--exclude-pool")
-			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-				return out, errors.Join(saveErr, settleRetry())
-			}
-			note = "no placement candidate was left outside the lost reviewers' pools; placed without the pool exclusion"
-			runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
-			stdout, e = place(runCtx, retry)
-			retryAccepted = retryAccepted || spawnRequestID.Match(stdout)
-			tracing.Finish(runSpan)
+		reason := fleetevent.Redact(integrations.Detail(refusal))
+		if hubLacksCheckoutSpec(refusal) {
+			reviewerSpecs.refused()
 		}
-		// A give-up's replacement that finds no placement candidate at all,
-		// with the stopped pool left out or after the one retry without it,
-		// does not drop the review: the pass waits for the pool's reset as a
-		// quota stop always did (hk 6023).
-		if e != nil && ctx.Err() == nil && plan.givenUp != nil && noCandidateRefusal(stdout, e) {
-			return out, errors.Join(settleRetry(), x.giveUpWait(ctx, plan, rj, plan.givenUp, leaseSHA))
+		_ = run.s.audit(run.x.repo.Name, auditReviewerCheckoutSpecRefused, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "reason": reason}, false)
+		legacy, ok := localArgs(a, filepath.Join(run.cfg.Checkouts, run.label))
+		if !ok {
+			return b, refusal
 		}
-		// The give-up's replacement spawn is decided here, placed or refused and
-		// handled. It governs no later spawn of this pass, which may follow it
-		// through a replacement of its own (hk 6027).
-		plan.givenUp = nil
-		if e != nil && !resumed && exitStatus(e) == panewireRefused && ctx.Err() == nil {
-			note = "panewire admitted no reviewer outside the author family; ran as a worker seat"
-			rj.Args = workerSeatArgs(rj.Args)
-			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-				return out, errors.Join(saveErr, settleRetry())
-			}
-			runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
-			stdout, e = launch(runCtx, rj.Args)
-			retryAccepted = retryAccepted || spawnRequestID.Match(stdout)
-			tracing.Finish(runSpan)
+		pc, cancel := reportContext(c)
+		run.checkout = filepath.Join(run.cfg.Checkouts, run.label)
+		prepErr := run.x.localReviewerCheckout(pc, run.checkout)
+		cancel()
+		if prepErr != nil {
+			run.checkout = ""
+			return b, &checkoutSpecFallbackFailed{spec: reason, err: prepErr}
 		}
-		// Every request of this pass is submitted: the retry is settled now, so
-		// the wait for the reviewer below holds no reservation.
-		if settleErr := settleRetry(); settleErr != nil {
-			return out, settleErr
+		run.rj.Args = legacy
+		run.rj.Checkout = run.checkout
+		if saveErr := run.x.saveReviewerJob(run.rj); saveErr != nil {
+			return b, saveErr
 		}
-		var waited syncWait
-		if e == nil && !async {
-			waited, e = x.awaitSyncReviewer(ctx, plan, label, stdout, waitEnd)
-			stdout = waited.receipt
-			if waited.result != nil {
-				collected, remoteRecord = waited.result, &waited.rec
-			}
+		run.note = "the hub carries no checkout spec; the reviewer was placed from a local checkout"
+		return run.launch(c, legacy)
+	}
+	// The spawn is accepted once panewire placed the reviewer: its call
+	// returned, or its wait ended on a pane that runs on. That moment is when
+	// the reviewer landed, so Started starts its review budget. A resumed job
+	// was placed by an earlier evaluation: Started is set only when no landing
+	// was seen yet.
+	run.accepted = func() {
+		if run.rj.Started == nil {
+			landed := run.s.now()
+			run.rj.Started = &landed
 		}
-		if e != nil {
-			code := exitStatus(e)
-			// A refused spec whose fallback checkout could not be made placed
-			// nothing, whatever exit code git returned for the checkout.
-			unplaced := checkoutFallbackFailed(e)
-			var commandErr *integrations.CommandError
-			stderr := ""
-			if errors.As(e, &commandErr) {
-				stderr = commandErr.Stderr
+		if !run.resumed {
+			headLatencyOf(ctx).spawnAccepted(run.plan.pass, phases.Now())
+			// A synchronous pass has seen its request land, and a receipt that
+			// names a pane and its host proves the placement too. An
+			// asynchronous spawn's call returns as soon as the hub accepted
+			// the request, which the hub can still refuse (hk 5005): that landing is
+			// seen on the resumed run, from the reviewer's hk record.
+			if _, placed := spawnPlacement(string(run.stdout)); placed || !run.async {
+				attemptOf(ctx).reviewerPlaced()
+				run.rj.Placed = true
 			}
-			if code == 81 && (strings.Contains(string(stdout), "secret_like_content") || strings.Contains(stderr, "secret_like_content")) {
-				if !resumed && ctx.Err() == nil {
-					x.releaseLease(ctx, plan, leaseSHA, "secret-like-brief", "")
-				}
-				if dropErr := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); dropErr != nil {
-					return out, dropErr
-				}
-				keepCheckout = false
-				return out, errSecretLikeBrief
-			}
-			// A replayed request the hub never started, which panewire ended with a
-			// terminal exit, is dead: its record goes and a fresh reviewer replaces it.
-			if resumed && errors.Is(recErr, integrations.ErrJobNotFound) && deadSpawn(code) && ctx.Err() == nil {
-				return x.replaceDeadSpawn(ctx, plan, rj, code, integrations.Detail(e), leaseSHA)
-			}
-			// A fresh spawn that ended before any pane exists left nothing to
-			// wait for: the pass lease is expired, so the next run starts the
-			// pass at once instead of waiting out the lease. An exit that may
-			// follow a placed pane keeps the lease.
-			if reason, never := spawnNeverPlaced(code); never && !resumed && ctx.Err() == nil {
-				x.releaseLease(ctx, plan, leaseSHA, reason, "")
-			} else if unplaced && !resumed && ctx.Err() == nil {
-				x.releaseLease(ctx, plan, leaseSHA, "spawn-local-checkout-failed", "")
-			}
-			// A refused fresh spawn created no job, and neither did a refused
-			// spec whose fallback checkout failed: their record goes. So does a
-			// fresh spawn the hub ended on quota escalation (87), which no job
-			// will run.
-			if !resumed && (spawnEndsRequest(code) || unplaced) {
-				if dropErr := s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass); dropErr != nil {
-					return out, errors.Join(e, dropErr)
-				}
-			}
-			// Every exit but the ones that end the request before any pane
-			// exists may leave a pane running in this checkout: a spawn that
-			// failed after placing one is such an exit. Keep the checkout and name it in a
-			// receipt for a later cleanup, naming the node's worktree when the
-			// spawn held no local checkout. A refused spawn and a quota
-			// escalation started no pane, and a refused spec whose fallback
-			// checkout failed created nothing, so nothing is kept for either.
-			if (!spawnEndsRequest(code) || resumed) && !unplaced {
-				keepCheckout = true
-				x.keepUnfinishedCheckout(reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass}, "spawn ended before a pane result; the checkout may still run a pane")
-			}
-			if ctx.Err() != nil {
-				res, skipErr := skip("panewire reviewer deadline")
-				res.skips[len(res.skips)-1].withCause(e)
-				// A wait that the context ended is that same error: it is not joined twice.
-				cause := e
-				if !errors.Is(e, ctx.Err()) {
-					cause = errors.Join(e, ctx.Err())
-				}
-				return res, errors.Join(fmt.Errorf("panewire reviewer %s: %w", label, cause), skipErr)
-			}
-			if unplaced {
-				res, skipErr := skip("panewire reviewer local checkout failed: %v", integrations.Detail(e))
-				res.skips[len(res.skips)-1].withCause(e)
-				return res, skipErr
-			}
-			res, skipErr := skip("panewire spawn exit %d: %v", code, integrations.Detail(e))
-			res.skips[len(res.skips)-1].withCause(e)
-			return res, skipErr
-		}
-		// A synchronous wait that ran out before the request landed leaves the
-		// record and the checkout for the next run: the hub may still place it.
-		if !async && !waited.landed {
-			keepCheckout = true
-			x.keepUnfinishedCheckout(reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass}, "the reviewer request had not landed when the wait ended; the checkout may still run a pane")
-			return out, fmt.Errorf("%w: panewire reviewer %s: the request had not landed when the wait ended; the next run resumes it", errPassPending, label)
-		}
-		accepted()
-		// A receipt that names a pane for this head is the confirmed placement
-		// that lifts its hold; a queued request is not.
-		if _, onPane := spawnPlacement(string(stdout)); onPane && !resumed {
-			if e = s.clearSecretHold(x.repo.Name, pr.Number, pr.Head.SHA); e != nil {
-				return out, e
-			}
-		}
-		if async {
-			// The reviewer is placed and runs on. Its record keeps the spawn's
-			// receipt for the pass that collects it; the pane and its checkout
-			// are that pass's to close.
-			rj.Spawned = string(stdout[:min(len(stdout), spawnedKeep)])
-			if e = x.saveReviewerJob(rj); e != nil {
-				return out, e
-			}
-			if placement, ok := spawnPlacement(string(stdout)); ok {
-				x.auditReviewerSpawn(plan, rj.Label, placement.Host, checkoutModeOf(string(stdout)))
-			}
-			keepCheckout = true
-			if !resumed {
-				x.note("started", rj)
-			}
-			return out, x.pending(revisit, rj, "placed and running")
-		}
-		// A wait that ran out before the reviewer job finished leaves it pending:
-		// it may still run, so the record stays and the next run resumes it rather
-		// than spawning another reviewer.
-		if !waited.finished {
-			keepCheckout = true
-			x.keepUnfinishedCheckout(reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass}, "the wait ended before the reviewer job finished; the checkout may still run a pane")
-			// The record keeps the receipt that names the reviewer's host, so a
-			// resumed run that cannot read hk still knows where to look.
-			rj.Spawned = string(stdout[:min(len(stdout), spawnedKeep)])
-			if saveErr := x.saveReviewerJob(rj); saveErr != nil {
-				return out, saveErr
-			}
-			if placement, ok := spawnPlacement(string(stdout)); ok {
-				x.auditReviewerSpawn(plan, rj.Label, placement.Host, checkoutModeOf(string(stdout)))
-			}
-			return out, fmt.Errorf("%w: panewire reviewer %s: the wait ended before the job finished; the next run resumes it", errPassPending, label)
 		}
 	}
+}
+
+// submit places the reviewer, with one retry per refusal that names a way
+// around it.
+func (run *passRun) submit(ctx context.Context) *passEnd {
+	var e error
+	// A synchronous pass waits for its reviewer no longer than this budget.
+	run.waitEnd = time.Now().Add(run.wait)
+	// A fresh spawn reserves the head's retry right before it is submitted,
+	// after every preparation write, so no failure above leaves it reserved.
+	// The reservation covers every request this pass submits (the placement,
+	// its pool fallback and a worker-seat launch) and is settled once the last
+	// of them has returned: spent if the hub accepted any of those requests.
+	reserved := false
+	if !run.resumed {
+		if reserved, e = run.s.reserveSecretRetry(ctx, run.x.repo, run.pr); e != nil {
+			// The record saved above names a spawn that was never submitted: it goes.
+			if dropErr := run.s.dropReviewerJob(run.x.repo.Name, run.pr.Number, run.plan.pass); dropErr != nil {
+				return endPass(run.out, dropErr)
+			}
+			run.x.releaseLease(ctx, run.plan, run.leaseSHA, "review-blocked-secret-like", "")
+			return endPass(run.out, e)
+		}
+	}
+	retryAccepted := false
+	settleRetry := func() error {
+		if !reserved {
+			return nil
+		}
+		reserved = false
+		return run.s.settleSecretRetry(run.x.repo, run.pr, retryAccepted)
+	}
+
+	runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
+	run.stdout, run.spawnErr = run.place(runCtx, run.args)
+	retryAccepted = retryAccepted || spawnRequestID.Match(run.stdout)
+	tracing.Finish(runSpan)
+	// The pool exclusion of a replacement can leave panewire no candidate at
+	// all. The pass must not wait on that forever, so the spawn is placed
+	// once more without the exclusion, on a fresh or a resumed replay alike:
+	// exit 80 and 81 refuse before any pane exists, so no request is
+	// duplicated. The record is rewritten to what is now sent, so later
+	// replays do not repeat the refused argv.
+	if run.spawnErr != nil && ctx.Err() == nil && slices.Contains(run.rj.Args, "--exclude-pool") && noCandidateRefusal(run.stdout, run.spawnErr) {
+		if auditErr := run.s.audit(run.x.repo.Name, auditReviewReplacementPoolFallback, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "excluded_pools": argAfter(run.rj.Args, "--exclude-pool"), "exit": exitStatus(run.spawnErr), "reason": fleetevent.Redact(integrations.Detail(run.spawnErr))}, false); auditErr != nil {
+			return endPass(run.out, errors.Join(auditErr, settleRetry()))
+		}
+		// A resumed replay retries with the wait it was given now; its record
+		// keeps the recorded wait, as every replay does.
+		retry := withoutFlag(run.rj.Args, "--exclude-pool")
+		if run.resumed {
+			retry = withoutFlag(run.args, "--exclude-pool")
+		}
+		run.rj.Args = withoutFlag(run.rj.Args, "--exclude-pool")
+		if saveErr := run.x.saveReviewerJob(run.rj); saveErr != nil {
+			return endPass(run.out, errors.Join(saveErr, settleRetry()))
+		}
+		run.note = "no placement candidate was left outside the lost reviewers' pools; placed without the pool exclusion"
+		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
+		run.stdout, run.spawnErr = run.place(runCtx, retry)
+		retryAccepted = retryAccepted || spawnRequestID.Match(run.stdout)
+		tracing.Finish(runSpan)
+	}
+	// A give-up's replacement that finds no placement candidate at all,
+	// with the stopped pool left out or after the one retry without it,
+	// does not drop the review: the pass waits for the pool's reset as a
+	// quota stop always did (hk 6023).
+	if run.spawnErr != nil && ctx.Err() == nil && run.plan.givenUp != nil && noCandidateRefusal(run.stdout, run.spawnErr) {
+		return endPass(run.out, errors.Join(settleRetry(), run.x.giveUpWait(ctx, run.plan, run.rj, run.plan.givenUp, run.leaseSHA)))
+	}
+	// The give-up's replacement spawn is decided here, placed or refused and
+	// handled. It governs no later spawn of this pass, which may follow it
+	// through a replacement of its own (hk 6027).
+	run.plan.givenUp = nil
+	if run.spawnErr != nil && !run.resumed && exitStatus(run.spawnErr) == panewireRefused && ctx.Err() == nil {
+		run.note = "panewire admitted no reviewer outside the author family; ran as a worker seat"
+		run.rj.Args = workerSeatArgs(run.rj.Args)
+		if saveErr := run.x.saveReviewerJob(run.rj); saveErr != nil {
+			return endPass(run.out, errors.Join(saveErr, settleRetry()))
+		}
+		runCtx, runSpan := tracing.Span(ctx, "mergewake.spawn_wait")
+		run.stdout, run.spawnErr = run.launch(runCtx, run.rj.Args)
+		retryAccepted = retryAccepted || spawnRequestID.Match(run.stdout)
+		tracing.Finish(runSpan)
+	}
+	// Every request of this pass is submitted: the retry is settled now, so
+	// the wait for the reviewer below holds no reservation.
+	if settleErr := settleRetry(); settleErr != nil {
+		return endPass(run.out, settleErr)
+	}
+	return nil
+}
+
+// awaitResult waits for a synchronous pass's reviewer and settles a failed
+// spawn.
+func (run *passRun) awaitResult(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+
+	if run.spawnErr == nil && !run.async {
+		run.waited, run.spawnErr = run.x.awaitSyncReviewer(ctx, run.plan, run.label, run.stdout, run.waitEnd)
+		run.stdout = run.waited.receipt
+		if run.waited.result != nil {
+			run.collected, run.remoteRecord = run.waited.result, &run.waited.rec
+		}
+	}
+	if run.spawnErr != nil {
+		return run.spawnFailed(ctx, skip)
+	}
+	return nil
+}
+
+// spawnFailed settles a spawn that failed: what it may have left running is
+// kept, and what it never placed is released.
+func (run *passRun) spawnFailed(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	code := exitStatus(run.spawnErr)
+	// A refused spec whose fallback checkout could not be made placed
+	// nothing, whatever exit code git returned for the checkout.
+	unplaced := checkoutFallbackFailed(run.spawnErr)
+	var commandErr *integrations.CommandError
+	stderr := ""
+	if errors.As(run.spawnErr, &commandErr) {
+		stderr = commandErr.Stderr
+	}
+	if code == 81 && (strings.Contains(string(run.stdout), "secret_like_content") || strings.Contains(stderr, "secret_like_content")) {
+		if !run.resumed && ctx.Err() == nil {
+			run.x.releaseLease(ctx, run.plan, run.leaseSHA, "secret-like-brief", "")
+		}
+		if dropErr := run.s.dropReviewerJob(run.x.repo.Name, run.pr.Number, run.plan.pass); dropErr != nil {
+			return endPass(run.out, dropErr)
+		}
+		run.keepCheckout = false
+		return endPass(run.out, errSecretLikeBrief)
+	}
+	// A replayed request the hub never started, which panewire ended with a
+	// terminal exit, is dead: its record goes and a fresh reviewer replaces it.
+	if run.resumed && errors.Is(run.recErr, integrations.ErrJobNotFound) && deadSpawn(code) && ctx.Err() == nil {
+		return endPass(run.x.replaceDeadSpawn(ctx, run.plan, run.rj, code, integrations.Detail(run.spawnErr), run.leaseSHA))
+	}
+	// A fresh spawn that ended before any pane exists left nothing to
+	// wait for: the pass lease is expired, so the next run starts the
+	// pass at once instead of waiting out the lease. An exit that may
+	// follow a placed pane keeps the lease.
+	if reason, never := spawnNeverPlaced(code); never && !run.resumed && ctx.Err() == nil {
+		run.x.releaseLease(ctx, run.plan, run.leaseSHA, reason, "")
+	} else if unplaced && !run.resumed && ctx.Err() == nil {
+		run.x.releaseLease(ctx, run.plan, run.leaseSHA, "spawn-local-checkout-failed", "")
+	}
+	// A refused fresh spawn created no job, and neither did a refused
+	// spec whose fallback checkout failed: their record goes. So does a
+	// fresh spawn the hub ended on quota escalation (87), which no job
+	// will run.
+	if !run.resumed && (spawnEndsRequest(code) || unplaced) {
+		if dropErr := run.s.dropReviewerJob(run.x.repo.Name, run.pr.Number, run.plan.pass); dropErr != nil {
+			return endPass(run.out, errors.Join(run.spawnErr, dropErr))
+		}
+	}
+	// Every exit but the ones that end the request before any pane
+	// exists may leave a pane running in this checkout: a spawn that
+	// failed after placing one is such an exit. Keep the checkout and name it in a
+	// receipt for a later cleanup, naming the node's worktree when the
+	// spawn held no local checkout. A refused spawn and a quota
+	// escalation started no pane, and a refused spec whose fallback
+	// checkout failed created nothing, so nothing is kept for either.
+	if (!spawnEndsRequest(code) || run.resumed) && !unplaced {
+		run.keepCheckout = true
+		run.x.keepUnfinishedCheckout(reviewerPane{label: run.label, checkout: run.checkout, head: run.pr.Head.SHA, pass: run.plan.pass}, "spawn ended before a pane result; the checkout may still run a pane")
+	}
+	if ctx.Err() != nil {
+		res, skipErr := skip("panewire reviewer deadline")
+		res.skips[len(res.skips)-1].withCause(run.spawnErr)
+		// A wait that the context ended is that same error: it is not joined twice.
+		cause := run.spawnErr
+		if !errors.Is(run.spawnErr, ctx.Err()) {
+			cause = errors.Join(run.spawnErr, ctx.Err())
+		}
+		return endPass(res, errors.Join(fmt.Errorf("panewire reviewer %s: %w", run.label, cause), skipErr))
+	}
+	if unplaced {
+		res, skipErr := skip("panewire reviewer local checkout failed: %v", integrations.Detail(run.spawnErr))
+		res.skips[len(res.skips)-1].withCause(run.spawnErr)
+		return endPass(res, skipErr)
+	}
+	res, skipErr := skip("panewire spawn exit %d: %v", code, integrations.Detail(run.spawnErr))
+	res.skips[len(res.skips)-1].withCause(run.spawnErr)
+	return endPass(res, skipErr)
+}
+
+// afterSpawn records an accepted spawn. Only a synchronous pass whose reviewer
+// finished goes on to collect.
+func (run *passRun) afterSpawn() *passEnd {
+	var e error
+	// A synchronous wait that ran out before the request landed leaves the
+	// record and the checkout for the next run: the hub may still place it.
+	if !run.async && !run.waited.landed {
+		run.keepCheckout = true
+		run.x.keepUnfinishedCheckout(reviewerPane{label: run.label, checkout: run.checkout, head: run.pr.Head.SHA, pass: run.plan.pass}, "the reviewer request had not landed when the wait ended; the checkout may still run a pane")
+		return endPass(run.out, fmt.Errorf("%w: panewire reviewer %s: the request had not landed when the wait ended; the next run resumes it", errPassPending, run.label))
+	}
+	run.accepted()
+	// A receipt that names a pane for this head is the confirmed placement
+	// that lifts its hold; a queued request is not.
+	if _, onPane := spawnPlacement(string(run.stdout)); onPane && !run.resumed {
+		if e = run.s.clearSecretHold(run.x.repo.Name, run.pr.Number, run.pr.Head.SHA); e != nil {
+			return endPass(run.out, e)
+		}
+	}
+	if run.async {
+		// The reviewer is placed and runs on. Its record keeps the spawn's
+		// receipt for the pass that collects it; the pane and its checkout
+		// are that pass's to close.
+		run.rj.Spawned = string(run.stdout[:min(len(run.stdout), spawnedKeep)])
+		if e = run.x.saveReviewerJob(run.rj); e != nil {
+			return endPass(run.out, e)
+		}
+		if placement, ok := spawnPlacement(string(run.stdout)); ok {
+			run.x.auditReviewerSpawn(run.plan, run.rj.Label, placement.Host, checkoutModeOf(string(run.stdout)))
+		}
+		run.keepCheckout = true
+		if !run.resumed {
+			run.x.note("started", run.rj)
+		}
+		return endPass(run.out, run.x.pending(run.revisit, run.rj, "placed and running"))
+	}
+	// A wait that ran out before the reviewer job finished leaves it pending:
+	// it may still run, so the record stays and the next run resumes it rather
+	// than spawning another reviewer.
+	if !run.waited.finished {
+		run.keepCheckout = true
+		run.x.keepUnfinishedCheckout(reviewerPane{label: run.label, checkout: run.checkout, head: run.pr.Head.SHA, pass: run.plan.pass}, "the wait ended before the reviewer job finished; the checkout may still run a pane")
+		// The record keeps the receipt that names the reviewer's host, so a
+		// resumed run that cannot read hk still knows where to look.
+		run.rj.Spawned = string(run.stdout[:min(len(run.stdout), spawnedKeep)])
+		if saveErr := run.x.saveReviewerJob(run.rj); saveErr != nil {
+			return endPass(run.out, saveErr)
+		}
+		if placement, ok := spawnPlacement(string(run.stdout)); ok {
+			run.x.auditReviewerSpawn(run.plan, run.rj.Label, placement.Host, checkoutModeOf(string(run.stdout)))
+		}
+		return endPass(run.out, fmt.Errorf("%w: panewire reviewer %s: the wait ended before the job finished; the next run resumes it", errPassPending, run.label))
+	}
+	return nil
+}
+
+// collect reads the finished reviewer's result and arranges the release of its
+// pane, checkout and record.
+func (run *passRun) collect(ctx context.Context) *passEnd {
+	var e error
 	// The reviewer's record is finished, or a resumed job had already finished.
 	// Every outcome from here is terminal for this pass, and the checkout is
 	// released once the pane is gone. A wait that ran out returned above and
 	// never reaches this defer, because the pane may still be working. A
 	// resumed job read without a spawn has no confirmed placement, so its pane
 	// and checkout stay with a pending-cleanup receipt.
-	keepCheckout = false
-	placement, confirmed := spawnPlacement(string(stdout))
+	run.keepCheckout = false
+	var confirmed bool
+	run.placement, confirmed = spawnPlacement(string(run.stdout))
 	if confirmed {
-		x.auditReviewerSpawn(plan, label, placement.Host, checkoutModeOf(string(stdout)))
+		run.x.auditReviewerSpawn(run.plan, run.label, run.placement.Host, checkoutModeOf(string(run.stdout)))
 	}
-	pane := reviewerPane{label: label, checkout: checkout, head: pr.Head.SHA, pass: plan.pass, placement: placement, confirmed: confirmed, keepLocalCheckout: &keepCheckout}
-	cleanupPane := true
-	defer func() {
-		if cleanupPane {
-			x.closeReviewerPane(ctx, pane)
+	run.pane = reviewerPane{label: run.label, checkout: run.checkout, head: run.pr.Head.SHA, pass: run.plan.pass, placement: run.placement, confirmed: confirmed, keepLocalCheckout: &run.keepCheckout}
+	run.cleanupPane = true
+	run.onExit(func() {
+		if run.cleanupPane {
+			run.x.closeReviewerPane(ctx, run.pane)
 		}
-	}()
+	})
 	// The record goes with every terminal outcome. It stays for findings
 	// returned to Review, which removes it once they are posted, and for a
 	// read the deadline cut short, which the next run repeats.
-	keepJob := false
-	defer func() {
-		if !keepJob {
-			_ = s.dropReviewerJob(x.repo.Name, pr.Number, plan.pass)
+	run.keepJob = false
+	run.onExit(func() {
+		if !run.keepJob {
+			_ = run.s.dropReviewerJob(run.x.repo.Name, run.pr.Number, run.plan.pass)
 		}
-	}()
+	})
 	collectCtx, collectSpan := tracing.Span(ctx, "mergewake.collect")
-	defer tracing.Finish(collectSpan)
-	var res jobOutcome
-	if remoteRecord != nil {
-		res = jobOutcome{rec: *remoteRecord, result: collected, reason: "remote result", lateLabel: lateLabel, current: lateCurrent}
+	run.collectCtx = collectCtx
+	run.onExit(func() { tracing.Finish(collectSpan) })
+
+	if run.remoteRecord != nil {
+		run.res = jobOutcome{rec: *run.remoteRecord, result: run.collected, reason: "remote result", lateLabel: run.lateLabel, current: run.lateCurrent}
 	} else {
-		res, e = x.recordResult(collectCtx, label)
+		run.res, e = run.x.recordResult(run.collectCtx, run.label)
 	}
 	if e != nil {
-		keepJob = true
+		run.keepJob = true
 		if !errors.Is(e, ctx.Err()) {
 			e = errors.Join(e, ctx.Err())
 		}
-		return out, fmt.Errorf("panewire reviewer %s: %w", label, e)
+		return endPass(run.out, fmt.Errorf("panewire reviewer %s: %w", run.label, e))
 	}
-	profile = res.rec.Profile
-	pool, resetAt, replacement, quota := parseQuotaStop(res.rec)
-	var b []byte
+	return nil
+}
+
+// acceptResult turns the job's outcome into the raw findings, or replaces a
+// reviewer that left none.
+func (run *passRun) acceptResult(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	run.profile = run.res.rec.Profile
+	pool, resetAt, replacement, quota := parseQuotaStop(run.res.rec)
+
 	switch {
-	case res.result != nil:
-		b = res.result
+	case run.res.result != nil:
+		run.b = run.res.result
 	case quota && replacement != "":
-		keepJob, keepCheckout, cleanupPane = true, true, false
-		next, err := x.job(ctx, replacement)
+		run.keepJob, run.keepCheckout, run.cleanupPane = true, true, false
+		next, err := run.x.job(ctx, replacement)
 		if err != nil {
-			if revisit != nil {
-				revisit(x.repo.Name, pr.Number, label, s.now().Add(revisitMargin))
+			if run.revisit != nil {
+				run.revisit(run.x.repo.Name, run.pr.Number, run.label, run.s.now().Add(revisitMargin))
 			}
-			return out, fmt.Errorf("%w: replacement %s not yet readable", errPassPending, replacement)
+			return endPass(run.out, fmt.Errorf("%w: replacement %s not yet readable", errPassPending, replacement))
 		}
-		if err := s.audit(x.repo.Name, auditReviewReviewerReplaced, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "old_label": label, "new_label": replacement, "pool": pool}, false); err != nil {
-			return out, err
+		if err := run.s.audit(run.x.repo.Name, auditReviewReviewerReplaced, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "old_label": run.label, "new_label": replacement, "pool": pool}, false); err != nil {
+			return endPass(run.out, err)
 		}
 		// The replacement's budget starts at this handoff. The old reviewer's
 		// landing no longer applies, so Started is cleared and budgetStart falls
 		// back to Recorded, which is now; its landing has already accounted for
 		// the earlier attempt, and the replacement's own is accounted when seen.
-		rj.Label, rj.Recorded, rj.Started, rj.Placed = replacement, s.now(), nil, false
-		for i := 0; i+1 < len(rj.Args); i++ {
-			if rj.Args[i] == "-l" {
-				rj.Args[i+1] = replacement
+		run.rj.Label, run.rj.Recorded, run.rj.Started, run.rj.Placed = replacement, run.s.now(), nil, false
+		for i := 0; i+1 < len(run.rj.Args); i++ {
+			if run.rj.Args[i] == "-l" {
+				run.rj.Args[i+1] = replacement
 				break
 			}
 		}
-		rj.Spawned = ""
+		run.rj.Spawned = ""
 		// The replacement gets its own finish grace and nudge.
-		rj.NudgedAt, rj.FinishedSeenAt, rj.GoneSeenAt = nil, nil, nil
+		run.rj.NudgedAt, run.rj.FinishedSeenAt, run.rj.GoneSeenAt = nil, nil, nil
 		if next.Host != "" || next.PaneID != "" {
-			rj.Spawned = fmt.Sprintf("OK pane=%s host=%s cwd=%s", next.PaneID, next.Host, next.Cwd)
+			run.rj.Spawned = fmt.Sprintf("OK pane=%s host=%s cwd=%s", next.PaneID, next.Host, next.Cwd)
 		}
-		if err := x.saveReviewerJob(rj); err != nil {
-			return out, err
+		if err := run.x.saveReviewerJob(run.rj); err != nil {
+			return endPass(run.out, err)
 		}
-		if revisit != nil {
+		if run.revisit != nil {
 			if terminalJob(next.State) {
-				revisit(x.repo.Name, pr.Number, rj.Label, s.now().Add(revisitMargin))
-				return out, fmt.Errorf("%w: replacement %s already finished", errPassPending, replacement)
+				run.revisit(run.x.repo.Name, run.pr.Number, run.rj.Label, run.s.now().Add(revisitMargin))
+				return endPass(run.out, fmt.Errorf("%w: replacement %s already finished", errPassPending, replacement))
 			}
-			return out, x.pending(revisit, rj, "replaced")
+			return endPass(run.out, run.x.pending(run.revisit, run.rj, "replaced"))
 		}
-		return out, fmt.Errorf("%w: reviewer replaced by %s", errPassPending, replacement)
+		return endPass(run.out, fmt.Errorf("%w: reviewer replaced by %s", errPassPending, replacement))
 	case quota:
 		// panewire ended the reviewer on an exhausted pool with no successor:
 		// no other pool could take it (hk 5690). That is a loss mergewake
@@ -1538,44 +1682,44 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// stopped pool out of the replacement's placement (hk 6023). Only if no
 		// candidate is left at all does the pass wait for the pool's reset,
 		// as it always did (giveUpWait).
-		givenUp := &reviewQuotaStopped{label: label, pool: pool, resetAt: resetAt}
-		if e := s.audit(x.repo.Name, auditReviewQuotaGivenUp, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": plan.pass, "label": label, "pool": pool, "reset_at": givenUp.resetText(), "replacements": rj.Replacements}, false); e != nil {
-			return out, errors.Join(givenUp, e)
+		givenUp := &reviewQuotaStopped{label: run.label, pool: pool, resetAt: resetAt}
+		if e := run.s.audit(run.x.repo.Name, auditReviewQuotaGivenUp, map[string]any{"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass, "label": run.label, "pool": pool, "reset_at": givenUp.resetText(), "replacements": run.rj.Replacements}, false); e != nil {
+			return endPass(run.out, errors.Join(givenUp, e))
 		}
-		x.noteResultLost(plan, label, res.rec.Host, "quota give-up on pool "+quotaPoolText(pool))
-		plan.givenUp = givenUp
+		run.x.noteResultLost(run.plan, run.label, run.res.rec.Host, "quota give-up on pool "+quotaPoolText(pool))
+		run.plan.givenUp = givenUp
 		// The replacement is the pass's now: its record stays. The given-up
 		// pane's cleanup stays on for every path, so a replacement that returns
 		// before replaceLostReviewer closes the pane still releases it (hk 6027).
-		keepJob = true
-		rec := res.rec
+		run.keepJob = true
+		rec := run.res.rec
 		// end_reason names the stop's own pool (panewire hk 5690), which is the
 		// one to leave out of the replacement's placement.
 		rec.Pool = pool
-		return x.replaceLostReviewer(ctx, plan, rj, rec, "reviewer gave up on quota pool "+quotaPoolText(pool), leaseSHA)
-	case res.reason == "escalated" || res.reason == "lost":
-		pane.hold = "reviewer job " + res.reason + "; the pane stays for the operator"
-		return skip("reviewer job record %s", res.reason)
-	case res.reason == "completed without a result":
+		return endPass(run.x.replaceLostReviewer(ctx, run.plan, run.rj, rec, "reviewer gave up on quota pool "+quotaPoolText(pool), run.leaseSHA))
+	case run.res.reason == "escalated" || run.res.reason == "lost":
+		run.pane.hold = "reviewer job " + run.res.reason + "; the pane stays for the operator"
+		return endPass(skip("reviewer job record %s", run.res.reason))
+	case run.res.reason == "completed without a result":
 		// A completion that beat `panewire done --result` leaves the pane's
 		// findings.json on the host it ran on: read it there before treating
 		// the reviewer as lost. A result the host does not have is lost and
 		// logged, never a silent skip; nothing on this host is read for it.
 		var why string
-		if b, why = x.completedHost(collectCtx, plan, res.rec, label); b != nil {
+		if run.b, why = run.x.completedHost(run.collectCtx, run.plan, run.res.rec, run.label); run.b != nil {
 			break
 		}
 		// A host read the deadline cut short is no lost result: the record
 		// stays and the next run repeats the read.
 		if ctx.Err() != nil {
-			keepJob = true
-			return out, fmt.Errorf("panewire reviewer %s: %s: %w", label, why, ctx.Err())
+			run.keepJob = true
+			return endPass(run.out, fmt.Errorf("panewire reviewer %s: %s: %w", run.label, why, ctx.Err()))
 		}
-		x.noteResultLost(plan, label, res.rec.Host, why)
-		if resumed {
-			return x.replaceLostReviewer(ctx, plan, rj, res.rec, why, leaseSHA)
+		run.x.noteResultLost(run.plan, run.label, run.res.rec.Host, why)
+		if run.resumed {
+			return endPass(run.x.replaceLostReviewer(ctx, run.plan, run.rj, run.res.rec, why, run.leaseSHA))
 		}
-		return out, &reviewResultLost{label, res.reason, profile, reportPath, errors.New(why)}
+		return endPass(run.out, &reviewResultLost{run.label, run.res.reason, run.profile, run.reportPath, errors.New(why)})
 	default:
 		// The record answered without findings: no record, an unreadable hk,
 		// a sink without job records, or a state that is not terminal. A
@@ -1584,78 +1728,152 @@ func (x *panewireExecutor) runPass(ctx context.Context, plan *passPlan, claim fu
 		// the pass with the record's reason. The reason, not a lost result:
 		// the skip counts toward escalation.
 		var why string
-		if b, why = x.completedHost(collectCtx, plan, res.rec, label); b != nil {
+		if run.b, why = run.x.completedHost(run.collectCtx, run.plan, run.res.rec, run.label); run.b != nil {
 			break
 		}
 		if ctx.Err() != nil {
-			keepJob = true
-			return out, fmt.Errorf("panewire reviewer %s: %s: %w", label, why, ctx.Err())
+			run.keepJob = true
+			return endPass(run.out, fmt.Errorf("panewire reviewer %s: %s: %w", run.label, why, ctx.Err()))
 		}
-		return skip("no findings: job record %s; %s", res.reason, why)
+		return endPass(skip("no findings: job record %s; %s", run.res.reason, why))
 	}
+	return nil
+}
+
+// acceptFindings validates the findings and credits the reviewer that wrote
+// them.
+func (run *passRun) acceptFindings(ctx context.Context, skip func(format string, args ...any) (passOutcome, error)) *passEnd {
+	var e error
 	var refusal struct {
 		Refused string `json:"refused"`
 	}
-	if json.Unmarshal(b, &refusal) == nil && refusal.Refused != "" {
-		return skip("reviewer pane %s refused: %s", label, refusal.Refused)
+	if json.Unmarshal(run.b, &refusal) == nil && refusal.Refused != "" {
+		return endPass(skip("reviewer pane %s refused: %s", run.label, refusal.Refused))
 	}
-	findings, dropped, e := parseFindings(b, x.diff)
+	findings, dropped, e := parseFindings(run.b, run.x.diff)
 	if e != nil {
-		if res.rec.State == "completed" && ctx.Err() == nil {
-			return out, &reviewResultLost{label, res.reason, profile, reportPath, e}
+		if run.res.rec.State == "completed" && ctx.Err() == nil {
+			return endPass(run.out, &reviewResultLost{run.label, run.res.reason, run.profile, run.reportPath, e})
 		}
-		return skip("reviewer pane %s findings rejected: %v", label, e)
+		return endPass(skip("reviewer pane %s findings rejected: %v", run.label, e))
 	}
 	seat := ""
-	if res.current != nil {
+	if run.res.current != nil {
 		// A late result is credited to the reviewer that wrote it, not to the replacement now running.
-		seat = res.rec.Profile
-	} else if m := spawnedSeat.FindSubmatch(stdout); m != nil {
+		seat = run.res.rec.Profile
+	} else if m := spawnedSeat.FindSubmatch(run.stdout); m != nil {
 		seat = string(m[1])
-	} else if placement.Profile != "" {
-		seat = placement.Profile
+	} else if run.placement.Profile != "" {
+		seat = run.placement.Profile
 	} else {
 		// A synchronous spawn returns no model in its receipt: the reviewer's
 		// hk job record names the profile it ran as.
-		seat = res.rec.Profile
+		seat = run.res.rec.Profile
 	}
 	for _, d := range dropped {
-		_ = s.audit(x.repo.Name, auditReviewFindingDropped, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": label, "path": d.Path, "line": d.Line, "reason": d.Reason}, false)
+		_ = run.s.audit(run.x.repo.Name, auditReviewFindingDropped, map[string]any{"pr": run.pr.Number, "pass": run.plan.pass, "label": run.label, "path": d.Path, "line": d.Line, "reason": d.Reason}, false)
 	}
-	out.reviewer, out.executor, out.findings = "panewire", "panewire", findings
-	out.seat, out.pool = auditSeat(res.rec), res.rec.Pool
+	run.out.reviewer, run.out.executor, run.out.findings = "panewire", "panewire", findings
+	run.out.seat, run.out.pool = auditSeat(run.res.rec), run.res.rec.Pool
 	// The audit row carries the decision of the job that produced the result: a
 	// late result's replaced reviewer, else this pass's own reviewer job.
-	out.routing = rj.Routing
-	if lateLabel != "" {
-		out.routing = lateRouting
+	run.out.routing = run.rj.Routing
+	if run.lateLabel != "" {
+		run.out.routing = run.lateRouting
 	}
 	if seat != "" {
-		out.reviewer = "panewire:" + seat
+		run.out.reviewer = "panewire:" + seat
 	}
-	attrDir := jobDir
-	if res.lateLabel != "" {
-		attrDir = filepath.Join(cfg.Jobs, res.lateLabel)
+	attrDir := run.jobDir
+	if run.res.lateLabel != "" {
+		attrDir = filepath.Join(run.cfg.Jobs, run.res.lateLabel)
 	}
-	out.family = config.CanonicalFamily(x.reviewerFamily(res.rec, attrDir, seat))
-	out.fallback = note
-	keepJob = true
+	run.out.family = config.CanonicalFamily(run.x.reviewerFamily(run.res.rec, attrDir, seat))
+	run.out.fallback = run.note
+	run.keepJob = true
 	// Best effort: the findings are collected and accepted, so a close that
 	// cannot run (or its audit write) is logged and never fails the pass.
-	closeRec := res.rec
-	if res.current != nil {
-		closeRec = *res.current
+	closeRec := run.res.rec
+	if run.res.current != nil {
+		closeRec = *run.res.current
 	}
-	if cerr := x.closeCollectedJob(ctx, rj, closeRec); cerr != nil {
-		_ = s.Print(map[string]any{"action": "review", "state": "close-failed", "pr": pr.Number, "head": short7(pr.Head.SHA), "pass": rj.Pass, "reviewer": rj.Label, "reason": fleetevent.Redact(cerr.Error())})
+	if cerr := run.x.closeCollectedJob(ctx, run.rj, closeRec); cerr != nil {
+		_ = run.s.Print(map[string]any{"action": "review", "state": "close-failed", "pr": run.pr.Number, "head": short7(run.pr.Head.SHA), "pass": run.rj.Pass, "reviewer": run.rj.Label, "reason": fleetevent.Redact(cerr.Error())})
 	}
-	if rj.NudgedAt != nil {
+	if run.rj.NudgedAt != nil {
 		// The findings are accepted: an audit that cannot write is not a reason to fail the pass.
-		_ = s.audit(x.repo.Name, auditReviewerNudgeOutcome, map[string]any{"pr": pr.Number, "pass": plan.pass, "label": rj.Label, "outcome": "result_found"}, false)
+		_ = run.s.audit(run.x.repo.Name, auditReviewerNudgeOutcome, map[string]any{"pr": run.pr.Number, "pass": run.plan.pass, "label": run.rj.Label, "outcome": "result_found"}, false)
 	}
-	x.auditReviewerSpawn(plan, rj.Label, closeRec.Host, checkoutModeRec(closeRec, string(stdout)))
-	x.note("collected", rj)
-	return out, nil
+	run.x.auditReviewerSpawn(run.plan, run.rj.Label, closeRec.Host, checkoutModeRec(closeRec, string(run.stdout)))
+	run.x.note("collected", run.rj)
+	return endPass(run.out, nil)
+}
+
+// passRun is one reviewer pass: what its steps share.
+type passRun struct {
+	exitHooks
+	x    *panewireExecutor
+	plan *passPlan
+	s    *Service
+	cfg  config.PanewireReview
+	pr   github.Pull
+	out  passOutcome
+	// profile is the launch profile in the reviewer's hk job record; it stays
+	// empty until a spawned pane's record has been read.
+	profile          string
+	root             string
+	task             string
+	parent           string
+	scale            string
+	titleGrade       string
+	builderFamily    string
+	rj               reviewerJob
+	resumed          bool
+	leaseSHA         string
+	acquired         bool
+	rec              integrations.JobRecord
+	recErr           error
+	reviewerRecorded bool
+	label            string
+	checkout         string
+	jobDir           string
+	reportPath       string
+	briefPath        string
+	git              func(c context.Context, args ...string) (string, error)
+	cleanup          func()
+	// spec is the checkout a spawn names instead of -c <checkout>; nil keeps
+	// today's local checkout.
+	spec         *reviewerCheckoutSpec
+	keepCheckout bool
+	spawn        bool
+	revisit      Revisit
+	async        bool
+	placed       bool
+	collected    []byte
+	remoteRecord *integrations.JobRecord
+	// lateLabel names the replaced reviewer whose late result completed this
+	// pass; lateCurrent is the replacement's own record, which the pass closes.
+	lateLabel   string
+	lateCurrent *integrations.JobRecord
+	lateRouting *reviewRouting
+	note        string
+	stdout      []byte
+	wait        time.Duration
+	expires     time.Duration
+	args        []string
+	launch      func(c context.Context, a []string) ([]byte, error)
+	place       func(c context.Context, a []string) ([]byte, error)
+	accepted    func()
+	waitEnd     time.Time
+	spawnErr    error
+	waited      syncWait
+	placement   integrations.JobRecord
+	pane        reviewerPane
+	cleanupPane bool
+	keepJob     bool
+	collectCtx  context.Context
+	res         jobOutcome
+	b           []byte
 }
 
 // panewire exits that come before any pane exists (panewire docs/config.md,
