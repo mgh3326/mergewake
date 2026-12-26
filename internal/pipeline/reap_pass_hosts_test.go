@@ -102,7 +102,7 @@ func TestReapWorkerSkippedHostKeepsCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	skipped := &reapHost{host: s.Config.Hosts[0], failed: true, trees: map[string]*reap.Worktree{}}
-	s.reapWorkerWorktrees(context.Background(), repo, []*reapHost{skipped}, &passJobRecords{}, false, true, func(reapReceipt) {})
+	s.reapWorkerWorktrees(context.Background(), repo, []*reapHost{skipped}, &passJobRecords{}, false, true, func(reapReceipt) error { return nil })
 	got, err := s.workerStageCursor(repo.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestReapWorkerUnreadableCursorIsResetWithSkippedHost(t *testing.T) {
 	writeCorrupt(t, path)
 	skipped := &reapHost{host: s.Config.Hosts[0], failed: true, trees: map[string]*reap.Worktree{}}
 	pass := func() []error {
-		return s.reapWorkerWorktrees(context.Background(), repo, []*reapHost{skipped}, &passJobRecords{}, false, true, func(reapReceipt) {})
+		return s.reapWorkerWorktrees(context.Background(), repo, []*reapHost{skipped}, &passJobRecords{}, false, true, func(reapReceipt) error { return nil })
 	}
 	cursorErr := func(errs []error) bool {
 		for _, e := range errs {
@@ -166,8 +166,9 @@ func TestReapWorkerUnreadableCursorIsResetWithListedCandidate(t *testing.T) {
 	var receipts []reapReceipt
 	pass := func() []error {
 		receipts = nil
-		return s.reapWorkerWorktrees(ctx, repo, hosts, &passJobRecords{}, false, true, func(r reapReceipt) {
+		return s.reapWorkerWorktrees(ctx, repo, hosts, &passJobRecords{}, false, true, func(r reapReceipt) error {
 			receipts = append(receipts, r)
+			return nil
 		})
 	}
 	cursorErr := func(errs []error) bool {

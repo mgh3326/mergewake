@@ -24,7 +24,7 @@ func workerGonePaths(prev workerSeenHost, sight workerSighting) []string {
 	}
 	var out []string
 	for path, e := range prev.Entries {
-		if e.Common == "" || sight.named[filepath.Clean(path)] || !sight.clones[e.Common] {
+		if e.Common == "" || len(sight.named[filepath.Clean(path)]) > 0 || !sight.clones[e.Common] {
 			continue
 		}
 		out = append(out, path)
@@ -36,12 +36,17 @@ func workerGonePaths(prev workerSeenHost, sight workerSighting) []string {
 // workerGoneRows writes the gone row of each path workerGonePaths proves gone
 // on hs, in a durable pass only: a dry run keeps no record, so it has none to
 // prove from. The row is skipped as worktree-gone, with the entry's pr, and
-// goes through note, so an acting and a shadow pass both write it. A path
+// goes through noteErr, so an acting and a shadow pass both write it. A path
 // whose newest remove-worktree row, under any PR and stored at this point of
 // the pass, is already terminal gets none: another stage or reap --pr removed
 // it, or the row was written before and the seen file was not saved. The
-// entry leaves the record either way, as updateWorkerSeenHost does.
-func (w *workerPass) workerGoneRows(hs *reapHost, sight *workerSighting, note func(reapReceipt), errs *[]error) {
+// entry leaves the record then, as updateWorkerSeenHost does.
+//
+// The proof is the record, so a path whose row is not in reap.jsonl stays
+// there: when the file cannot be read, or the row's write fails, the path is
+// marked kept (sight.kept) and the next pass proves it again. Each failure is
+// an error of the pass, and a failure for one path does not stop the others.
+func (w *workerPass) workerGoneRows(hs *reapHost, sight *workerSighting, errs *[]error) {
 	if !w.resumable {
 		return
 	}
@@ -50,9 +55,18 @@ func (w *workerPass) workerGoneRows(hs *reapHost, sight *workerSighting, note fu
 	if len(paths) == 0 {
 		return
 	}
+	keep := func(path string) {
+		if sight.kept == nil {
+			sight.kept = map[string]bool{}
+		}
+		sight.kept[path] = true
+	}
 	receipts, e := w.s.reapReceipts(w.r.Name)
 	if e != nil {
 		*errs = append(*errs, fmt.Errorf("%s worker worktrees: receipts: %w", hs.host.Name, e))
+		for _, path := range paths {
+			keep(path)
+		}
 		return
 	}
 	// Later rows of the file are newer: the last one per path wins.
@@ -74,7 +88,10 @@ func (w *workerPass) workerGoneRows(hs *reapHost, sight *workerSighting, note fu
 			continue
 		}
 		e := prev.Entries[path]
-		note(reapReceipt{Action: "remove-worktree", Repo: w.r.Name, PR: e.PR, Host: hs.host.Name,
-			Cwd: path, Worktree: path, Branch: e.Branch, Result: "skipped", Reason: "worktree-gone", Source: workerSource})
+		if err := w.noteErr(reapReceipt{Action: "remove-worktree", Repo: w.r.Name, PR: e.PR, Host: hs.host.Name,
+			Cwd: path, Worktree: path, Branch: e.Branch, Result: "skipped", Reason: "worktree-gone", Source: workerSource}); err != nil {
+			*errs = append(*errs, err)
+			keep(path)
+		}
 	}
 }

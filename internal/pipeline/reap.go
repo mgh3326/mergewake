@@ -1588,7 +1588,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		// the reviewer sweep and what follows keep the last third: a worker
 		// stage that always fills the budget starves them on every pass.
 		workerCtx, cancelWorker := reapStageShare(ctx, 2, 3)
-		errs = append(errs, s.reapWorkerWorktrees(workerCtx, r, hosts, records, acting, !o.DryRun, note)...)
+		errs = append(errs, s.reapWorkerWorktrees(workerCtx, r, hosts, records, acting, !o.DryRun, noteErr)...)
 		cancelWorker()
 		// The registration prune takes one eighth of what is left after the worker
 		// stage, once a day per host (reap_prune.go); the reviewer sweep follows.

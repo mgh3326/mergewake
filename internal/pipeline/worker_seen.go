@@ -151,12 +151,23 @@ type workerSighting struct {
 	// open is the branches with an open PR, nil when the pass did not read the
 	// inventory.
 	open map[string]bool
-	// named is every path a listing of this host read in this pass, whatever
-	// its branch or head, and clones is the common dir of every clone whose
-	// listing was read to the end and was neither refused nor left inconclusive.
-	// Both are kept for workerGoneRows.
-	named  map[string]bool
+	// named is every path a listing of this host read in this pass, with the
+	// branches it was listed on ("" for a detached one), whatever its head, and
+	// clones is the common dir of every clone whose listing was read to the end
+	// and was neither refused nor left inconclusive. Both are kept for
+	// workerGoneRows.
+	named  map[string]map[string]bool
 	clones map[string]bool
+	// kept marks a path proven gone whose gone row was not written this pass
+	// (workerGoneRows): its entry stays as it was, so the next pass proves it
+	// gone again and writes the row then.
+	kept map[string]bool
+}
+
+// listedOn reports whether a listing of this pass named path on branch. A
+// detached row names no branch, so it matches no entry.
+func (s workerSighting) listedOn(path, branch string) bool {
+	return branch != "" && s.named[path][branch]
 }
 
 // The reasons of a kept entry no row names.
@@ -165,12 +176,20 @@ const (
 	workerSeenWouldRemove = "would-remove"
 )
 
-// updateWorkerSeenHost applies one pass's sighting of a host to its record.
+// updateWorkerSeenHost applies one pass's sighting of a host to its record. An
+// entry a whole listing names on its own branch, or whose gone row it could not
+// write, stays exactly as it was, last_seen too: its checkout is still there, or
+// its proof is still owed.
 func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Time) workerSeenHost {
 	now = now.UTC()
 	next := workerSeenHost{ListedAt: prev.ListedAt, Entries: map[string]workerSeenEntry{}}
 	if sight.whole {
 		next.ListedAt = now
+		for path, e := range prev.Entries {
+			if sight.kept[path] || sight.listedOn(filepath.Clean(path), e.Branch) {
+				next.Entries[path] = e
+			}
+		}
 	} else {
 		maps.Copy(next.Entries, prev.Entries)
 	}
