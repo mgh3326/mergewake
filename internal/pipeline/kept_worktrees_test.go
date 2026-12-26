@@ -781,3 +781,42 @@ func TestKeptWorktreeOldSeenFile(t *testing.T) {
 		t.Fatalf("documents %q, events %+v, want the entry listed only", f.sink.docs, f.notes.events)
 	}
 }
+
+// Each host's section counts its entries by reason, most first then by reason;
+// an open PR's entry counts as open-pr. A host without entries has no table.
+func TestKeptWorktreeReasonCounts(t *testing.T) {
+	f := newKeptFix(t)
+	dirty := keptEntry(3*24*time.Hour, time.Hour, "dirty")
+	openDirty := keptEntry(3*24*time.Hour, time.Hour, "dirty")
+	openDirty.OpenPR = true
+	seen := keptRecord(map[string]map[string]workerSeenEntry{"node": {
+		"/work/a.wt": keptEntry(3*24*time.Hour, time.Hour, "ignored-files:2-146f2155"),
+		"/work/b.wt": keptEntry(3*24*time.Hour, time.Hour, "ignored-files:1-9abc0def"),
+		"/work/c.wt": dirty,
+		"/work/d.wt": keptEntry(3*24*time.Hour, time.Hour, "dirty"),
+		"/work/e.wt": keptEntry(3*24*time.Hour, time.Hour, workerSeenNotJudged),
+		"/work/f.wt": openDirty,
+	}, "second": {}})
+	writeKeptJSON(t, f.s.workerSeenPath(f.repo.Name), seen)
+	if errs := f.run(); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if len(f.sink.docs) != 1 {
+		t.Fatalf("documents %q", f.sink.docs)
+	}
+	doc := f.sink.docs[0]
+	const table = "| 사유 | 개수 |\n|---|---|\n| dirty | 2 |\n| ignored-files | 2 |\n| not-judged | 1 |\n| open-pr | 1 |\n"
+	node, second, ok := strings.Cut(doc, "## 호스트 second")
+	if !ok {
+		t.Fatalf("document lacks host second:\n%s", doc)
+	}
+	if !strings.Contains(node, table) {
+		t.Fatalf("document lacks count table %q:\n%s", table, doc)
+	}
+	if strings.Contains(second, "| 사유 | 개수 |") {
+		t.Fatalf("host without entries has a count table:\n%s", second)
+	}
+	if n := strings.Count(doc, "| 사유 | 개수 |"); n != 1 {
+		t.Fatalf("%d count tables, want 1:\n%s", n, doc)
+	}
+}
