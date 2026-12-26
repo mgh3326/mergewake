@@ -219,7 +219,7 @@ func (s *Service) noteCause(ctx context.Context, r config.Repo, ev causeEvent) e
 		}
 	}
 	ledger[ev.Cause] = rec
-	auditErr := s.audit(r.Name, "notice-cause", map[string]any{
+	auditErr := s.audit(r.Name, auditNoticeCause, map[string]any{
 		"repo": r.Name, "pr": ev.PR, "head": ev.Head, "pass": ev.Pass, "cause": ev.Cause, "kind": causeKind(ev),
 		"count": count, "threshold": threshold, "window": window.String(),
 		"sent": send && sendErr == nil, "reason": reason, "detail": ev.Detail,
@@ -230,7 +230,7 @@ func (s *Service) noteCause(ctx context.Context, r config.Repo, ev causeEvent) e
 // noteGaveUp records the daemon giving up on a pass or head. Those notices are
 // always sent (rule 1), so the row says whether this one was.
 func (s *Service) noteGaveUp(r config.Repo, pr github.Pull, pass int, sent bool, reason string) error {
-	return s.audit(r.Name, "notice-cause", map[string]any{
+	return s.audit(r.Name, auditNoticeCause, map[string]any{
 		"repo": r.Name, "pr": pr.Number, "head": pr.Head.SHA, "pass": pass, "cause": causeGaveUp, "kind": "gave-up",
 		"sent": sent, "reason": reason,
 	}, false)

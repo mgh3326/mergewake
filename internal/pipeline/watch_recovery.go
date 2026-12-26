@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -293,7 +295,8 @@ func (s *watchStream) confirmRecovery(ctx context.Context, r config.Repo, p poli
 	// every ready result is collected before a timeout is reported; otherwise a
 	// completed mixed result is lost behind the timeout.
 	var timedOut []string
-	for sha, at := range st.Pending {
+	for _, sha := range slices.Sorted(maps.Keys(st.Pending)) {
+		at := st.Pending[sha]
 		state, ready, e := s.rerunOutcome(ctx, reader, r, sha, names, at, st.PendingRuns[sha])
 		if e != nil {
 			return st, false, "", false, e
@@ -559,7 +562,7 @@ func (s *watchStream) settleMixedHead(ctx context.Context, r config.Repo, p poli
 	if needsDesk {
 		return false, s.reportWatch(ctx, r, result, "recovery:"+st.Culprit+":confirm:"+reason, o)
 	}
-	return false, s.audit(r.Name, "watch", result, o.DryRun)
+	return false, s.audit(r.Name, auditWatch, result, o.DryRun)
 }
 
 // settleConfirmedHead records a confirmed incident's ambiguous read at its
@@ -592,7 +595,7 @@ func (s *watchStream) settleConfirmedHead(ctx context.Context, r config.Repo, re
 				CulpritPR int    `json:"culprit_pr"`
 				Reason    string `json:"reason"`
 			}{"hold-conflicting-head", inc.Culprit, inc.CulpritPR, reason}
-			if e := s.audit(r.Name, "recovery-conflict-head", row, false); e != nil {
+			if e := s.audit(r.Name, auditRecoveryConflictHead, row, false); e != nil {
 				return e
 			}
 		}
@@ -644,10 +647,10 @@ func (s *watchStream) recoverIncident(ctx context.Context, r config.Repo, p poli
 		if needsDesk {
 			return s.reportWatch(ctx, r, result, "recovery:"+st.Culprit+":confirm:"+reason, o)
 		}
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	if s.blocked {
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	if st.RevertPR != 0 {
 		result.Action = "recovery-hold"
@@ -682,7 +685,7 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 		return e
 	}
 	if e != nil || ci != github.Red {
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	episode, state := "", ""
 	if pr != nil {
@@ -693,7 +696,7 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 			// there is no merge commit to wait for: notify at once.
 			if pr.Base.Ref == r.Branch {
 				if pr.MergeCommitSHA == "" {
-					return s.audit(r.Name, "watch", result, o.DryRun)
+					return s.audit(r.Name, auditWatch, result, o.DryRun)
 				}
 				if head != pr.MergeCommitSHA {
 					contains, e := s.GH.Ancestor(ctx, r.Name, pr.MergeCommitSHA, head)
@@ -701,7 +704,7 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 						return e
 					}
 					if !contains {
-						return s.audit(r.Name, "watch", result, o.DryRun)
+						return s.audit(r.Name, auditWatch, result, o.DryRun)
 					}
 				}
 			}
@@ -718,7 +721,7 @@ func (s *watchStream) operatorLatchNotice(ctx context.Context, r config.Repo, la
 		if sha == "" {
 			// The latch is gone, so there is nothing for a person to clear:
 			// audit the pass and store no episode key.
-			return s.audit(r.Name, "watch", result, o.DryRun)
+			return s.audit(r.Name, auditWatch, result, o.DryRun)
 		}
 		episode = "none:" + sha
 		state = "no revert PR is open"
@@ -740,7 +743,7 @@ func (s *watchStream) recovery(ctx context.Context, r config.Repo, p policy.Poli
 	latch, ok := s.GH.(recoveryLatchGH)
 	if !ok {
 		result.Action = "operator-required-recovery-latch"
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	pr, e := latch.RecoveryRevert(ctx, r.Name)
 	if e != nil {
@@ -792,7 +795,7 @@ func (s *watchStream) recovery(ctx context.Context, r config.Repo, p policy.Poli
 		if kind != settleNone {
 			result.Action = "recovery-merged"
 			result.Reason = fmt.Sprintf("pending merge of revert PR #%d settled", pr.Number)
-			return s.audit(r.Name, "watch", result, o.DryRun)
+			return s.audit(r.Name, auditWatch, result, o.DryRun)
 		}
 	}
 	// A green commit between the recorded head and this red means main was
@@ -834,7 +837,7 @@ func (s *watchStream) recovery(ctx context.Context, r config.Repo, p policy.Poli
 			if needsDesk {
 				return s.reportWatch(ctx, r, result, "recovery:"+strconv.Itoa(pr.Number)+":confirm:"+reason, o)
 			}
-			return s.audit(r.Name, "watch", result, o.DryRun)
+			return s.audit(r.Name, auditWatch, result, o.DryRun)
 		}
 	}
 	// A fix PR is named and put first in the review queue from the poll that
@@ -866,14 +869,14 @@ func (s *watchStream) recovery(ctx context.Context, r config.Repo, p policy.Poli
 			Priority int    `json:"priority"`
 			Source   string `json:"priority_source"`
 		}{fix.Number, fix.Head.SHA, priority.Value, priority.Source}
-		if e = s.audit(r.Name, "recovery-fix-pr", row, o.DryRun); e != nil {
+		if e = s.audit(r.Name, auditRecoveryFixPR, row, o.DryRun); e != nil {
 			return e
 		}
 	}
 	if remaining := fixWindow - s.now().Sub(st.RedSince); remaining > 0 {
 		result.Action = "recovery-fix-window"
 		result.Reason = "fix window: " + remaining.Round(time.Minute).String() + " remaining"
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	if fix != nil {
 		result.Action = "recovery-fix-pr"
@@ -883,7 +886,7 @@ func (s *watchStream) recovery(ctx context.Context, r config.Repo, p policy.Poli
 	if result.Shadow || o.DryRun {
 		result.Action = "would-merge-revert"
 		result.Reason = "fix window elapsed and the failure is confirmed"
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	prChecks := checks
 	if s.deploy && len(p.RequiredChecks) > 0 {
@@ -1080,7 +1083,7 @@ func (s *watchStream) mergeRevert(ctx context.Context, r config.Repo, head strin
 		if e := s.recordLanded(ctx, r, st, pr.Number, head, settled.Commit, "main red at "+short7(head)); e != nil {
 			return e
 		}
-		return s.audit(r.Name, "watch", result, o.DryRun)
+		return s.audit(r.Name, auditWatch, result, o.DryRun)
 	}
 	if fresh.State != "open" || fresh.MergedAt != nil || fresh.Head.SHA != pr.Head.SHA {
 		result.Action = "recovery-hold"
@@ -1132,7 +1135,7 @@ func (s *watchStream) mergeRevert(ctx context.Context, r config.Repo, head strin
 // recordRevertMerged audits a revert merged on main and sends its design-lane line.
 func (s *watchStream) recordRevertMerged(ctx context.Context, r config.Repo, st recoveryIncident, revertPR int, head string, result watchResult, o Options) error {
 	result.Action = "recovery-merged"
-	if e := s.audit(r.Name, "watch", result, o.DryRun); e != nil {
+	if e := s.audit(r.Name, auditWatch, result, o.DryRun); e != nil {
 		return e
 	}
 	return s.recordMerged(ctx, r, st, revertPR, head, settlement{Kind: settleMerged}, "")
@@ -1306,7 +1309,7 @@ func (s *watchStream) recordMerged(ctx context.Context, r config.Repo, st recove
 	}
 	rowKey := "recovery-merged-row:" + strconv.Itoa(revertPR)
 	if !sent.has(rowKey) {
-		if e = s.audit(r.Name, "recovery-merged", revertMergedRow(st, revertPR, head), false); e != nil {
+		if e = s.audit(r.Name, auditRecoveryMerged, revertMergedRow(st, revertPR, head), false); e != nil {
 			return e
 		}
 		if e = sent.add(rowKey); e != nil {
@@ -1450,7 +1453,7 @@ func (s *watchStream) fixWon(ctx context.Context, r config.Repo, head string) er
 			RevertPR  int    `json:"revert_pr"`
 			Head      string `json:"head"`
 		}{Culprit: culprit, CulpritPR: culpritPR, RevertPR: pr.Number, Head: head}
-		if e = s.audit(r.Name, "recovery-fix-won", row, false); e != nil {
+		if e = s.audit(r.Name, auditRecoveryFixWon, row, false); e != nil {
 			return e
 		}
 		if e = sent.add(outcome); e != nil {

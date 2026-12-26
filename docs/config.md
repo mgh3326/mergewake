@@ -1621,6 +1621,10 @@ on it.
     round without a pass at least this many rounds after the previous hold began holds the PR again. The round
     must also be newer than the round recorded at release. A first hold at 7 can re-hold at 10, 13, and so on.
     Set a negative value for a single hold. Legacy holds use the round at first evaluation as their starting point.
+  - **Unreadable state:** The hold is recorded in `<state_dir>/<repo>/round-rules/<pr>.json`. While that file exists but
+    cannot be read, the PR gets no merge, review or findings delivery, and `decisions.jsonl` gets
+    `round-rule-state-error` rows. The error names the file: repair it, or delete it to start the PR's round state
+    over, which also drops a recorded hold. A state write that fails is audited under the same command.
   - **Releasing the hold:** Each hold ends when a PR comment matching `Mergewake-Round-Hold: release` is posted after
     that hold's comment baseline by a non-bot account. The review login counts, since it is also the operator's account.
     Comments mergewake generated (they carry a `<!-- mergewake` marker, including the hold decision text itself)

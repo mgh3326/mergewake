@@ -62,7 +62,7 @@ func (s *Service) reviewerDailySummary(repo string, receipts []reapReceipt, host
 		for ; !day.After(ends[name]); day = day.AddDate(0, 0, 1) {
 			removed, kept, errored, skipped, reasons := reviewerDayCounts(receipts, hosts, name, day)
 			value := map[string]any{"host": name, "day": day.Format(reviewerSummaryDay), "removed": removed, "kept": kept, "kept_reasons": reasons, "errored": errored, "skipped": skipped}
-			if err := s.audit(repo, "reviewer-checkouts-daily", value, false); err != nil {
+			if err := s.audit(repo, auditReviewerCheckoutsDaily, value, false); err != nil {
 				return err
 			}
 			st.Hosts[name] = day.Format(reviewerSummaryDay)

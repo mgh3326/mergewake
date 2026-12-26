@@ -27,7 +27,7 @@ func (s *Service) ciPolicy(ctx context.Context, r config.Repo, head string, o Op
 		return
 	}
 	if e := s.ciPolicyPass(ctx, src, r, head, o); e != nil {
-		_ = s.audit(r.Name, "ci-policy-error", map[string]any{"head": head, "error": integrations.Detail(e)}, o.DryRun)
+		_ = s.audit(r.Name, auditCIPolicyError, map[string]any{"head": head, "error": integrations.Detail(e)}, o.DryRun)
 	}
 }
 
@@ -46,7 +46,7 @@ func (s *Service) ciPolicyPass(ctx context.Context, src cipolicy.Source, r confi
 		return nil
 	}
 	if rep.Verdict == cipolicy.Warn {
-		if e = s.audit(r.Name, "ci-policy", rep, o.DryRun); e != nil {
+		if e = s.audit(r.Name, auditCIPolicy, rep, o.DryRun); e != nil {
 			return e
 		}
 		if !o.Reporting() {

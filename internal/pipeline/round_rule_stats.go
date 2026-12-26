@@ -146,20 +146,20 @@ func isRoundRuleCall(cmd string) bool {
 func countRoundRuleStat(r *RoundRuleStatsRow, ev roundRuleStatsLine) {
 	r.Calls++
 	switch ev.Command {
-	case "escalate-author-error":
+	case auditEscalateAuthorError:
 		r.Errors++
-	case "ladder-escalated":
+	case auditLadderEscalated:
 		r.Landed++
-	case "ladder-pending":
+	case auditLadderPending:
 		r.Pending++
-	case "ladder-intact", "ladder-pane-busy-retry", "ladder-transient-retry":
+	case auditLadderIntact, auditLadderPaneBusyRetry, auditLadderTransientRetry:
 		r.Refused++
 		code := ev.Value.Code
 		if code == "" {
 			code = "unknown"
 		}
 		r.RefusedByCode[code]++
-	case "ladder-ended-no-successor", "ladder-skipped-closed":
+	case auditLadderEndedNoSuccessor, auditLadderSkippedClosed:
 		r.Ended++
 	default:
 		r.Other++

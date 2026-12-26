@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -195,7 +196,7 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 		if errors.As(retErr, &held) || errors.As(retErr, &waiting) {
 			return
 		}
-		retErr = errors.Join(retErr, s.audit(r.Name, "land-error", map[string]any{"pr": n, "error": retErr.Error()}, o.DryRun))
+		retErr = errors.Join(retErr, s.audit(r.Name, auditLandError, map[string]any{"pr": n, "error": retErr.Error()}, o.DryRun))
 	}()
 	pr, e := s.GH.Pull(ctx, r.Name, n)
 	if e != nil {
@@ -264,10 +265,10 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 	}
 	d := policy.Decision{Reasons: v.Reasons, Shadow: !p.Enabled || o.Shadow}
 	d.Action = v.State
-	if v.State == "ready" {
+	if v.State == prstatus.Ready {
 		d.Action = "merge"
 	}
-	if e = s.audit(r.Name, "land", struct {
+	if e = s.audit(r.Name, auditLand, struct {
 		PR         int    `json:"pr"`
 		Head       string `json:"head"`
 		Base       string `json:"base"`
@@ -289,7 +290,7 @@ func (s *Service) Land(ctx context.Context, r config.Repo, n int, o Options) (re
 	if glob, held := freshPathHold(v.Reasons); held && !d.Shadow && !o.DryRun {
 		return s.updateFreshPathBranch(ctx, r, pr, glob)
 	}
-	if v.State != "ready" || d.Shadow || o.DryRun {
+	if v.State != prstatus.Ready || d.Shadow || o.DryRun {
 		return nil
 	}
 	var stale *freshPathStaleError
@@ -348,7 +349,7 @@ func (s *Service) finishMergeObserved(ctx context.Context, r config.Repo, pr git
 		landed := merged
 		landed.Head.SHA = pr.Head.SHA
 		if e = s.RetryMergedCandidate(ctx, r, landed, pr.Title); e != nil {
-			_ = s.audit(r.Name, "land-notify-error", map[string]any{"pr": pr.Number, "error": e.Error()}, false)
+			_ = s.audit(r.Name, auditLandNotifyError, map[string]any{"pr": pr.Number, "error": e.Error()}, false)
 		}
 	}
 	// The merge is observed; publishing its outcome is the daemon's publisher's
@@ -483,7 +484,7 @@ func (s *Service) mergePinned(ctx context.Context, r config.Repo, pr github.Pull
 	if glob, held := freshPathHold(v.Reasons); held {
 		return &freshPathStaleError{glob: glob}
 	}
-	if v.State != "ready" {
+	if v.State != prstatus.Ready {
 		return errors.New("gate changed during decision")
 	}
 	return s.mergeOnce(ctx, r, pr.Number, pr.Head.SHA, fresh, mergeRolePR)

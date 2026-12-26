@@ -93,7 +93,7 @@ type findingsRoute struct {
 func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o Options) (retErr error) {
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, s.audit(r.Name, "findings-error", map[string]any{"pr": n, "error": integrations.Detail(retErr)}, o.DryRun))
+			retErr = errors.Join(retErr, s.audit(r.Name, auditFindingsError, map[string]any{"pr": n, "error": integrations.Detail(retErr)}, o.DryRun))
 		}
 	}()
 	if !s.Config.Daemon.PR.Findings.On() {
@@ -158,7 +158,10 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 	if done {
 		followErr = errors.Join(followErr, s.trackHead(ctx, r, pr, !openBlocking, s.openLowerFindings(fb, verify), o))
 	}
-	st := s.loadRoundRuleState(r.Name, n)
+	st, e := s.readRoundRuleState(r.Name, n)
+	if e != nil {
+		return errors.Join(followErr, e)
+	}
 	consultRound := s.Config.Review.RoundRuleConsult()
 	ladderRound := s.Config.Review.RoundRuleLadder()
 	// Persist the ladder transition before processing prior deliveries: a
@@ -294,7 +297,7 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 				if !consultOn || !st.HubConsultOwed {
 					st.setDirectiveSent(true, s.now().UTC())
 				}
-				_ = s.saveRoundRuleState(r.Name, n, st)
+				s.keepRoundRuleState(r.Name, n, st, o.DryRun)
 				if len(leftOut) > 0 {
 					d, e := s.sendFindings(ctx, r, pr, route, batch.scope, leftOut, o, "", "")
 					if e != nil {
@@ -340,9 +343,9 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 					// owed for this head.
 					st.HubConsultOwed = false
 				}
-				_ = s.saveRoundRuleState(r.Name, n, st)
+				s.keepRoundRuleState(r.Name, n, st, o.DryRun)
 				if consultOn {
-					_ = s.audit(r.Name, "consult-delivered", map[string]any{"pr": n, "id": st.HubConsultID, "state": st.HubConsultState, "answer_doc": st.HubConsultAnswerDoc}, o.DryRun)
+					_ = s.audit(r.Name, auditConsultDelivered, map[string]any{"pr": n, "id": st.HubConsultID, "state": st.HubConsultState, "answer_doc": st.HubConsultAnswerDoc}, o.DryRun)
 				}
 			}
 			ledger = append(ledger, d)
@@ -754,7 +757,7 @@ func (s *Service) sendFindings(ctx context.Context, r config.Repo, pr github.Pul
 			return d, fmt.Errorf("findings delivery to %s: %w", lane, e)
 		}
 	}
-	if e := s.audit(r.Name, "findings-delivered", d, o.DryRun); e != nil {
+	if e := s.audit(r.Name, auditFindingsDelivered, d, o.DryRun); e != nil {
 		return d, e
 	}
 	if len(rt.failedHosts) > 0 || rt.unknown {
@@ -762,7 +765,7 @@ func (s *Service) sendFindings(ctx context.Context, r config.Repo, pr github.Pul
 		if rt.unknown {
 			fields["liveness"] = "unknown"
 		}
-		return d, s.audit(r.Name, "findings-route-partial", fields, o.DryRun)
+		return d, s.audit(r.Name, auditFindingsRoutePartial, fields, o.DryRun)
 	}
 	return d, nil
 }
@@ -880,7 +883,7 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 				}
 			}
 			d.EscalatedAt, changed = now, true
-			errs = append(errs, s.audit(r.Name, "findings-escalated", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "owner": d.Owner}, o.DryRun))
+			errs = append(errs, s.audit(r.Name, auditFindingsEscalated, map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "owner": d.Owner}, o.DryRun))
 			continue
 		}
 		if !d.AckedAt.IsZero() || !canRead {
@@ -891,7 +894,7 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 			var e error
 			if inbox, e = reader.AckedEvents(ctx, d.Lane); e != nil {
 				inboxErr[d.Lane] = e
-				errs = append(errs, s.audit(r.Name, "findings-ack-unavailable", map[string]any{"pr": d.PR, "lane": d.Lane, "error": integrations.Detail(e)}, o.DryRun))
+				errs = append(errs, s.audit(r.Name, auditFindingsAckUnavailable, map[string]any{"pr": d.PR, "lane": d.Lane, "error": integrations.Detail(e)}, o.DryRun))
 			} else {
 				inboxes[d.Lane] = inbox
 			}
@@ -904,9 +907,15 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 		switch {
 		case acked:
 			d.AckedAt, d.AckBy, changed = now, "inbox", true
-			errs = append(errs, s.audit(r.Name, "findings-acked", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "head": d.Head}, o.DryRun))
+			errs = append(errs, s.audit(r.Name, auditFindingsAcked, map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane, "head": d.Head}, o.DryRun))
 		case d.ResentAt.IsZero() && now.Sub(d.SentAt) >= window:
-			if landed || s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+			if landed {
+				continue
+			}
+			if st, err := s.readRoundRuleState(r.Name, pr.Number); err != nil {
+				errs = append(errs, err)
+				continue
+			} else if st.ladderHoldActive(now) {
 				continue
 			}
 			if err := resolve(); err != nil {
@@ -932,13 +941,19 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 				}
 			}
 			if moved {
-				errs = append(errs, s.audit(r.Name, "findings-route-changed", map[string]any{"pr": d.PR, "from": d.Lane, "to": to, "via": route.via}, o.DryRun))
+				errs = append(errs, s.audit(r.Name, auditFindingsRouteChanged, map[string]any{"pr": d.PR, "from": d.Lane, "to": to, "via": route.via}, o.DryRun))
 				d.Lane, d.Via, d.Text = to, route.via, text
 			}
 			d.ResentAt, changed = now, true
-			errs = append(errs, s.audit(r.Name, "findings-resent", map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane}, o.DryRun))
+			errs = append(errs, s.audit(r.Name, auditFindingsResent, map[string]any{"pr": d.PR, "id": d.ID, "lane": d.Lane}, o.DryRun))
 		case !d.ResentAt.IsZero() && d.ReroutedAt.IsZero():
-			if landed || s.loadRoundRuleState(r.Name, pr.Number).ladderHoldActive(now) {
+			if landed {
+				continue
+			}
+			if st, err := s.readRoundRuleState(r.Name, pr.Number); err != nil {
+				errs = append(errs, err)
+				continue
+			} else if st.ladderHoldActive(now) {
 				continue
 			}
 			// The author this delivery went to has finished and left no pane:
@@ -963,7 +978,7 @@ func (s *Service) followUpDeliveries(ctx context.Context, r config.Repo, pr gith
 					continue
 				}
 			}
-			errs = append(errs, s.audit(r.Name, "findings-route-changed", map[string]any{"pr": d.PR, "from": d.Lane, "to": route.lane, "via": route.via}, o.DryRun))
+			errs = append(errs, s.audit(r.Name, auditFindingsRouteChanged, map[string]any{"pr": d.PR, "from": d.Lane, "to": route.lane, "via": route.via}, o.DryRun))
 			d.Lane, d.Via, d.Text, d.ReroutedAt, changed = route.lane, route.via, text, now, true
 		}
 	}
@@ -976,7 +991,7 @@ func (s *Service) auditAmbiguousRoute(r config.Repo, pr int, rt findingsRoute, o
 	if len(rt.ambiguous) == 0 {
 		return nil
 	}
-	return s.audit(r.Name, "findings-route-ambiguous", map[string]any{"pr": pr, "candidates": rt.ambiguous}, o.DryRun)
+	return s.audit(r.Name, auditFindingsRouteAmbiguous, map[string]any{"pr": pr, "candidates": rt.ambiguous}, o.DryRun)
 }
 
 // retargetLane names the new lane in a stored FINDINGS text: the lane in its

@@ -128,7 +128,7 @@ func reviewRounds(history []github.ReviewedPass) (rounds int, patches []string) 
 // settles; it never merges. Like the CI-pending branch it reads the review
 // record best-effort: a failed read costs only the record.
 func (s *Service) settlingVerdict(ctx context.Context, r config.Repo, pr github.Pull, v gateVerdict, reason string) gateVerdict {
-	v.State = "pending"
+	v.State = prstatus.Pending
 	v.Reasons = []string{reason}
 	daemon.PhasesOf(ctx).Settling(reason)
 	s.readReviewRecord(ctx, r, pr, &v)
@@ -381,7 +381,7 @@ func (s *Service) mergeGateWithOptions(ctx context.Context, r config.Repo, pr gi
 }
 
 func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, baseHead string, dryRun bool) (gateVerdict, error) {
-	v := gateVerdict{State: "ready"}
+	v := gateVerdict{State: prstatus.Ready}
 	j, e := s.judgeHead(ctx, r.Name, pr.Head.SHA, p.RequiredChecks, conflicting(pr))
 	if e != nil {
 		return v, e
@@ -405,15 +405,18 @@ func (s *Service) mergeGateResult(ctx context.Context, r config.Repo, pr github.
 		if conflicting(pr) {
 			v.Reasons = append(v.Reasons, "conflict")
 		}
-		v.State = "blocked"
+		v.State = prstatus.Blocked
 		if len(v.Reasons) == 0 {
-			v.State = "pending"
+			v.State = prstatus.Pending
 		}
 		v.Reasons = append(v.Reasons, j.Waiting...)
 		// Keep the CI verdict while independently checking an existing
 		// round hold against the same evidence used after CI settles.
 		s.readReviewRecord(ctx, r, pr, &v)
-		st := s.loadRoundRuleState(r.Name, pr.Number)
+		st, err := s.readRoundRuleState(r.Name, pr.Number)
+		if err != nil {
+			return v, err
+		}
 		if st.held() && (!st.released() || st.HoldCount == 0 || st.reholdDue(v.Review.Rounds, s.Config.Review.RoundRuleReholdEvery())) {
 			review, err := s.mergeGateReview(ctx, r, pr, p, baseHead, v, true, dryRun)
 			if err != nil {
@@ -547,9 +550,9 @@ func (s *Service) mergeGateReview(ctx context.Context, r config.Repo, pr github.
 	}
 	if countErr != nil {
 		if errors.Is(countErr, github.ErrPollSkipped) {
-			v.State = "blocked"
+			v.State = prstatus.Blocked
 			if len(v.Reasons) == 0 {
-				v.State = "pending"
+				v.State = prstatus.Pending
 			}
 			return v, nil
 		}
@@ -559,9 +562,9 @@ func (s *Service) mergeGateReview(ctx context.Context, r config.Repo, pr github.
 	if errors.Is(e, github.ErrPollSkipped) {
 		// The done-marker probe is inside its poll interval: hold the verdict
 		// quiet this round rather than erroring every loop.
-		v.State = "blocked"
+		v.State = prstatus.Blocked
 		if len(v.Reasons) == 0 {
-			v.State = "pending"
+			v.State = prstatus.Pending
 		}
 		return v, nil
 	}
@@ -672,12 +675,12 @@ func (s *Service) mergeGateReview(ctx context.Context, r config.Repo, pr github.
 	}
 	switch {
 	case len(v.Reasons) > 0:
-		v.State = "blocked"
+		v.State = prstatus.Blocked
 		if len(v.Reasons) == 1 && v.Reasons[0] == "author_fixing" {
-			v.State = "pending"
+			v.State = prstatus.Pending
 		}
 	case pr.Mergeable == nil || pr.MergeableState == "unknown":
-		v.State = "pending"
+		v.State = prstatus.Pending
 	}
 	return v, nil
 }

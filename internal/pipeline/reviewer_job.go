@@ -232,11 +232,11 @@ func (x *panewireExecutor) closeReviewerJob(ctx context.Context, rj reviewerJob,
 			return false, e
 		}
 		if alreadyClosedRefusal(e) {
-			return true, s.audit(x.repo.Name, "reviewer-close-skipped", map[string]any{"pr": x.pr.Number, "label": rj.Label, "head": rj.Head, "reason": "already closed"}, false)
+			return true, s.audit(x.repo.Name, auditReviewerCloseSkipped, map[string]any{"pr": x.pr.Number, "label": rj.Label, "head": rj.Head, "reason": "already closed"}, false)
 		}
 		skipped = fleetevent.Redact(integrations.Detail(e))
 	}
-	return false, s.audit(x.repo.Name, "reviewer-close-skipped", map[string]any{"pr": x.pr.Number, "label": rj.Label, "head": rj.Head, "reason": skipped}, false)
+	return false, s.audit(x.repo.Name, auditReviewerCloseSkipped, map[string]any{"pr": x.pr.Number, "label": rj.Label, "head": rj.Head, "reason": skipped}, false)
 }
 
 // alreadyClosedRefusal reports whether panewire refused a job close because the
@@ -307,7 +307,7 @@ func (x *panewireExecutor) closeMovedHeadJob(ctx context.Context, rj reviewerJob
 	if e != nil || !res.JobClosed {
 		return e
 	}
-	return s.audit(x.repo.Name, "reviewer-head-moved", map[string]any{"pr": pr.Number, "old_head": rj.Head, "new_head": pr.Head.SHA, "label": rj.Label}, false)
+	return s.audit(x.repo.Name, auditReviewerHeadMoved, map[string]any{"pr": pr.Number, "old_head": rj.Head, "new_head": pr.Head.SHA, "label": rj.Label}, false)
 }
 
 // closeCollectedJob closes the hk job of a reviewer whose findings mergewake
@@ -478,7 +478,7 @@ func (x *panewireExecutor) reviewerStale(ctx context.Context, rj reviewerJob, st
 	if sent.has(key) {
 		return held
 	}
-	auditErr := s.audit(r.Name, "reviewer-stale", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": rj.Pass, "label": rj.Label, "state": state, "recorded": rj.Recorded, "bound": bound.String()}, false)
+	auditErr := s.audit(r.Name, auditReviewerStale, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "pass": rj.Pass, "label": rj.Label, "state": state, "recorded": rj.Recorded, "bound": bound.String()}, false)
 	reportCtx, cancel := reportContext(ctx)
 	defer cancel()
 	e = s.Notifier.Notify(reportCtx, integrations.Event{

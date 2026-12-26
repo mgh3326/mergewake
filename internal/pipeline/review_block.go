@@ -72,7 +72,7 @@ func (s *Service) reviewBlockFor(ctx context.Context, r config.Repo, pr github.P
 		if pr.Head.Ref == github.RecoveryBranch && strings.EqualFold(pr.Head.Repo.FullName, r.Name) && trailer(pr.Body, "Mergewake-Recovery") != "" {
 			state, err := s.ledger().Read()
 			if err != nil {
-				_ = s.audit(r.Name, "recovery-ledger-read-error", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "error": err.Error()}, false)
+				_ = s.audit(r.Name, auditRecoveryLedgerReadError, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "error": err.Error()}, false)
 				return reviewBlock{}, false
 			}
 			for _, outcome := range state.Latest {
@@ -194,7 +194,7 @@ func (s *Service) notifyReviewBlock(ctx context.Context, r config.Repo, pr githu
 		if audited.has(key) {
 			return nil
 		}
-		if e = s.audit(r.Name, "review-blocked-suppressed", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "outcome": b.reason, "reason": "same PR body already notified"}, false); e != nil {
+		if e = s.audit(r.Name, auditReviewBlockedSuppressed, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "outcome": b.reason, "reason": "same PR body already notified"}, false); e != nil {
 			return e
 		}
 		return audited.add(key)
@@ -217,7 +217,7 @@ func (s *Service) notifyReviewBlock(ctx context.Context, r config.Repo, pr githu
 	if e = sent.add(key); e != nil {
 		return e
 	}
-	return s.audit(r.Name, "review-blocked", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "outcome": b.reason, "lane": lane, "via": via}, false)
+	return s.audit(r.Name, auditReviewBlocked, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "outcome": b.reason, "lane": lane, "via": via}, false)
 }
 
 // blockLane is the lane a review block goes to. A missing trailer and an

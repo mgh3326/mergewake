@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -620,7 +621,8 @@ func (q *Queue) pump() {
 			waiting[e.key.Repo] = append(waiting[e.key.Repo], e)
 		}
 	}
-	for repo, list := range waiting {
+	for _, repo := range slices.Sorted(maps.Keys(waiting)) {
+		list := waiting[repo]
 		slices.SortFunc(list, func(a, b *entry) int { return int(a.seq) - int(b.seq) })
 		st := q.repo(repo)
 		if q.Cap <= 0 || len(list) <= q.Cap-st.slots {

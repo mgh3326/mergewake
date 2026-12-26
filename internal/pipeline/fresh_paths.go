@@ -104,5 +104,5 @@ func (s *Service) updateFreshPathBranch(ctx context.Context, r config.Repo, pr g
 			refusal = s.recordFreshUpdateRefusal(r.Name, pr.Number, pr.Head.SHA, rec.Error)
 		}
 	}
-	return errors.Join(refusal, s.audit(r.Name, "fresh-path-update", rec, false))
+	return errors.Join(refusal, s.audit(r.Name, auditFreshPathUpdate, rec, false))
 }

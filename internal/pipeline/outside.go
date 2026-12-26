@@ -666,9 +666,14 @@ func (s *Service) auditOutsideFindings(r config.Repo, pr github.Pull, v gateVerd
 	}
 	path := s.outsideAuditFile(r.Name, pr.Number)
 	prev := map[string]string{}
-	_, _ = fsutil.ReadJSON(path, &prev)
-	next := make(map[string]string, len(v.Outside))
 	var errs []error
+	if _, err := fsutil.ReadJSON(path, &prev); err != nil {
+		// The file only avoids repeated audit lines: report the loss, audit
+		// every finding again and replace it below.
+		errs = append(errs, fmt.Errorf("read %s: %w", path, err))
+		prev = map[string]string{}
+	}
+	next := make(map[string]string, len(v.Outside))
 	changed := false
 	for _, f := range v.Outside {
 		next[f.Ref] = f.State
@@ -676,7 +681,7 @@ func (s *Service) auditOutsideFindings(r config.Repo, pr github.Pull, v gateVerd
 			continue
 		}
 		changed = true
-		if err := s.audit(r.Name, "outside-finding", map[string]any{
+		if err := s.audit(r.Name, auditOutsideFinding, map[string]any{
 			"pr":       pr.Number,
 			"ref":      f.Ref,
 			"path":     f.Path,

@@ -213,7 +213,7 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 		// a failed append leaves the next evaluation to write it again.
 		if !state.DeferredNext.Equal(state.Next) {
 			row := map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "next": state.Next.UTC().Format(time.RFC3339), "failures": state.Failures, "last_error": state.LastError}
-			if s.audit(r.Name, "review-retry-deferred", row, false) == nil {
+			if s.audit(r.Name, auditReviewRetryDeferred, row, false) == nil {
 				state.DeferredNext = state.Next
 				if err := fsutil.WriteJSON(file, state); err != nil {
 					return err
@@ -298,7 +298,7 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 			state.Next = until
 		}
 		for _, limited := range class.rateLimits {
-			_ = s.audit(r.Name, "review-post-rate-limited", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "until": limited.Until.UTC().Format(time.RFC3339), "secondary": limited.Secondary}, false)
+			_ = s.audit(r.Name, auditReviewPostRateLimited, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "until": limited.Until.UTC().Format(time.RFC3339), "secondary": limited.Secondary}, false)
 		}
 		if !class.real && !class.collection && len(class.quotas) == 0 && !class.roundHold && !class.pending {
 			state.RateLimited = true
@@ -334,7 +334,7 @@ func (s *Service) RetryReview(ctx context.Context, r config.Repo, pr github.Pull
 			if d := errorDetailOf(f.err); d != "" {
 				row["detail"] = d
 			}
-			_ = s.audit(r.Name, "review-failed", row, false)
+			_ = s.audit(r.Name, auditReviewFailed, row, false)
 		}
 		state.LastError = lastFailureText(class.failures, s.Config.Review.Login)
 	}
@@ -440,7 +440,7 @@ func (s *Service) reviewRetryHold(ctx context.Context, r config.Repo, file strin
 	}
 	// The flag is set, and the state written, only once the row is in the
 	// journal: a failed append leaves the next evaluation to write it again.
-	if err := s.audit(r.Name, "review-retry-waiting", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "reason": reason, "failures": state.Failures}, false); err != nil {
+	if err := s.audit(r.Name, auditReviewRetryWaiting, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "reason": reason, "failures": state.Failures}, false); err != nil {
 		return false, nil
 	}
 	*audited = true
@@ -502,7 +502,7 @@ func (s *Service) escalateReviewFailure(ctx context.Context, r config.Repo, pr g
 	}
 	if toolErr != nil {
 		row := map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "lane": tool, "error": reviewErrorText(toolErr)}
-		if aerr := s.audit(r.Name, "review-retry-tool-notice-failed", row, false); aerr != nil && s.Log != nil {
+		if aerr := s.audit(r.Name, auditReviewRetryToolNoticeFailed, row, false); aerr != nil && s.Log != nil {
 			s.Log.Warn("review retry tool notice audit failed", "pr", pr.Number, "error", aerr)
 		}
 	}

@@ -148,7 +148,7 @@ func (s *Service) EscalateConflict(ctx context.Context, r config.Repo, pr github
 			if e = fsutil.WriteJSON(file, st); e != nil {
 				return e
 			}
-			return s.audit(r.Name, "conflict-esc-owner-suppressed", map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "owner was already notified for PR"}, false)
+			return s.audit(r.Name, auditConflictEscOwnerSuppressed, map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "owner was already notified for PR"}, false)
 		}
 		return nil
 	}
@@ -216,7 +216,7 @@ func (s *Service) EscalateConflict(ctx context.Context, r config.Repo, pr github
 			if writeErr := fsutil.WriteJSON(file, st); writeErr != nil {
 				return errors.Join(err, writeErr)
 			}
-			return errors.Join(err, s.audit(r.Name, "conflict-esc-failed", map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "event_id": p.EventID, "lane": lane, "error": p.LastError}, false))
+			return errors.Join(err, s.audit(r.Name, auditConflictEscFailed, map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "event_id": p.EventID, "lane": lane, "error": p.LastError}, false))
 		}
 		delete(st.Pending, head)
 		st.Delivered[head] = conflictEscReceipt{EventID: p.EventID, Lane: lane, Via: via, At: now}
@@ -227,7 +227,7 @@ func (s *Service) EscalateConflict(ctx context.Context, r config.Repo, pr github
 		if err = fsutil.WriteJSON(file, st); err != nil {
 			return err
 		}
-		if err = s.audit(r.Name, "conflict-esc", map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "lane": lane, "via": via, "event_id": p.EventID}, false); err != nil {
+		if err = s.audit(r.Name, auditConflictEsc, map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "lane": lane, "via": via, "event_id": p.EventID}, false); err != nil {
 			return err
 		}
 	} else if authorDelivered && !st.AuthorSuppressed[head] {
@@ -235,7 +235,7 @@ func (s *Service) EscalateConflict(ctx context.Context, r config.Repo, pr github
 		if err = fsutil.WriteJSON(file, st); err != nil {
 			return err
 		}
-		if err = s.audit(r.Name, "conflict-esc-suppressed", map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "author already notified for head"}, false); err != nil {
+		if err = s.audit(r.Name, auditConflictEscSuppressed, map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "author already notified for head"}, false); err != nil {
 			return err
 		}
 	} else if authorGone && st.OwnerSent && !authorDelivered && !st.Suppressed[head] {
@@ -243,7 +243,7 @@ func (s *Service) EscalateConflict(ctx context.Context, r config.Repo, pr github
 		if err = fsutil.WriteJSON(file, st); err != nil {
 			return err
 		}
-		if err = s.audit(r.Name, "conflict-esc-suppressed", map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "owner already notified while author route was gone"}, false); err != nil {
+		if err = s.audit(r.Name, auditConflictEscSuppressed, map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "owner already notified while author route was gone"}, false); err != nil {
 			return err
 		}
 	}
@@ -255,7 +255,7 @@ func (s *Service) EscalateConflict(ctx context.Context, r config.Repo, pr github
 		if err = fsutil.WriteJSON(file, st); err != nil {
 			return err
 		}
-		return s.audit(r.Name, "conflict-esc-owner-suppressed", map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "owner was already notified for PR"}, false)
+		return s.audit(r.Name, auditConflictEscOwnerSuppressed, map[string]any{"repo": r.Name, "pr": pr.Number, "head": head, "reason": "owner was already notified for PR"}, false)
 	}
 	return nil
 }
@@ -281,7 +281,7 @@ func (s *Service) sendConflictOwner(ctx context.Context, file string, st *confli
 		if writeErr := fsutil.WriteJSON(file, st); writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
-		return errors.Join(err, s.audit(r.Name, "conflict-esc-failed", map[string]any{"repo": r.Name, "pr": pr, "head": head, "event_id": p.EventID, "lane": p.Pinned, "kind": "owner", "error": p.LastError}, false))
+		return errors.Join(err, s.audit(r.Name, auditConflictEscFailed, map[string]any{"repo": r.Name, "pr": pr, "head": head, "event_id": p.EventID, "lane": p.Pinned, "kind": "owner", "error": p.LastError}, false))
 	}
 	eventID, lane := p.EventID, p.Pinned
 	st.OwnerPending = nil
@@ -290,7 +290,7 @@ func (s *Service) sendConflictOwner(ctx context.Context, file string, st *confli
 	if err := fsutil.WriteJSON(file, st); err != nil {
 		return err
 	}
-	return s.audit(r.Name, "conflict-esc-owner", map[string]any{"repo": r.Name, "pr": pr, "head": head, "lane": lane, "event_id": eventID, "reason": reason}, false)
+	return s.audit(r.Name, auditConflictEscOwner, map[string]any{"repo": r.Name, "pr": pr, "head": head, "lane": lane, "event_id": eventID, "reason": reason}, false)
 }
 
 // escalable reports whether pr is one the ESC is for: open, not merged, and

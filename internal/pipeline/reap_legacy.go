@@ -138,7 +138,7 @@ func legacyVerdict(v reap.WorktreeRemoveResult) (result, reason string) {
 func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o Options) (retErr error) {
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, s.audit(r.Name, "reap-legacy-error", map[string]any{"error": retErr.Error()}, o.DryRun))
+			retErr = errors.Join(retErr, s.audit(r.Name, auditReapLegacyError, map[string]any{"error": retErr.Error()}, o.DryRun))
 		}
 	}()
 	if !s.Config.Reap.Enabled {
@@ -321,7 +321,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 			errs = append(errs, e)
 		}
 	}
-	return errors.Join(append(errs, s.audit(r.Name, "reap-legacy", map[string]any{"host": host, "apply": acting, "reach": reach}, o.DryRun))...)
+	return errors.Join(append(errs, s.audit(r.Name, auditReapLegacy, map[string]any{"host": host, "apply": acting, "reach": reach}, o.DryRun))...)
 }
 
 // sameRepoHead reports whether PR p's head branch lives in repo itself. A fork's

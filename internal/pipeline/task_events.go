@@ -55,7 +55,7 @@ func auditTaskEvent(s *Service, r config.Repo, row taskEventRecord, task string,
 	} else {
 		row.Result = &result
 	}
-	_ = s.audit(r.Name, "hk-task-event", row, false)
+	_ = s.audit(r.Name, auditHKTaskEvent, row, false)
 }
 
 // fieldsRefusedRecord is the audit row of an hk that answered 400 to the
@@ -142,7 +142,7 @@ func (s *Service) postTaskEventWith(ctx context.Context, r config.Repo, pr githu
 	tasks, err := s.eventTasks(ctx, r, pr, source)
 	if err != nil {
 		row.Error = "task trailer unreadable: " + err.Error()
-		_ = s.audit(r.Name, "hk-task-event", row, false)
+		_ = s.audit(r.Name, auditHKTaskEvent, row, false)
 		return postUnreadable
 	}
 	if len(tasks) == 0 {
@@ -156,11 +156,11 @@ func (s *Service) postTaskEventWith(ctx context.Context, r config.Repo, pr githu
 			bad := row
 			bad.Task = task
 			bad.Error = "task ID out of range; not posted"
-			_ = s.audit(r.Name, "hk-task-event", bad, false)
+			_ = s.audit(r.Name, auditHKTaskEvent, bad, false)
 			continue
 		}
 		if len(ids) == integrations.MaxEventTasks {
-			_ = s.audit(r.Name, "hk-task-event", cappedTaskRecord{Source: source, Task: task, SourceRef: row.SourceRef, Error: "tasks-capped"}, false)
+			_ = s.audit(r.Name, auditHKTaskEvent, cappedTaskRecord{Source: source, Task: task, SourceRef: row.SourceRef, Error: "tasks-capped"}, false)
 			continue
 		}
 		ids, validTasks = append(ids, id), append(validTasks, task)
@@ -206,7 +206,7 @@ func (s *Service) postTaskEventWith(ctx context.Context, r config.Repo, pr githu
 		}
 		auditTaskEvent(s, r, row, task, taskResult, postErr)
 		if postErr == nil && res.FieldsRefused != "" && i == 0 {
-			_ = s.audit(r.Name, "task-event-fields-refused", fieldsRefusedRecord{Source: source, Task: task, SourceRef: row.SourceRef, Code: res.FieldsRefused, Field: res.FieldsRefusedField, Message: res.FieldsRefusedMessage, Resend: res.FieldsResend}, false)
+			_ = s.audit(r.Name, auditTaskEventFieldsRefused, fieldsRefusedRecord{Source: source, Task: task, SourceRef: row.SourceRef, Code: res.FieldsRefused, Field: res.FieldsRefusedField, Message: res.FieldsRefusedMessage, Resend: res.FieldsResend}, false)
 		}
 	}
 	return postSent
@@ -225,7 +225,7 @@ func (s *Service) hkReviews(repo string, row taskEventRecord, reviews []integrat
 			if drop != "" {
 				a.Action, a.Reason = "dropped", drop
 			}
-			_ = s.audit(repo, "task-event-review-record", a, false)
+			_ = s.audit(repo, auditTaskEventReviewRecord, a, false)
 		}
 		if drop == "" && len(kept) < integrations.MaxReviewRecords {
 			kept = append(kept, fit)
@@ -490,7 +490,7 @@ func (s *Service) auditRoundFindingFacts(repo string, pr int, head string, pass,
 		if sent.has(key) {
 			continue
 		}
-		if err := s.audit(repo, "review-round-finding", map[string]any{"pr": pr, "head": head, "pass": pass, "round": round, "path": fact.Path, "line": fact.Line, "title": fact.Title, "severity": fact.Severity, "added_after_first_head": fact.AddedAfterFirst, "repeats_earlier_thread": fact.RepeatsEarlier, "disputes_earlier_reply": fact.DisputesEarlierReply}, false); err != nil {
+		if err := s.audit(repo, auditReviewRoundFinding, map[string]any{"pr": pr, "head": head, "pass": pass, "round": round, "path": fact.Path, "line": fact.Line, "title": fact.Title, "severity": fact.Severity, "added_after_first_head": fact.AddedAfterFirst, "repeats_earlier_thread": fact.RepeatsEarlier, "disputes_earlier_reply": fact.DisputesEarlierReply}, false); err != nil {
 			return err
 		}
 		if err := sent.add(key); err != nil {
@@ -589,7 +589,7 @@ func (s *Service) observeRevertTaskEvent(ctx context.Context, r config.Repo, p g
 	s.postOnce(ctx, r, revertEventKey(r.Name, revertPR), func() bool {
 		recovery, e := s.GH.Pull(ctx, r.Name, revertPR)
 		if e != nil {
-			_ = s.audit(r.Name, "hk-task-event", taskEventRecord{Source: integrations.SourceRevert, SourceRef: prURL(r.Name, revertPR), Error: "revert PR unreadable: " + e.Error()}, false)
+			_ = s.audit(r.Name, auditHKTaskEvent, taskEventRecord{Source: integrations.SourceRevert, SourceRef: prURL(r.Name, revertPR), Error: "revert PR unreadable: " + e.Error()}, false)
 			return false
 		}
 		if recovery.MergedAt == nil {
@@ -623,7 +623,7 @@ func (s *Service) taskEventLock(repo, key string) (unlock func(), free bool, err
 func (s *Service) postOnce(ctx context.Context, r config.Repo, key string, post func() bool) {
 	unlock, free, e := s.taskEventLock(r.Name, key)
 	if e != nil {
-		_ = s.audit(r.Name, "hk-task-event", taskEventRecord{SourceRef: key, Error: "event lock unavailable: " + e.Error()}, false)
+		_ = s.audit(r.Name, auditHKTaskEvent, taskEventRecord{SourceRef: key, Error: "event lock unavailable: " + e.Error()}, false)
 		return
 	}
 	if !free {
@@ -634,13 +634,13 @@ func (s *Service) postOnce(ctx context.Context, r config.Repo, key string, post 
 	// any earlier read.
 	sent, e := s.taskEventKeys(r.Name)
 	if e != nil {
-		_ = s.audit(r.Name, "hk-task-event", taskEventRecord{SourceRef: key, Error: "sent keys unreadable: " + e.Error()}, false)
+		_ = s.audit(r.Name, auditHKTaskEvent, taskEventRecord{SourceRef: key, Error: "sent keys unreadable: " + e.Error()}, false)
 		return
 	}
 	if sent.has(key) || !post() {
 		return
 	}
 	if e = sent.add(key); e != nil {
-		_ = s.audit(r.Name, "hk-task-event", taskEventRecord{SourceRef: key, Error: "sent key not saved: " + e.Error()}, false)
+		_ = s.audit(r.Name, auditHKTaskEvent, taskEventRecord{SourceRef: key, Error: "sent key not saved: " + e.Error()}, false)
 	}
 }

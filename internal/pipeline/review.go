@@ -145,33 +145,34 @@ func (f *passFailure) Unwrap() error { return f.err }
 // changes, two for blocking paths. Panewire runs each pass in a reviewer pane. A pass the executor did not produce fails the run with
 // ErrReviewUnavailable; RetryReview backs off and runs the review again.
 func (s *Service) Review(ctx context.Context, r config.Repo, n int, family string, o Options) error {
+	run := &reviewRun{s: s, r: r, n: n, family: family, o: o}
 	unlock, e := s.lockReview(ctx, r.Name, n)
 	if e != nil {
 		return e
 	}
 	defer unlock()
-	pr, e := s.GH.Pull(ctx, r.Name, n)
+	run.pr, e = s.GH.Pull(ctx, r.Name, n)
 	if e != nil {
 		return e
 	}
 	if !o.Observed {
-		if e = s.AuditObserveError(r, pr, s.ObservePR(ctx, r, pr, o), o); e != nil {
+		if e = s.AuditObserveError(r, run.pr, s.ObservePR(ctx, r, run.pr, o), o); e != nil {
 			return e
 		}
 	}
-	if pr.State != "open" || pr.Draft {
+	if run.pr.State != "open" || run.pr.Draft {
 		return errors.New("review requires an open, ready PR")
 	}
 	// Closes a replaced reviewer still owes from an earlier pass: a close that
 	// did not land is retried here, whether or not reap is enabled. Only a
 	// cancelled run stops the review.
-	if e = (&panewireExecutor{s: s, repo: r, pr: pr}).retryReplacedCloses(ctx); e != nil && ctx.Err() != nil {
+	if e = (&panewireExecutor{s: s, repo: r, pr: run.pr}).retryReplacedCloses(ctx); e != nil && ctx.Err() != nil {
 		return e
 	}
-	if s.isRoundHoldActive(ctx, r, pr) {
+	if s.isRoundHoldActive(ctx, r, run.pr) {
 		return ErrReviewHeld
 	}
-	needed, settled, e := s.reviewPassesNeeded(ctx, r, pr)
+	needed, settled, e := s.reviewPassesNeeded(ctx, r, run.pr)
 	if e != nil {
 		return e
 	}
@@ -186,164 +187,15 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 	if e != nil {
 		return e
 	}
-	receipts := passesFor(history, pr.Head.SHA)
-	// A review covers a patch, not a SHA. A head whose patch id equals a
-	// reviewed head's, such as the same patch after the base was merged into it,
-	// inherits that review: it gets its completion marker and no pass is
-	// scheduled. An unreadable diff leaves the patch unknown, which equals
-	// nothing, so the head is reviewed on its own.
-	var diff, patch string
-	var src diffResult
-	if _, own := distinctPasses(receipts, needed); !own {
-		var diffErr error
-		if src, diffErr = s.reviewDiff(ctx, r, pr); diffErr == nil && src.text != "" {
-			diff = src.text
-			patch = s.rememberPatch(patchKey(r.Name, n, pr.Head.SHA), reviewPatchID(diff))
-		}
-		from, inherited, ok := inheritedPasses(history, patch, pr.Head.SHA, needed)
-		if !ok {
-			from, inherited, ok, e = s.cleanBaseMergePasses(ctx, r, pr, history, needed)
-			if e != nil {
-				return e
-			}
-		}
-		if ok {
-			if e = s.recordReviewBlock(r.Name, n, pr.Head.SHA, "", o.DryRun); e != nil {
-				return e
-			}
-			// The counted passes are the inherited head's: same_family is
-			// computed over them alone.
-			if e = s.recordHeadSameFamily(r.Name, n, pr.Head.SHA, inherited, o.DryRun); e != nil {
-				return e
-			}
-			if o.Acting() {
-				if e = s.markDone(ctx, r.Name, n, pr.Head.SHA); e != nil {
-					return e
-				}
-			}
-			return s.Print(map[string]any{"action": "inherited-review", "head": pr.Head.SHA, "inherited_from": from, "patch_id": patch, "needed": needed})
-		}
+	receipts := passesFor(history, run.pr.Head.SHA)
+	if end := run.inheritReview(ctx, needed, history, receipts); end != nil {
+		return end.err
 	}
-	familySource := "flag"
-	// A completed head needs no author identity; missing passes do.
-	_, complete := distinctPasses(receipts, needed)
-	if !complete {
-		if b, blocked := s.reviewBlockFor(ctx, r, pr); blocked {
-			return s.blockReview(ctx, r, pr, b, o)
-		}
-		state, err := s.ledger().Read()
-		if err != nil {
-			return err
-		}
-		if state.Latest[outcomes.Key(r.Name, n)].ReviewBlocked[pr.Head.SHA] == blockSecretLike {
-			return s.blockReview(ctx, r, pr, secretLikeBlock, o)
-		}
+	if end := run.identifyAuthor(ctx, needed, receipts); end != nil {
+		return end.err
 	}
-	if e = s.recordReviewBlock(r.Name, n, pr.Head.SHA, "", o.DryRun); e != nil {
-		return e
-	}
-	if !complete {
-		if family == "" {
-			f, e := s.prTrailer(ctx, r, pr, "Mergewake-Author-Family", familyValue.MatchString)
-			if e != nil {
-				return e
-			}
-			if f != "" {
-				family, familySource = f, "trailer"
-			}
-		}
-		profileTrailer, e := s.prTrailer(ctx, r, pr, "Mergewake-Author-Profile", nil)
-		if e != nil {
-			return e
-		}
-		author := strings.SplitN(profileTrailer, "@", 2)
-		if len(author) == 2 {
-			if profile, ok := s.Config.Review.Profiles[author[0]]; ok {
-				if family != "" && config.CanonicalFamily(family) != config.CanonicalFamily(profile.Family) {
-					if familySource != "trailer" {
-						// A --family flag is the operator's to fix, not the PR author's.
-						return errors.New("author family conflicts with configured profile")
-					}
-					return s.blockReview(ctx, r, pr, familyConflictBlock(pr, family, author[0], profile.Family), o)
-				}
-				family, familySource = profile.Family, "profile"
-			}
-		}
-		if family == "" {
-			c, e := s.headCommit(ctx, r, pr)
-			if e != nil {
-				return e
-			}
-			if inferred := inferAuthorFamily(c); inferred != "" {
-				family, familySource = inferred, "commit"
-			}
-		}
-		if family == "" && s.Config.Review.DefaultFamily != "" {
-			family, familySource = s.Config.Review.DefaultFamily, "default"
-		}
-		family = config.CanonicalFamily(family)
-		if family == "" {
-			if s.fleetAuthor(pr.User.Login) {
-				return s.blockReview(ctx, r, pr, reviewBlock{blockUnknownFamily, "Add `Mergewake-Author-Family: <family>` to the PR body. The head commit trailer also works."}, o)
-			}
-			return fmt.Errorf("%w: %s", ErrReviewUnavailable, familyRequired)
-		}
-	}
-	posted := map[int]github.PassReceipt{}
-	for _, receipt := range receipts {
-		posted[receipt.Pass] = receipt
-	}
-	// runReceipts is every receipt the head carries once this run ends: the
-	// passes already posted plus the ones this run produces. The outcome's
-	// same_family is computed over it when the run completes.
-	runReceipts := maps.Clone(posted)
-	missing, pending := []int{}, []int{}
-	for i := 1; i <= needed; i++ {
-		if _, ok := posted[i]; ok {
-			continue
-		}
-		ttl, e := s.reviewLeaseTTL()
-		if e != nil {
-			return e
-		}
-		leaseSHA, claimed, e := s.GH.ReviewLease(ctx, r.Name, claimRef(n, pr.Head.SHA, i), ttl)
-		if e != nil {
-			return e
-		}
-		if claimed {
-			x := &panewireExecutor{s: s, repo: r, pr: pr}
-			job, own, err := x.ownReviewerJob(i)
-			if err != nil {
-				return err
-			}
-			if own && job.LeaseSHA != "" && job.LeaseSHA == leaseSHA {
-				missing = append(missing, i)
-				continue
-			}
-			pending = append(pending, i)
-		} else {
-			missing = append(missing, i)
-		}
-	}
-	if len(missing) == 0 {
-		action := "review-pending"
-		if len(pending) == 0 {
-			action = "already-reviewed"
-			round := 0
-			for _, receipt := range posted {
-				round = max(round, receipt.Round)
-			}
-			s.notifyCompletedLateRound(ctx, r, pr, round, posted, nil)
-			if e = s.recordHeadSameFamily(r.Name, n, pr.Head.SHA, slices.Collect(maps.Values(posted)), o.DryRun); e != nil {
-				return e
-			}
-			if o.Acting() {
-				if e = s.markDone(ctx, r.Name, n, pr.Head.SHA); e != nil {
-					return e
-				}
-			}
-		}
-		return s.Print(map[string]any{"action": action, "head": pr.Head.SHA, "passes": len(posted), "needed": needed})
+	if end := run.findMissing(ctx, needed, receipts); end != nil {
+		return end.err
 	}
 	timeout, e := config.Duration(s.Config.Review.Timeout)
 	if e != nil {
@@ -351,30 +203,223 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	grade := s.Config.Review.DefaultGrade
-	if grade == "" {
-		grade = "B"
+	if end := run.planPasses(ctx, needed, history); end != nil {
+		return end.err
 	}
-	g, e := s.prTrailer(ctx, r, pr, "Mergewake-Grade", nil)
+	if end := run.prepareRound(ctx, history, timeout); end != nil {
+		return end.err
+	}
+	// The review event is posted when the run ends, before the deadline above is
+	// cancelled, so a slow hk never spends the reviewers' deadline.
+	defer run.postEvent(ctx)
+	return run.runPasses(ctx, needed)
+}
+
+// inheritReview completes a head whose patch an earlier head was reviewed at.
+// It runs no pass.
+func (run *reviewRun) inheritReview(ctx context.Context, needed int, history []github.ReviewedPass, receipts []github.PassReceipt) *stepEnd {
+	var e error
+	// A review covers a patch, not a SHA. A head whose patch id equals a
+	// reviewed head's, such as the same patch after the base was merged into it,
+	// inherits that review: it gets its completion marker and no pass is
+	// scheduled. An unreadable diff leaves the patch unknown, which equals
+	// nothing, so the head is reviewed on its own.
+	if _, own := distinctPasses(receipts, needed); !own {
+		var diffErr error
+		if run.src, diffErr = run.s.reviewDiff(ctx, run.r, run.pr); diffErr == nil && run.src.text != "" {
+			run.diff = run.src.text
+			run.patch = run.s.rememberPatch(patchKey(run.r.Name, run.n, run.pr.Head.SHA), reviewPatchID(run.diff))
+		}
+		from, inherited, ok := inheritedPasses(history, run.patch, run.pr.Head.SHA, needed)
+		if !ok {
+			from, inherited, ok, e = run.s.cleanBaseMergePasses(ctx, run.r, run.pr, history, needed)
+			if e != nil {
+				return endStep(e)
+			}
+		}
+		if ok {
+			if e = run.s.recordReviewBlock(run.r.Name, run.n, run.pr.Head.SHA, "", run.o.DryRun); e != nil {
+				return endStep(e)
+			}
+			// The counted passes are the inherited head's: same_family is
+			// computed over them alone.
+			if e = run.s.recordHeadSameFamily(run.r.Name, run.n, run.pr.Head.SHA, inherited, run.o.DryRun); e != nil {
+				return endStep(e)
+			}
+			if run.o.Acting() {
+				if e = run.s.markDone(ctx, run.r.Name, run.n, run.pr.Head.SHA); e != nil {
+					return endStep(e)
+				}
+			}
+			return endStep(run.s.Print(map[string]any{"action": "inherited-review", "head": run.pr.Head.SHA, "inherited_from": from, "patch_id": run.patch, "needed": needed}))
+		}
+	}
+	return nil
+}
+
+// identifyAuthor settles the author's family, which a missing pass needs, and
+// stops a blocked review.
+func (run *reviewRun) identifyAuthor(ctx context.Context, needed int, receipts []github.PassReceipt) *stepEnd {
+	var e error
+	run.familySource = "flag"
+	// A completed head needs no author identity; missing passes do.
+	_, complete := distinctPasses(receipts, needed)
+	if !complete {
+		if b, blocked := run.s.reviewBlockFor(ctx, run.r, run.pr); blocked {
+			return endStep(run.s.blockReview(ctx, run.r, run.pr, b, run.o))
+		}
+		state, err := run.s.ledger().Read()
+		if err != nil {
+			return endStep(err)
+		}
+		if state.Latest[outcomes.Key(run.r.Name, run.n)].ReviewBlocked[run.pr.Head.SHA] == blockSecretLike {
+			return endStep(run.s.blockReview(ctx, run.r, run.pr, secretLikeBlock, run.o))
+		}
+	}
+	if e = run.s.recordReviewBlock(run.r.Name, run.n, run.pr.Head.SHA, "", run.o.DryRun); e != nil {
+		return endStep(e)
+	}
+	if !complete {
+		if run.family == "" {
+			f, e := run.s.prTrailer(ctx, run.r, run.pr, "Mergewake-Author-Family", familyValue.MatchString)
+			if e != nil {
+				return endStep(e)
+			}
+			if f != "" {
+				run.family, run.familySource = f, "trailer"
+			}
+		}
+		profileTrailer, e := run.s.prTrailer(ctx, run.r, run.pr, "Mergewake-Author-Profile", nil)
+		if e != nil {
+			return endStep(e)
+		}
+		author := strings.SplitN(profileTrailer, "@", 2)
+		if len(author) == 2 {
+			if profile, ok := run.s.Config.Review.Profiles[author[0]]; ok {
+				if run.family != "" && config.CanonicalFamily(run.family) != config.CanonicalFamily(profile.Family) {
+					if run.familySource != "trailer" {
+						// A --family flag is the operator's to fix, not the PR author's.
+						return endStep(errors.New("author family conflicts with configured profile"))
+					}
+					return endStep(run.s.blockReview(ctx, run.r, run.pr, familyConflictBlock(run.pr, run.family, author[0], profile.Family), run.o))
+				}
+				run.family, run.familySource = profile.Family, "profile"
+			}
+		}
+		if run.family == "" {
+			c, e := run.s.headCommit(ctx, run.r, run.pr)
+			if e != nil {
+				return endStep(e)
+			}
+			if inferred := inferAuthorFamily(c); inferred != "" {
+				run.family, run.familySource = inferred, "commit"
+			}
+		}
+		if run.family == "" && run.s.Config.Review.DefaultFamily != "" {
+			run.family, run.familySource = run.s.Config.Review.DefaultFamily, "default"
+		}
+		run.family = config.CanonicalFamily(run.family)
+		if run.family == "" {
+			if run.s.fleetAuthor(run.pr.User.Login) {
+				return endStep(run.s.blockReview(ctx, run.r, run.pr, reviewBlock{blockUnknownFamily, "Add `Mergewake-Author-Family: <family>` to the PR body. The head commit trailer also works."}, run.o))
+			}
+			return endStep(fmt.Errorf("%w: %s", ErrReviewUnavailable, familyRequired))
+		}
+	}
+	return nil
+}
+
+// findMissing sorts the unposted passes into those to run and those another run
+// holds. A head with none to run ends here.
+func (run *reviewRun) findMissing(ctx context.Context, needed int, receipts []github.PassReceipt) *stepEnd {
+	var e error
+	run.posted = map[int]github.PassReceipt{}
+	for _, receipt := range receipts {
+		run.posted[receipt.Pass] = receipt
+	}
+	// runReceipts is every receipt the head carries once this run ends: the
+	// passes already posted plus the ones this run produces. The outcome's
+	// same_family is computed over it when the run completes.
+	run.runReceipts = maps.Clone(run.posted)
+	run.missing, run.pending = []int{}, []int{}
+	for i := 1; i <= needed; i++ {
+		if _, ok := run.posted[i]; ok {
+			continue
+		}
+		ttl, e := run.s.reviewLeaseTTL()
+		if e != nil {
+			return endStep(e)
+		}
+		leaseSHA, claimed, e := run.s.GH.ReviewLease(ctx, run.r.Name, claimRef(run.n, run.pr.Head.SHA, i), ttl)
+		if e != nil {
+			return endStep(e)
+		}
+		if claimed {
+			x := &panewireExecutor{s: run.s, repo: run.r, pr: run.pr}
+			job, own, err := x.ownReviewerJob(i)
+			if err != nil {
+				return endStep(err)
+			}
+			if own && job.LeaseSHA != "" && job.LeaseSHA == leaseSHA {
+				run.missing = append(run.missing, i)
+				continue
+			}
+			run.pending = append(run.pending, i)
+		} else {
+			run.missing = append(run.missing, i)
+		}
+	}
+	if len(run.missing) == 0 {
+		action := "review-pending"
+		if len(run.pending) == 0 {
+			action = "already-reviewed"
+			round := 0
+			for _, receipt := range run.posted {
+				round = max(round, receipt.Round)
+			}
+			run.s.notifyCompletedLateRound(ctx, run.r, run.pr, round, run.posted, nil)
+			if e = run.s.recordHeadSameFamily(run.r.Name, run.n, run.pr.Head.SHA, slices.Collect(maps.Values(run.posted)), run.o.DryRun); e != nil {
+				return endStep(e)
+			}
+			if run.o.Acting() {
+				if e = run.s.markDone(ctx, run.r.Name, run.n, run.pr.Head.SHA); e != nil {
+					return endStep(e)
+				}
+			}
+		}
+		return endStep(run.s.Print(map[string]any{"action": action, "head": run.pr.Head.SHA, "passes": len(run.posted), "needed": needed}))
+	}
+	return nil
+}
+
+// planPasses settles the grade and each pass's lens. A dry run ends with the
+// plan.
+func (run *reviewRun) planPasses(ctx context.Context, needed int, history []github.ReviewedPass) *stepEnd {
+	var e error
+	run.grade = run.s.Config.Review.DefaultGrade
+	if run.grade == "" {
+		run.grade = "B"
+	}
+	g, e := run.s.prTrailer(ctx, run.r, run.pr, "Mergewake-Grade", nil)
 	if e != nil {
-		return e
+		return endStep(e)
 	}
 	if g != "" {
-		grade = g
+		run.grade = g
 	}
-	if !config.ValidGrade(grade) {
-		return errors.New("invalid PR review grade")
+	if !config.ValidGrade(run.grade) {
+		return endStep(errors.New("invalid PR review grade"))
 	}
 	// Round one asks for a reviewer a grade up from config: what it misses is
 	// merged, because later rounds read only the delta. Every later round asks
 	// at the PR grade, as before.
-	firstRound := firstReviewRound(history, pr.Head.SHA)
-	gradeAsked := s.firstRoundGrade(grade, firstRound)
-	var plans []*passPlan
-	for _, pass := range missing {
-		plans = append(plans, &passPlan{pass: pass})
+	run.firstRound = firstReviewRound(history, run.pr.Head.SHA)
+	run.gradeAsked = run.s.firstRoundGrade(run.grade, run.firstRound)
+
+	for _, pass := range run.missing {
+		run.plans = append(run.plans, &passPlan{pass: pass})
 	}
-	lens := func(plan *passPlan) string {
+	run.lens = func(plan *passPlan) string {
 		if needed == 2 {
 			if plan.pass == 1 {
 				return "correctness"
@@ -384,316 +429,336 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 		return singleLens
 	}
 
-	if !o.Acting() {
+	if !run.o.Acting() {
 		out := []map[string]any{}
-		for _, plan := range plans {
-			plan.lens = lens(plan)
+		for _, plan := range run.plans {
+			plan.lens = run.lens(plan)
 			row := map[string]any{"pass": plan.pass, "lens": plan.lens, "executor": "panewire"}
 			out = append(out, row)
 		}
-		plan := map[string]any{"action": "review", "head": pr.Head.SHA, "grade": grade, "grade_asked": gradeAsked, "first_round": firstRound, "needed": needed, "pending_claims": pending, "passes": out, "dry_run": true}
-		return s.Print(plan)
+		plan := map[string]any{"action": "review", "head": run.pr.Head.SHA, "grade": run.grade, "grade_asked": run.gradeAsked, "first_round": run.firstRound, "needed": needed, "pending_claims": run.pending, "passes": out, "dry_run": true}
+		return endStep(run.s.Print(plan))
 	}
-	if diff == "" {
-		if src, e = s.reviewDiff(ctx, r, pr); e != nil {
-			return e
+	return nil
+}
+
+// prepareRound reads the diff and builds the context the reviewers of this
+// round share.
+func (run *reviewRun) prepareRound(ctx context.Context, history []github.ReviewedPass, timeout time.Duration) *stepEnd {
+	var e error
+	if run.diff == "" {
+		if run.src, e = run.s.reviewDiff(ctx, run.r, run.pr); e != nil {
+			return endStep(e)
 		}
-		diff = src.text
-		if diff != "" {
-			patch = s.rememberPatch(patchKey(r.Name, n, pr.Head.SHA), reviewPatchID(diff))
+		run.diff = run.src.text
+		if run.diff != "" {
+			run.patch = run.s.rememberPatch(patchKey(run.r.Name, run.n, run.pr.Head.SHA), reviewPatchID(run.diff))
 		}
 	}
-	if len(diff) == 0 || len(diff) > reviewDiffBudget {
-		return errors.New("empty or oversized diff; manual review required")
+	if len(run.diff) == 0 || len(run.diff) > reviewDiffBudget {
+		return endStep(errors.New("empty or oversized diff; manual review required"))
 	}
 	// Findings already answered on this PR, and its operator decisions, keep the
 	// reviewer from re-flagging settled points. The context is best effort: a
 	// feedback read that fails costs the context, not the review.
-	var prContext reviewContext
+	//
 	// The round decides what the reviewer sees: the whole diff in round one, the
 	// interdiff since the last reviewed head afterwards.
-	rp := s.planRound(ctx, r, pr, diff)
-	var contractErr error
-	if rp.contract, rp.contractSource, contractErr = s.acceptance(ctx, r, pr); contractErr != nil {
+	run.rp = run.s.planRound(ctx, run.r, run.pr, run.diff)
+
+	if run.rp.contract, run.rp.contractSource, run.contractErr = run.s.acceptance(ctx, run.r, run.pr); run.contractErr != nil {
 		// Without the contract every finding stays in scope, as before.
-		rp.contract, rp.contractSource = "", ""
+		run.rp.contract, run.rp.contractSource = "", ""
 	}
 	// The read runs on its own short deadline, a child of ctx, so a slow or
 	// paginating read cannot spend the time the gate and reviewer need.
 	feedbackCtx, cancelFeedback := context.WithTimeout(ctx, feedbackTimeout(timeout))
-	feedback, contextErr := s.GH.ReviewFeedback(feedbackCtx, r.Name, n)
+	run.feedback, run.contextErr = run.s.GH.ReviewFeedback(feedbackCtx, run.r.Name, run.n)
 	cancelFeedback()
-	if contextErr != nil {
-		feedback = github.ReviewFeedback{}
+	if run.contextErr != nil {
+		run.feedback = github.ReviewFeedback{}
 	}
 	// The outside-findings read gets the same short child deadline as the
 	// feedback read: a slow comment list must not spend the reviewers' time.
 	// Its error is ignored inside, leaving the list empty — the safer side.
 	outsideCtx, cancelOutside := context.WithTimeout(ctx, feedbackTimeout(timeout))
-	outside := s.outsideForPrompt(outsideCtx, r, pr, history, patch)
+	outside := run.s.outsideForPrompt(outsideCtx, run.r, run.pr, history, run.patch)
 	cancelOutside()
-	prContext = buildRoundContext(pr.Body, feedback, rp, s.Config.Review.Login, resolveDecisions(ctx, pr.Body, integrations.Handoffkeep{}), outside...)
+	run.prContext = buildRoundContext(run.pr.Body, run.feedback, run.rp, run.s.Config.Review.Login, resolveDecisions(ctx, run.pr.Body, integrations.Handoffkeep{}), outside...)
 	// Findings already on the PR, and those posted by earlier passes of this
 	// run, are never posted again.
-	known := knownThreads(feedback)
-	x := &panewireExecutor{s: s, repo: r, pr: pr, diff: rp.diff, fullDiff: diff, delta: rp.base != "" && !rp.empty, round: rp.round, context: prContext.text, spawnGrade: raisedGrade(grade, gradeAsked), routing: &reviewRouting{PRGrade: grade, GradeAsked: gradeAsked, FirstRound: firstRound}, authorFamily: family, opts: o}
-	// The review event is posted when the run ends, so a slow hk never
-	// spends the reviewers' deadline.
-	var reviewStarted *time.Time
-	// reviews records each pass this run posted, for the event.
-	var reviews []integrations.ReviewRecord
-	defer func() {
-		if reviewStarted != nil {
-			// The passes finish in any order; the event lists them by pass.
-			slices.SortStableFunc(reviews, func(a, b integrations.ReviewRecord) int { return a.Pass - b.Pass })
-			s.postTaskEventWith(ctx, r, pr, integrations.SourceReview, nil, *reviewStarted, reviews)
+	run.known = knownThreads(run.feedback)
+	run.x = &panewireExecutor{s: run.s, repo: run.r, pr: run.pr, diff: run.rp.diff, fullDiff: run.diff, delta: run.rp.base != "" && !run.rp.empty, round: run.rp.round, context: run.prContext.text, spawnGrade: raisedGrade(run.grade, run.gradeAsked), routing: &reviewRouting{PRGrade: run.grade, GradeAsked: run.gradeAsked, FirstRound: run.firstRound}, authorFamily: run.family, opts: run.o}
+	return nil
+}
+
+// postEvent posts the review event of a run whose review started.
+func (run *reviewRun) postEvent(ctx context.Context) {
+	if run.reviewStarted != nil {
+		// The passes finish in any order; the event lists them by pass.
+		slices.SortStableFunc(run.reviews, func(a, b integrations.ReviewRecord) int { return a.Pass - b.Pass })
+		run.s.postTaskEventWith(ctx, run.r, run.pr, integrations.SourceReview, nil, *run.reviewStarted, run.reviews)
+	}
+}
+
+// markStarted notes when the first pass of this run started.
+func (run *reviewRun) markStarted() {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.reviewStarted == nil {
+		now := run.s.now()
+		run.reviewStarted = &now
+	}
+}
+
+// runOne runs one missing pass and posts its findings.
+func (run *reviewRun) runOne(ctx context.Context, plan *passPlan) error {
+	passStarted := run.s.now()
+	passCtx, passSpan := tracing.Span(ctx, "mergewake.review.pass")
+	tracing.Data(passSpan, "pass", plan.pass)
+	out, e := run.x.runPass(passCtx, plan, func() (string, bool, error) { return run.claimPass(ctx, plan) })
+	if e == nil && out.reviewer != "" {
+		run.markStarted()
+	}
+	privateNames := []string{run.s.Config.Notifier.Lane, run.s.Config.Notifier.FallbackLane, run.s.Config.Review.Panewire.Lane, run.s.Config.Review.Panewire.Owner}
+	for _, repo := range run.s.Config.Repos {
+		privateNames = append(privateNames, repo.Lane)
+	}
+	tracing.Reviewer(passSpan, out.reviewer, privateNames...)
+	tracing.Finish(passSpan)
+	if e != nil {
+		return run.passFailed(ctx, plan, out, e)
+	}
+	skips := out.skips
+	// The whole review shares one deadline: a pass nobody produced by then is
+	// a deadline, not a missing reviewer.
+	if out.reviewer == "" && ctx.Err() != nil {
+		run.s.reviewerEvents(run.r.Name, run.n, plan.pass, skips)
+		run.s.noteSpawnCauses(ctx, run.r, run.pr, plan.pass, skips)
+		run.s.reviewMissingEvent(run.r.Name, run.n, plan.pass, "review_deadline", skips, "")
+		return errors.Join(withErrorDetail(fmt.Errorf("%w: no reviewer produced pass %d (%s)", ErrReviewUnavailable, plan.pass, describeSkips(skips)), skipsDetail(skips)), ctx.Err())
+	}
+	run.s.reviewerEvents(run.r.Name, run.n, plan.pass, skips)
+	run.s.noteSpawnCauses(ctx, run.r, run.pr, plan.pass, skips)
+	selected := out.reviewer
+	if selected == "" {
+		run.s.reviewMissingEvent(run.r.Name, run.n, plan.pass, "review_missing", skips, "")
+		e = run.s.audit(run.r.Name, auditReviewSkipped, map[string]any{"pr": run.n, "head": run.pr.Head.SHA, "pass": plan.pass, "skipped": skips}, false)
+		return errors.Join(withErrorDetail(fmt.Errorf("%w: no reviewer produced pass %d (%s)", ErrReviewUnavailable, plan.pass, describeSkips(skips)), skipsDetail(skips)), e)
+	}
+	// A finding the other pass kept first is dropped here, as when the
+	// passes ran one after the other.
+	run.mu.Lock()
+	shape := shapeFindings(out.findings, run.rp, run.known)
+	findings := shape.kept
+	run.known = append(run.known, knownFromFindings(findings)...)
+	run.mu.Unlock()
+	findingFacts := roundFindingFacts(findings, run.feedback.Threads, run.rp, run.contextErr == nil, run.pr.User.Login, run.s.Config.Review.Login)
+	// same_family is a fact only when both families are known: an
+	// unnamed reviewer family is unknown, never the author's.
+	plan.sameFamily = out.family != "" && run.family != "" && out.family == run.family
+	receipt := github.PassReceipt{Pass: plan.pass, Lens: plan.lens, Reviewer: selected, Family: out.family, SameFamily: plan.sameFamily, AuthorFamily: run.family, AnsweredContext: run.prContext.answered, OutsideShown: strings.Join(run.prContext.outside, " "), Executor: out.executor, Fallback: out.fallback, Round: run.rp.round, Delta: run.rp.base, Quiet: run.rp.quiet, Patch: run.patch, DiffSource: run.src.source, DiffSummarized: strings.Join(run.src.summarized, "\n")}
+	run.mu.Lock()
+	run.runReceipts[plan.pass] = receipt
+	run.mu.Unlock()
+	if e = run.s.auditRoundFindingFacts(run.r.Name, run.n, run.pr.Head.SHA, plan.pass, run.rp.round, findingFacts); e != nil {
+		return e
+	}
+	if e = run.s.recordReview(run.r.Name, run.n, run.pr.Head.SHA, findings, receipt, run.o.DryRun); e != nil {
+		return e
+	}
+	fresh, e := run.s.GH.Pull(ctx, run.r.Name, run.n)
+	if e != nil {
+		return e
+	}
+	if fresh.Head.SHA != run.pr.Head.SHA {
+		return errors.New("PR head changed during review; run once for the new head")
+	}
+	current, e := run.s.GH.ReviewPasses(ctx, run.r.Name, run.n, run.pr.Head.SHA, run.s.Config.Review.Login)
+	if e != nil {
+		return e
+	}
+	alreadyPosted := false
+	for _, p := range current {
+		if p.Pass == plan.pass {
+			alreadyPosted = true
+			// Another run posted this pass while this one worked: its
+			// receipt counts for the head's same_family like any other.
+			run.mu.Lock()
+			run.runReceipts[p.Pass] = p
+			run.mu.Unlock()
+			break
 		}
-	}()
+	}
+	if alreadyPosted {
+		_ = run.s.dropReviewerJob(run.r.Name, run.n, plan.pass)
+		return nil
+	}
+	if e = run.s.GH.PostReview(ctx, run.r.Name, run.n, run.pr.Head.SHA, findings, receipt); e != nil {
+		// A review GitHub stored before the call failed is a posted pass: a
+		// later run finds its receipt and skips it, so the event of this run
+		// is the only one that can carry its record.
+		if stored, readErr := run.s.GH.ReviewPasses(ctx, run.r.Name, run.n, run.pr.Head.SHA, run.s.Config.Review.Login); readErr == nil && slices.ContainsFunc(stored, func(p github.PassReceipt) bool { return p.Pass == plan.pass }) {
+			run.mu.Lock()
+			run.reviews = append(run.reviews, passRecord(run.pr, receipt, findings, run.rp.contractSource, passStarted, run.s.now()))
+			run.mu.Unlock()
+		}
+		return e
+	}
+	run.mu.Lock()
+	run.reviews = append(run.reviews, passRecord(run.pr, receipt, findings, run.rp.contractSource, passStarted, run.s.now()))
+	run.roundFacts = append(run.roundFacts, findingFacts...)
+	run.mu.Unlock()
+	// The pass is posted: its reviewer job record, if any, is spent. A
+	// record left behind is never resumed, since a posted pass is not run
+	// again for this head.
+	_ = run.s.dropReviewerJob(run.r.Name, run.n, plan.pass)
+	return run.auditPass(plan, out, receipt, len(findings), shape)
+}
+
+// claimPass takes the pass's lease: a GitHub ref claims this PR head across
+// hosts before any reviewer is invoked. One claim covers every candidate of the
+// pass.
+func (run *reviewRun) claimPass(ctx context.Context, plan *passPlan) (string, bool, error) {
+	ttl, e := run.s.reviewLeaseTTL()
+	if e != nil {
+		return "", false, e
+	}
+	ref := claimRef(run.n, run.pr.Head.SHA, plan.pass)
+	claimer, ok := run.s.GH.(interface {
+		ClaimReviewWithSHA(context.Context, string, string, string, time.Duration) (string, bool, error)
+	})
+	if !ok {
+		return "", false, errors.New("GitHub client cannot return review lease identity")
+	}
+	sha, acquired, e := claimer.ClaimReviewWithSHA(ctx, run.r.Name, ref, run.pr.Head.SHA, ttl)
+	if e != nil {
+		return "", false, e
+	}
+	if acquired {
+		run.markStarted()
+		return sha, true, nil
+	}
+	sha, active, e := run.s.GH.ReviewLease(ctx, run.r.Name, ref, ttl)
+	if e != nil {
+		return "", false, e
+	}
+	if !active {
+		return "", false, nil
+	}
+	return sha, false, nil
+}
+
+// passFailed records why a pass ended without findings and returns its error.
+func (run *reviewRun) passFailed(ctx context.Context, plan *passPlan, out passOutcome, e error) error {
+	if errors.Is(e, errSecretLikeBrief) {
+		return errors.Join(run.s.blockReview(ctx, run.r, run.pr, secretLikeBlock, run.o), e)
+	}
+	var lost *reviewResultLost
+	if errors.As(e, &lost) {
+		auditErr := run.s.audit(run.r.Name, auditReviewResultLost, map[string]any{"pr": run.n, "head": run.pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "label": lost.label, "record": lost.record, "profile": lost.profile, "report": lost.report, "collect_error": lost.cause.Error()}, false)
+		noticeErr := run.s.notifyReviewResultLost(ctx, run.r, run.pr, plan, lost)
+		return errors.Join(e, auditErr, noticeErr)
+	}
+	// A reviewer cut off by the review deadline is recorded like a
+	// pass nobody produced.
+	if ctx.Err() != nil || errors.Is(e, context.DeadlineExceeded) {
+		run.s.reviewerEvents(run.r.Name, run.n, plan.pass, out.skips)
+		run.s.noteSpawnCauses(ctx, run.r, run.pr, plan.pass, out.skips)
+		run.s.reviewMissingEvent(run.r.Name, run.n, plan.pass, "review_deadline", out.skips, "")
+	}
+	if errors.Is(e, errPassPending) {
+		return errPassPending
+	}
+	return e
+}
+
+// auditPass writes the review row of a posted pass.
+func (run *reviewRun) auditPass(plan *passPlan, out passOutcome, receipt github.PassReceipt, posted int, shape shaped) error {
+	event := map[string]any{"pr": run.n, "head": run.pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "reviewer": out.reviewer, "family": out.family, "same_family": plan.sameFamily, "findings": posted, "author_family": run.family, "answered_context": run.prContext.answered}
+	if run.prContext.truncated {
+		event["context_truncated"] = true
+	}
+	event["round"] = run.rp.round
+	event["pr_grade"], event["grade_asked"], event["first_round"] = run.grade, run.gradeAsked, run.firstRound
+	// A pass whose reviewer job recorded its decision is audited with that
+	// decision, not the policy of this run.
+	if out.routing != nil {
+		event["pr_grade"], event["grade_asked"], event["first_round"] = out.routing.PRGrade, out.routing.GradeAsked, out.routing.FirstRound
+	}
+	event["seat"] = "unknown"
+	if out.seat != "" {
+		event["seat"] = out.seat
+	}
+	if out.pool != "" {
+		event["pool"] = out.pool
+	}
+	if run.rp.base != "" {
+		event["delta_base"] = run.rp.base
+	}
+	if run.rp.quiet {
+		event["quiet"] = true
+	}
+	if run.rp.note != "" {
+		event["round_note"] = run.rp.note
+	}
+	if run.prContext.prior > 0 {
+		event["prior_context"] = run.prContext.prior
+	}
+	if run.rp.contract != "" {
+		event["contract"] = run.rp.contractSource
+	}
+	if run.contractErr != nil {
+		event["contract_error"] = run.contractErr.Error()
+	}
+	if shape.duplicates > 0 {
+		event["duplicates_dropped"] = shape.duplicates
+	}
+	if shape.advisory > 0 {
+		event["advisory"] = shape.advisory
+	}
+	if shape.budget > 0 {
+		event["budget_dropped"] = shape.budget
+	}
+	if run.contextErr != nil {
+		event["context_error"] = run.contextErr.Error()
+	}
+	if out.executor != "" {
+		event["executor"] = out.executor
+	}
+	if receipt.Fallback != "" {
+		event["fallback"] = receipt.Fallback
+	}
+	if run.src.source != "" {
+		event["diff_source"] = run.src.source
+	}
+	if len(run.src.summarized) > 0 {
+		event["diff_summarized"] = len(run.src.summarized)
+	}
+	if run.familySource == "commit" || run.familySource == "default" {
+		event["author_family_inferred"] = run.familySource
+	}
+	if len(out.skips) > 0 {
+		event["skipped"] = out.skips
+	}
+	return run.s.audit(run.r.Name, auditReview, event, false)
+}
+
+// runPasses runs the missing passes at once and completes the head when every
+// pass has posted.
+func (run *reviewRun) runPasses(ctx context.Context, needed int) error {
+	for _, plan := range run.plans {
+		plan.lens = run.lens(plan)
+	}
 	// Every missing pass of the head runs at once: no pass reads another's
 	// result, and each owns its claim ref, reviewer job record and outcome.
-	// mu guards what the passes of this run share: reviewStarted, reviews,
-	// known, runReceipts and the posted round's finding facts.
-	var mu sync.Mutex
-	var roundFacts []integrations.ReviewFindingRecord
-	runOne := func(plan *passPlan) error {
-		passStarted := s.now()
-		// A GitHub ref claims this PR head across hosts before any reviewer is
-		// invoked. One claim covers every candidate of the pass.
-		claim := func() (string, bool, error) {
-			ttl, e := s.reviewLeaseTTL()
-			if e != nil {
-				return "", false, e
-			}
-			ref := claimRef(n, pr.Head.SHA, plan.pass)
-			claimer, ok := s.GH.(interface {
-				ClaimReviewWithSHA(context.Context, string, string, string, time.Duration) (string, bool, error)
-			})
-			if !ok {
-				return "", false, errors.New("GitHub client cannot return review lease identity")
-			}
-			sha, acquired, e := claimer.ClaimReviewWithSHA(ctx, r.Name, ref, pr.Head.SHA, ttl)
-			if e != nil {
-				return "", false, e
-			}
-			if acquired {
-				mu.Lock()
-				if reviewStarted == nil {
-					now := s.now()
-					reviewStarted = &now
-				}
-				mu.Unlock()
-				return sha, true, nil
-			}
-			sha, active, e := s.GH.ReviewLease(ctx, r.Name, ref, ttl)
-			if e != nil {
-				return "", false, e
-			}
-			if !active {
-				return "", false, nil
-			}
-			return sha, false, nil
-		}
-		passCtx, passSpan := tracing.Span(ctx, "mergewake.review.pass")
-		tracing.Data(passSpan, "pass", plan.pass)
-		out, e := x.runPass(passCtx, plan, claim)
-		if e == nil && out.reviewer != "" {
-			mu.Lock()
-			if reviewStarted == nil {
-				now := s.now()
-				reviewStarted = &now
-			}
-			mu.Unlock()
-		}
-		privateNames := []string{s.Config.Notifier.Lane, s.Config.Notifier.FallbackLane, s.Config.Review.Panewire.Lane, s.Config.Review.Panewire.Owner}
-		for _, repo := range s.Config.Repos {
-			privateNames = append(privateNames, repo.Lane)
-		}
-		tracing.Reviewer(passSpan, out.reviewer, privateNames...)
-		tracing.Finish(passSpan)
-		if e != nil {
-			if errors.Is(e, errSecretLikeBrief) {
-				return errors.Join(s.blockReview(ctx, r, pr, secretLikeBlock, o), e)
-			}
-			var lost *reviewResultLost
-			if errors.As(e, &lost) {
-				auditErr := s.audit(r.Name, "review-result-lost", map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "label": lost.label, "record": lost.record, "profile": lost.profile, "report": lost.report, "collect_error": lost.cause.Error()}, false)
-				noticeErr := s.notifyReviewResultLost(ctx, r, pr, plan, lost)
-				return errors.Join(e, auditErr, noticeErr)
-			}
-			// A reviewer cut off by the review deadline is recorded like a
-			// pass nobody produced.
-			if ctx.Err() != nil || errors.Is(e, context.DeadlineExceeded) {
-				s.reviewerEvents(r.Name, n, plan.pass, out.skips)
-				s.noteSpawnCauses(ctx, r, pr, plan.pass, out.skips)
-				s.reviewMissingEvent(r.Name, n, plan.pass, "review_deadline", out.skips, "")
-			}
-			if errors.Is(e, errPassPending) {
-				return errPassPending
-			}
-			return e
-		}
-		skips := out.skips
-		// The whole review shares one deadline: a pass nobody produced by then is
-		// a deadline, not a missing reviewer.
-		if out.reviewer == "" && ctx.Err() != nil {
-			s.reviewerEvents(r.Name, n, plan.pass, skips)
-			s.noteSpawnCauses(ctx, r, pr, plan.pass, skips)
-			s.reviewMissingEvent(r.Name, n, plan.pass, "review_deadline", skips, "")
-			return errors.Join(withErrorDetail(fmt.Errorf("%w: no reviewer produced pass %d (%s)", ErrReviewUnavailable, plan.pass, describeSkips(skips)), skipsDetail(skips)), ctx.Err())
-		}
-		s.reviewerEvents(r.Name, n, plan.pass, skips)
-		s.noteSpawnCauses(ctx, r, pr, plan.pass, skips)
-		selected := out.reviewer
-		if selected == "" {
-			s.reviewMissingEvent(r.Name, n, plan.pass, "review_missing", skips, "")
-			e = s.audit(r.Name, "review-skipped", map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "skipped": skips}, false)
-			return errors.Join(withErrorDetail(fmt.Errorf("%w: no reviewer produced pass %d (%s)", ErrReviewUnavailable, plan.pass, describeSkips(skips)), skipsDetail(skips)), e)
-		}
-		// A finding the other pass kept first is dropped here, as when the
-		// passes ran one after the other.
-		mu.Lock()
-		shape := shapeFindings(out.findings, rp, known)
-		findings := shape.kept
-		known = append(known, knownFromFindings(findings)...)
-		mu.Unlock()
-		findingFacts := roundFindingFacts(findings, feedback.Threads, rp, contextErr == nil, pr.User.Login, s.Config.Review.Login)
-		// same_family is a fact only when both families are known: an
-		// unnamed reviewer family is unknown, never the author's.
-		plan.sameFamily = out.family != "" && family != "" && out.family == family
-		receipt := github.PassReceipt{Pass: plan.pass, Lens: plan.lens, Reviewer: selected, Family: out.family, SameFamily: plan.sameFamily, AuthorFamily: family, AnsweredContext: prContext.answered, OutsideShown: strings.Join(prContext.outside, " "), Executor: out.executor, Fallback: out.fallback, Round: rp.round, Delta: rp.base, Quiet: rp.quiet, Patch: patch, DiffSource: src.source, DiffSummarized: strings.Join(src.summarized, "\n")}
-		mu.Lock()
-		runReceipts[plan.pass] = receipt
-		mu.Unlock()
-		if e = s.auditRoundFindingFacts(r.Name, n, pr.Head.SHA, plan.pass, rp.round, findingFacts); e != nil {
-			return e
-		}
-		if e = s.recordReview(r.Name, n, pr.Head.SHA, findings, receipt, o.DryRun); e != nil {
-			return e
-		}
-		fresh, e := s.GH.Pull(ctx, r.Name, n)
-		if e != nil {
-			return e
-		}
-		if fresh.Head.SHA != pr.Head.SHA {
-			return errors.New("PR head changed during review; run once for the new head")
-		}
-		current, e := s.GH.ReviewPasses(ctx, r.Name, n, pr.Head.SHA, s.Config.Review.Login)
-		if e != nil {
-			return e
-		}
-		alreadyPosted := false
-		for _, p := range current {
-			if p.Pass == plan.pass {
-				alreadyPosted = true
-				// Another run posted this pass while this one worked: its
-				// receipt counts for the head's same_family like any other.
-				mu.Lock()
-				runReceipts[p.Pass] = p
-				mu.Unlock()
-				break
-			}
-		}
-		if alreadyPosted {
-			_ = s.dropReviewerJob(r.Name, n, plan.pass)
-			return nil
-		}
-		if e = s.GH.PostReview(ctx, r.Name, n, pr.Head.SHA, findings, receipt); e != nil {
-			// A review GitHub stored before the call failed is a posted pass: a
-			// later run finds its receipt and skips it, so the event of this run
-			// is the only one that can carry its record.
-			if stored, readErr := s.GH.ReviewPasses(ctx, r.Name, n, pr.Head.SHA, s.Config.Review.Login); readErr == nil && slices.ContainsFunc(stored, func(p github.PassReceipt) bool { return p.Pass == plan.pass }) {
-				mu.Lock()
-				reviews = append(reviews, passRecord(pr, receipt, findings, rp.contractSource, passStarted, s.now()))
-				mu.Unlock()
-			}
-			return e
-		}
-		mu.Lock()
-		reviews = append(reviews, passRecord(pr, receipt, findings, rp.contractSource, passStarted, s.now()))
-		roundFacts = append(roundFacts, findingFacts...)
-		mu.Unlock()
-		// The pass is posted: its reviewer job record, if any, is spent. A
-		// record left behind is never resumed, since a posted pass is not run
-		// again for this head.
-		_ = s.dropReviewerJob(r.Name, n, plan.pass)
-		event := map[string]any{"pr": n, "head": pr.Head.SHA, "pass": plan.pass, "lens": plan.lens, "reviewer": selected, "family": out.family, "same_family": plan.sameFamily, "findings": len(findings), "author_family": family, "answered_context": prContext.answered}
-		if prContext.truncated {
-			event["context_truncated"] = true
-		}
-		event["round"] = rp.round
-		event["pr_grade"], event["grade_asked"], event["first_round"] = grade, gradeAsked, firstRound
-		// A pass whose reviewer job recorded its decision is audited with that
-		// decision, not the policy of this run.
-		if out.routing != nil {
-			event["pr_grade"], event["grade_asked"], event["first_round"] = out.routing.PRGrade, out.routing.GradeAsked, out.routing.FirstRound
-		}
-		event["seat"] = "unknown"
-		if out.seat != "" {
-			event["seat"] = out.seat
-		}
-		if out.pool != "" {
-			event["pool"] = out.pool
-		}
-		if rp.base != "" {
-			event["delta_base"] = rp.base
-		}
-		if rp.quiet {
-			event["quiet"] = true
-		}
-		if rp.note != "" {
-			event["round_note"] = rp.note
-		}
-		if prContext.prior > 0 {
-			event["prior_context"] = prContext.prior
-		}
-		if rp.contract != "" {
-			event["contract"] = rp.contractSource
-		}
-		if contractErr != nil {
-			event["contract_error"] = contractErr.Error()
-		}
-		if shape.duplicates > 0 {
-			event["duplicates_dropped"] = shape.duplicates
-		}
-		if shape.advisory > 0 {
-			event["advisory"] = shape.advisory
-		}
-		if shape.budget > 0 {
-			event["budget_dropped"] = shape.budget
-		}
-		if contextErr != nil {
-			event["context_error"] = contextErr.Error()
-		}
-		if out.executor != "" {
-			event["executor"] = out.executor
-		}
-		if receipt.Fallback != "" {
-			event["fallback"] = receipt.Fallback
-		}
-		if src.source != "" {
-			event["diff_source"] = src.source
-		}
-		if len(src.summarized) > 0 {
-			event["diff_summarized"] = len(src.summarized)
-		}
-		if familySource == "commit" || familySource == "default" {
-			event["author_family_inferred"] = familySource
-		}
-		if len(skips) > 0 {
-			event["skipped"] = skips
-		}
-		return s.audit(r.Name, "review", event, false)
-	}
-	for _, plan := range plans {
-		plan.lens = lens(plan)
-	}
-	errs := make([]error, len(plans))
+	errs := make([]error, len(run.plans))
 	var wg sync.WaitGroup
-	for i, plan := range plans {
+	for i, plan := range run.plans {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = runOne(plan)
+			errs[i] = run.runOne(ctx, plan)
 		}()
 	}
 	wg.Wait()
@@ -709,7 +774,7 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 				held = i
 			}
 		case e != nil:
-			failed = append(failed, &passFailure{plans[i].pass, plans[i].label, e})
+			failed = append(failed, &passFailure{run.plans[i].pass, run.plans[i].label, e})
 		}
 	}
 	switch {
@@ -718,19 +783,55 @@ func (s *Service) Review(ctx context.Context, r config.Repo, n int, family strin
 	case len(failed) > 1:
 		return errors.Join(failed...)
 	case held >= 0:
-		return s.Print(map[string]any{"action": "review-pending", "head": pr.Head.SHA, "pass": plans[held].pass})
+		return run.s.Print(map[string]any{"action": "review-pending", "head": run.pr.Head.SHA, "pass": run.plans[held].pass})
 	}
-	if len(posted)+len(plans) >= needed {
-		mu.Lock()
-		facts := slices.Clone(roundFacts)
-		mu.Unlock()
-		s.notifyCompletedLateRound(ctx, r, pr, rp.round, runReceipts, facts)
-		if e := s.recordHeadSameFamily(r.Name, n, pr.Head.SHA, slices.Collect(maps.Values(runReceipts)), o.DryRun); e != nil {
+	if len(run.posted)+len(run.plans) >= needed {
+		run.mu.Lock()
+		facts := slices.Clone(run.roundFacts)
+		run.mu.Unlock()
+		run.s.notifyCompletedLateRound(ctx, run.r, run.pr, run.rp.round, run.runReceipts, facts)
+		if e := run.s.recordHeadSameFamily(run.r.Name, run.n, run.pr.Head.SHA, slices.Collect(maps.Values(run.runReceipts)), run.o.DryRun); e != nil {
 			return e
 		}
-		return s.markDone(ctx, r.Name, n, pr.Head.SHA)
+		return run.s.markDone(ctx, run.r.Name, run.n, run.pr.Head.SHA)
 	}
 	return nil
+}
+
+// reviewRun is one review of a PR head: what its steps and passes share.
+type reviewRun struct {
+	s            *Service
+	r            config.Repo
+	n            int
+	family       string
+	o            Options
+	pr           github.Pull
+	diff         string
+	patch        string
+	src          diffResult
+	familySource string
+	posted       map[int]github.PassReceipt
+	missing      []int
+	pending      []int
+	grade        string
+	firstRound   bool
+	gradeAsked   string
+	plans        []*passPlan
+	lens         func(plan *passPlan) string
+	prContext    reviewContext
+	rp           roundPlan
+	contractErr  error
+	feedback     github.ReviewFeedback
+	contextErr   error
+	x            *panewireExecutor
+
+	// mu guards what the passes of this run share, which follows it.
+	mu            sync.Mutex
+	reviewStarted *time.Time
+	reviews       []integrations.ReviewRecord // each pass this run posted, for the event
+	known         []knownThread
+	runReceipts   map[int]github.PassReceipt
+	roundFacts    []integrations.ReviewFindingRecord
 }
 
 // feedbackReadLimit caps the optional thread read; a quarter of the review

@@ -76,7 +76,7 @@ func (s *Service) legacyDue(repo string, every time.Duration, dry bool) (bool, e
 	var last legacySchedule
 	found, e := fsutil.ReadJSON(file, &last)
 	if e != nil {
-		ae := s.audit(repo, "reap-legacy-error", map[string]any{"error": e.Error(), "file": filepath.Base(file)}, dry)
+		ae := s.audit(repo, auditReapLegacyError, map[string]any{"error": e.Error(), "file": filepath.Base(file)}, dry)
 		if !found {
 			return false, errors.Join(e, ae)
 		}

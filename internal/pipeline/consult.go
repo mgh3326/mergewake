@@ -130,7 +130,12 @@ func (s *Service) hubConsultStep(ctx context.Context, r config.Repo, pr github.P
 
 	// The caller's copy may be stale: another evaluation of this PR can
 	// settle between the caller's load and this lock.
-	*st = s.loadRoundRuleState(r.Name, pr.Number)
+	stored, err := s.readRoundRuleState(r.Name, pr.Number)
+	if err != nil {
+		s.roundRuleStateError(r.Name, pr.Number, err, o.DryRun)
+		return "", true
+	}
+	*st = stored
 
 	// A file written before the head key existed adopts the current head for
 	// an outstanding row, so an upgrade resumes it instead of orphaning it.
@@ -157,7 +162,7 @@ func (s *Service) hubConsultStep(ctx context.Context, r config.Repo, pr github.P
 		// Remember it: a force-push back to the requested head must not turn a
 		// carried row into one this pass may replay.
 		st.HubConsultCarried = true
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	}
 
 	// An owed consult is advanced on every pass, whatever the current round
@@ -190,7 +195,7 @@ func (s *Service) hubConsultStep(ctx context.Context, r config.Repo, pr github.P
 		st.HubConsultCommented = false
 		st.HubConsultCarried = false
 		if e := s.saveRoundRuleState(r.Name, pr.Number, *st); e != nil {
-			_ = s.audit(r.Name, "consult-state-error", map[string]any{"pr": pr.Number, "error": integrations.Detail(e)}, o.DryRun)
+			_ = s.audit(r.Name, auditConsultStateError, map[string]any{"pr": pr.Number, "error": integrations.Detail(e)}, o.DryRun)
 			return "", true
 		}
 		return s.hubConsultAdvance(ctx, r, pr, fb, o, st, s.now().UTC())
@@ -232,8 +237,8 @@ func (s *Service) hubConsultAdvance(ctx context.Context, r config.Repo, pr githu
 				if st.HubConsultState == "" {
 					st.HubConsultState = "queued"
 				}
-				_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-				_ = s.audit(r.Name, "consult-recovered", map[string]any{"pr": pr.Number, "id": id, "head": st.HubConsultHead}, o.DryRun)
+				s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+				_ = s.audit(r.Name, auditConsultRecovered, map[string]any{"pr": pr.Number, "id": id, "head": st.HubConsultHead}, o.DryRun)
 				return s.hubConsultPoll(ctx, r, pr, o, st, now)
 			}
 		}
@@ -242,8 +247,8 @@ func (s *Service) hubConsultAdvance(ctx context.Context, r config.Repo, pr githu
 			if st.HubConsultReason == "" {
 				st.HubConsultReason = "no consult row within " + s.Config.Review.RoundRuleHubConsultWait().String()
 			}
-			_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-			_ = s.audit(r.Name, "consult-outcome", map[string]any{"pr": pr.Number, "state": "wait-expired", "reason": st.HubConsultReason}, o.DryRun)
+			s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+			_ = s.audit(r.Name, auditConsultOutcome, map[string]any{"pr": pr.Number, "state": "wait-expired", "reason": st.HubConsultReason}, o.DryRun)
 			return st.hubConsultDirective(pr.Head.SHA), false
 		}
 		if st.HubConsultCarried {
@@ -300,14 +305,14 @@ func (s *Service) consultAuthorFor(ctx context.Context, r config.Repo, pr github
 func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr github.Pull, fb github.ReviewFeedback, o Options, st *roundRuleState, now time.Time) (string, bool) {
 	task, err := s.prTask(ctx, r, pr)
 	if err != nil {
-		_ = s.audit(r.Name, "consult-error", map[string]any{"pr": pr.Number, "error": integrations.Detail(err)}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultError, map[string]any{"pr": pr.Number, "error": integrations.Detail(err)}, o.DryRun)
 		return "", true
 	}
 	if task == "" {
 		st.HubConsultDone = true
 		st.HubConsultReason = "PR carries no Mergewake-Task trailer"
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-		_ = s.audit(r.Name, "consult-skipped", map[string]any{"pr": pr.Number, "reason": st.HubConsultReason}, o.DryRun)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+		_ = s.audit(r.Name, auditConsultSkipped, map[string]any{"pr": pr.Number, "reason": st.HubConsultReason}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
 
@@ -315,7 +320,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 	reportCtx, cancel := reportContext(ctx)
 	defer cancel()
 	if e := s.Sink.Record(reportCtx, key, buildConsultQuestion(r, pr, task, fb)); e != nil {
-		_ = s.audit(r.Name, "consult-question-error", map[string]any{"pr": pr.Number, "key": key, "error": integrations.Detail(e)}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultQuestionError, map[string]any{"pr": pr.Number, "key": key, "error": integrations.Detail(e)}, o.DryRun)
 		return "", true
 	}
 	st.HubConsultQuestion = "hk:doc/" + key
@@ -343,7 +348,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 	// re-requesting.
 	st.HubConsultPosted = true
 	if e := s.saveRoundRuleState(r.Name, pr.Number, *st); e != nil {
-		_ = s.audit(r.Name, "consult-state-error", map[string]any{"pr": pr.Number, "error": integrations.Detail(e)}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultStateError, map[string]any{"pr": pr.Number, "error": integrations.Detail(e)}, o.DryRun)
 		return "", true
 	}
 
@@ -356,7 +361,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 			// No exit status (timeout, cancel, killed child): the POST may
 			// already have created a paid row, so hold and reconcile on
 			// the next pass instead of abandoning it as failed.
-			_ = s.audit(r.Name, "consult-request-error", map[string]any{"pr": pr.Number, "rc": rc, "error": integrations.Detail(err)}, o.DryRun)
+			_ = s.audit(r.Name, auditConsultRequestError, map[string]any{"pr": pr.Number, "rc": rc, "error": integrations.Detail(err)}, o.DryRun)
 			return "", true
 		}
 		detail := strings.TrimSpace(string(out))
@@ -368,8 +373,8 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 		// One printable line: the reason ends up in a panewire lane event,
 		// which refuses control bytes (emitSafe, as the round hold does).
 		st.HubConsultReason = fmt.Sprintf("consult request failed (rc %d): %s", rc, clip(emitSafe(detail), 200))
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-		_ = s.audit(r.Name, "consult-request-failed", map[string]any{"pr": pr.Number, "rc": rc, "error": integrations.Detail(err), "output": detail}, o.DryRun)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+		_ = s.audit(r.Name, auditConsultRequestFailed, map[string]any{"pr": pr.Number, "rc": rc, "error": integrations.Detail(err), "output": detail}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
 
@@ -381,8 +386,8 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 		}
 		st.HubConsultDone = true
 		st.HubConsultReason = reason
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-		_ = s.audit(r.Name, "consult-request-failed", map[string]any{"pr": pr.Number, "rc": 0, "error": reason}, o.DryRun)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+		_ = s.audit(r.Name, auditConsultRequestFailed, map[string]any{"pr": pr.Number, "rc": 0, "error": reason}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
 
@@ -391,7 +396,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 	// Journal the row with its head before the state file: the request is
 	// durable (and possibly paid), so a lost state write is reconciled from
 	// this record, never by re-POSTing a row that may have gone terminal.
-	if e := s.audit(r.Name, "consult-request", map[string]any{
+	if e := s.audit(r.Name, auditConsultRequest, map[string]any{
 		"pr": pr.Number, "head": pr.Head.SHA, "id": row.ID, "state": row.State, "question": st.HubConsultQuestion,
 		"author_job": author.job, "author_family": author.family, "family_source": author.source,
 	}, o.DryRun); e != nil && s.Log != nil {
@@ -399,7 +404,7 @@ func (s *Service) hubConsultRequest(ctx context.Context, r config.Repo, pr githu
 	}
 	if e := s.saveRoundRuleState(r.Name, pr.Number, *st); e != nil {
 		if e2 := s.saveRoundRuleState(r.Name, pr.Number, *st); e2 != nil {
-			_ = s.audit(r.Name, "consult-state-error", map[string]any{"pr": pr.Number, "id": row.ID, "error": integrations.Detail(e2)}, o.DryRun)
+			_ = s.audit(r.Name, auditConsultStateError, map[string]any{"pr": pr.Number, "id": row.ID, "error": integrations.Detail(e2)}, o.DryRun)
 			return "", true
 		}
 	}
@@ -422,8 +427,8 @@ func (s *Service) hubConsultPoll(ctx context.Context, r config.Repo, pr github.P
 	if now.Sub(st.HubConsultAt) >= wait {
 		st.HubConsultDone = true
 		st.HubConsultReason = fmt.Sprintf("no terminal state within %s (last state %s)", wait, st.HubConsultState)
-		_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-		_ = s.audit(r.Name, "consult-outcome", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "state": "wait-expired", "reason": st.HubConsultReason}, o.DryRun)
+		s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+		_ = s.audit(r.Name, auditConsultOutcome, map[string]any{"pr": pr.Number, "id": st.HubConsultID, "state": "wait-expired", "reason": st.HubConsultReason}, o.DryRun)
 		return st.hubConsultDirective(pr.Head.SHA), false
 	}
 	// The poll reads reap.hub directly, whatever reap.transport is: the
@@ -432,20 +437,20 @@ func (s *Service) hubConsultPoll(ctx context.Context, r config.Repo, pr github.P
 	hub, err := s.hubClient(s.Config.Reap.Hub)
 	if err != nil || hub == nil {
 		if err != nil {
-			_ = s.audit(r.Name, "consult-poll-error", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
+			_ = s.audit(r.Name, auditConsultPollError, map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
 		}
 		return "", true
 	}
 	row, err := hub.Consult(ctx, st.HubConsultID)
 	if err != nil {
-		_ = s.audit(r.Name, "consult-poll-error", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultPollError, map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
 		return "", true
 	}
 	if row.State != st.HubConsultState {
-		_ = s.audit(r.Name, "consult-state", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "from": st.HubConsultState, "to": row.State}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultState, map[string]any{"pr": pr.Number, "id": st.HubConsultID, "from": st.HubConsultState, "to": row.State}, o.DryRun)
 	}
 	s.hubConsultApply(st, row)
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	return s.hubConsultSettle(ctx, r, pr, o, st)
 }
 
@@ -480,8 +485,8 @@ func (s *Service) hubConsultSettle(ctx context.Context, r config.Repo, pr github
 	if st.HubConsultState != "answered" && st.HubConsultReason == "" {
 		st.HubConsultReason = "hub consult " + st.HubConsultState
 	}
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-	_ = s.audit(r.Name, "consult-outcome", map[string]any{
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+	_ = s.audit(r.Name, auditConsultOutcome, map[string]any{
 		"pr": pr.Number, "id": st.HubConsultID, "state": st.HubConsultState,
 		"answer_doc": st.HubConsultAnswerDoc, "reason": st.HubConsultReason,
 	}, o.DryRun)
@@ -499,8 +504,8 @@ func (s *Service) hubConsultSupersede(ctx context.Context, r config.Repo, pr git
 	st.HubConsultOwed = false
 	st.HubConsultState = "superseded"
 	st.HubConsultReason = fmt.Sprintf("superseded by head %s (requested for %s)", short7(pr.Head.SHA), short7(prev))
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
-	_ = s.audit(r.Name, "consult-superseded", map[string]any{
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
+	_ = s.audit(r.Name, auditConsultSuperseded, map[string]any{
 		"pr": pr.Number, "id": st.HubConsultID, "head": prev, "new_head": pr.Head.SHA,
 	}, o.DryRun)
 }
@@ -520,7 +525,11 @@ func (s *Service) hubConsultCommentRetry(ctx context.Context, r config.Repo, pr 
 		return
 	}
 	defer unlock()
-	st := s.loadRoundRuleState(r.Name, pr.Number)
+	st, err := s.readRoundRuleState(r.Name, pr.Number)
+	if err != nil {
+		s.roundRuleStateError(r.Name, pr.Number, err, o.DryRun)
+		return
+	}
 	if !st.HubConsultDone || st.HubConsultCommented || st.HubConsultID == "" {
 		return
 	}
@@ -548,7 +557,7 @@ func (s *Service) hubConsultComment(ctx context.Context, r config.Repo, pr githu
 	if err != nil {
 		// The task read failed, so a later pass may still find the task and
 		// record the comment: an error is never read as "this PR has no task".
-		_ = s.audit(r.Name, "consult-comment-failed", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultCommentFailed, map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
 		return true
 	}
 	if task == "" {
@@ -559,11 +568,11 @@ func (s *Service) hubConsultComment(ctx context.Context, r config.Repo, pr githu
 	reportCtx, cancel := reportContext(ctx)
 	defer cancel()
 	if err := c.Comment(reportCtx, task, body); err != nil {
-		_ = s.audit(r.Name, "consult-comment-failed", map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
+		_ = s.audit(r.Name, auditConsultCommentFailed, map[string]any{"pr": pr.Number, "id": st.HubConsultID, "error": integrations.Detail(err)}, o.DryRun)
 		return true
 	}
 	st.HubConsultCommented = true
-	_ = s.saveRoundRuleState(r.Name, pr.Number, *st)
+	s.keepRoundRuleState(r.Name, pr.Number, *st, o.DryRun)
 	return false
 }
 
@@ -621,7 +630,7 @@ func (s *Service) recoverConsultID(repo string, pr int, head string) string {
 			fsutil.SkipWindow(path, off, []byte(line))
 			continue
 		}
-		if rec.Command == "consult-request" && rec.Value.PR == pr && rec.Value.Head == head && rec.Value.ID != "" {
+		if rec.Command == auditConsultRequest && rec.Value.PR == pr && rec.Value.Head == head && rec.Value.ID != "" {
 			return rec.Value.ID
 		}
 	}

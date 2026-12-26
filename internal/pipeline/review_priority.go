@@ -88,5 +88,5 @@ func (s *Service) ReviewPriority(ctx context.Context, r config.Repo, pr github.P
 // AuditReviewStart records the priority a review started under, and whether
 // it started past the review_parallel bound.
 func (s *Service) AuditReviewStart(r config.Repo, pr github.Pull, p ReviewPriority, o Options, overBound bool) error {
-	return s.audit(r.Name, "review-start", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "priority": p.Value, "priority_source": p.Source, "over_bound": overBound}, o.DryRun)
+	return s.audit(r.Name, auditReviewStart, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "priority": p.Value, "priority_source": p.Source, "over_bound": overBound}, o.DryRun)
 }

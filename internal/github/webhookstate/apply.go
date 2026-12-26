@@ -248,7 +248,7 @@ func (r *repoState) closePR(pr PR, old *PR) {
 	if len(r.Gone) > maxGone {
 		oldest, at := 0, time.Time{}
 		for n, t := range r.Gone {
-			if at.IsZero() || t.Before(at) {
+			if at.IsZero() || t.Before(at) || (t.Equal(at) && n < oldest) {
 				oldest, at = n, t
 			}
 		}
@@ -269,7 +269,7 @@ func (r *repoState) headOfOpenPR(sha string) bool {
 func (r *repoState) evictPR() {
 	oldest, at := 0, time.Time{}
 	for n, p := range r.PRs {
-		if at.IsZero() || p.UpdatedAt.Before(at) {
+		if at.IsZero() || p.UpdatedAt.Before(at) || (p.UpdatedAt.Equal(at) && n < oldest) {
 			oldest, at = n, p.UpdatedAt
 		}
 	}

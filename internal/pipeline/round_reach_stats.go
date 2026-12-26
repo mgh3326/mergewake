@@ -197,7 +197,7 @@ func scanRoundReachDecisions(path, repo string, prs map[string]*roundReachPR) er
 	s.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for s.Scan() {
 		var ev roundReachDecision
-		if json.Unmarshal(s.Bytes(), &ev) != nil || ev.Command != "review" || ev.Value.PR <= 0 {
+		if json.Unmarshal(s.Bytes(), &ev) != nil || ev.Command != auditReview || ev.Value.PR <= 0 {
 			continue
 		}
 		key := fmt.Sprintf("%s\x00%d", repo, ev.Value.PR)

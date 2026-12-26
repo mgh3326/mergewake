@@ -382,7 +382,7 @@ func (s *Service) AuditObserveError(r config.Repo, p github.Pull, observed error
 	if len(detail) > 300 {
 		detail = detail[:300]
 	}
-	return s.audit(r.Name, "observe-error", map[string]any{"pr": p.Number, "head": p.Head.SHA, "error": detail}, o.DryRun)
+	return s.audit(r.Name, auditObserveError, map[string]any{"pr": p.Number, "head": p.Head.SHA, "error": detail}, o.DryRun)
 }
 func (s *Service) recordReview(repo string, pr int, head string, findings []github.Finding, receipt github.PassReceipt, dry bool) error {
 	if dry {
@@ -688,7 +688,7 @@ func (s *Service) FlushOutcomes(ctx context.Context, repo string) error {
 	}
 	detail := outcomePublishDetail(failed.Error())
 	slog.Warn("outcome publish failed; retained in outbox", "repo", repo, "count", failed.Count, "error", detail)
-	if e := s.audit(repo, "outcome-publish-error", map[string]any{"repo": repo, "count": failed.Count, "error": detail}, false); e != nil {
+	if e := s.audit(repo, auditOutcomePublishError, map[string]any{"repo": repo, "count": failed.Count, "error": detail}, false); e != nil {
 		slog.Warn("outcome-publish-error audit not written", "repo", repo, "error", e)
 		return fmt.Errorf("outcome-publish-error audit for %s: %w", repo, e)
 	}

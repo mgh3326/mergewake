@@ -48,7 +48,7 @@ func (s *Service) feedOn(repo, channel string, o Options) bool {
 // off on a returned error, and chat must not slow reviews or merges down.
 func (s *Service) feedError(repo string, e error) {
 	if e != nil {
-		_ = s.audit(repo, "discord-feed-error", map[string]any{"error": e.Error()}, false)
+		_ = s.audit(repo, auditDiscordFeedError, map[string]any{"error": e.Error()}, false)
 	}
 }
 

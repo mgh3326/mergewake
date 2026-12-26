@@ -923,6 +923,7 @@ func reviewersOnly(ctx context.Context) bool { return ctx.Value(reviewersOnlyKey
 // (pane-in-use) until that close lands. Anything dirty, unknown
 // or ambiguous is skipped and reported, never forced.
 func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options) (retErr error) {
+	run := &reapRun{s: s, r: r, prNum: prNum, o: o, ancestry: map[ancestryKey]bool{}, ancestryFailed: map[int]bool{}}
 	pass := s.nextReapPass(r.Name, prNum == 0)
 	ctx = context.WithValue(ctx, reapPassKey{}, pass)
 	passState := &reapPassState{}
@@ -947,7 +948,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 	defer func() {
 		failures := ReapNonBudgetErrors(retErr)
 		if failures != nil {
-			failures = errors.Join(failures, s.audit(r.Name, "reap-error", map[string]any{"error": failures.Error()}, o.DryRun))
+			failures = errors.Join(failures, s.audit(r.Name, auditReapError, map[string]any{"error": failures.Error()}, o.DryRun))
 		}
 		left, inflight := passState.snapshot()
 		// A budget error with no recorded stop is an external operation cut by
@@ -977,234 +978,32 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 	if len(s.Config.Hosts) == 0 {
 		return errors.New("reap requires configured hosts")
 	}
-	now := s.now()
+	run.now = s.now()
 	// reap.act is the role's own acting gate, separate from daemon.act:
 	// without it every mode stays observational no matter what --apply says.
-	acting := o.Acting() && s.Config.Reap.Act
-	var errs []error
+	run.acting = o.Acting() && s.Config.Reap.Act
 
 	reapStage(ctx, "pr listing")
 	receipts, e := s.reapReceipts(r.Name)
 	if e != nil {
 		return e
 	}
-	h := newReapHistory(receipts)
+	run.h = newReapHistory(receipts)
 	// Legacy sweep receipts must not enter the regular replay.
 	receipts = slices.DeleteFunc(receipts, legacyRow)
-	// A receipt-named PR beyond the listing horizon is refetched at most once
-	// per day, measured from its newest row: each attempt appends a check-pr
-	// row, so a persistent skip like reverted, unpushed or refused ignored
-	// files stops costing a GitHub call every poll.
-	const refetchAfter = 24 * time.Hour
-
-	pulls := []github.Pull{}
-	if prNum > 0 {
-		p, e := s.GH.Pull(ctx, r.Name, prNum)
-		if e != nil {
-			return e
-		}
-		pulls = append(pulls, p)
-	} else {
-		batch, e := s.GH.MergedPulls(ctx, r.Name, r.Branch, now.Add(-scan))
-		if e != nil {
-			return e
-		}
-		known := map[int]bool{}
-		for _, p := range batch {
-			known[p.Number] = true
-			pulls = append(pulls, p)
-		}
-		// Receipt-named PRs can be older than the listing horizon. A fetch
-		// failure only loses that PR this pass; it never aborts the rest.
-		for _, rec := range receipts {
-			// The reviewer sweep covers its own hold rows and reviewer-reap rows
-			// whatever the PR's state, so those never queue a refetch (hk 6864).
-			// Any other reviewer-cleanup row names a PR whose bound job's worktree
-			// the listing may have missed, and queues a refetch as before #618
-			// (hk 6987). A check-pr stamp is the attempt a refetch already made,
-			// so it never queues one itself; it still stamps lastPRCheck. A PR
-			// any row names on a worker branch queues none either, whichever
-			// row asks: the merged-PR stage below reads nothing for it
-			// (hk 10919, hk 10933).
-			if rec.PR == 0 || reviewerNoRefetch(rec) || rec.Action == "check-pr" || h.workerPR[rec.PR] || known[rec.PR] || h.prDone(rec.PR) || now.Sub(h.lastPRCheck[rec.PR]) < refetchAfter {
-				continue
-			}
-			known[rec.PR] = true
-			// Stamp the attempt before the call: identical outcomes are
-			// deduped and never write a row, so without this a persistent
-			// skip would refetch every pass once the newest row aged out.
-			// The stamp persists even under --dry-run — it is bookkeeping for
-			// the GitHub call that just happened, so repeated dry-run polls
-			// stay bounded too.
-			if e := s.reapNote(reapReceipt{Action: "check-pr", Repo: r.Name, PR: rec.PR, Result: "checked"}, false); e != nil {
-				errs = append(errs, e)
-			}
-			p, e := s.GH.Pull(ctx, r.Name, rec.PR)
-			if e != nil {
-				errs = append(errs, fmt.Errorf("PR %d: %w", rec.PR, e))
-				continue
-			}
-			pulls = append(pulls, p)
-			// The rows that named the PR do not say it is a worker's. Record
-			// the branch, so no later pass fetches it again (hk 10933). Like
-			// the stamp, the row persists under --dry-run.
-			if strings.HasPrefix(p.Head.Ref, workerBranchPrefix) {
-				if e := s.reapNote(reapReceipt{Action: "check-pr", Repo: r.Name, PR: rec.PR, Branch: p.Head.Ref, Result: "checked"}, false); e != nil {
-					errs = append(errs, e)
-				}
-			}
-		}
+	if end := run.listPulls(ctx, scan, receipts); end != nil {
+		return end.err
 	}
-	sort.Slice(pulls, func(i, j int) bool { return pulls[i].Number < pulls[j].Number })
-
-	hub, e := s.reapHub()
-	if e != nil {
-		return errors.Join(append(errs, e)...)
-	}
-	reapStage(ctx, "host scan")
-	hosts := []*reapHost{}
-	byName := map[string]*reapHost{}
-	for _, h := range s.Config.Hosts {
-		if e := reapBudgetCheck(ctx, "host scans and cleanup"); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		hs, hostErrs := s.reapHostScan(ctx, hub, h)
-		errs = append(errs, hostErrs...)
-		for _, hostErr := range hostErrs {
-			if errors.Is(hostErr, ErrReapRepoBudget) {
-				return errors.Join(errs...)
-			}
-		}
-		hosts = append(hosts, hs)
-		byName[h.Name] = hs
+	if end := run.scanHosts(ctx); end != nil {
+		return end.err
 	}
 	// One hk job record read per job per pass, and the job-record source's
 	// counters: the pane path and the worktree candidate source below share
 	// both.
-	var records *passJobRecords
 	if jobs, ok := s.Sink.(reapJobs); ok {
-		records = newPassJobRecords(reapTimedJobs{base: jobs, telemetry: telemetryFrom(ctx)})
+		run.records = newPassJobRecords(reapTimedJobs{base: jobs, telemetry: telemetryFrom(ctx)})
 	}
-	reach := newReapJobReach()
-	// Errors are counted once, from errs: note itself appends every "error"
-	// row, so no row-level failure can be missing from the summary.
-	scanned, planned, removed, deleted, skipped, archived := 0, 0, 0, 0, 0, 0
-	noteErr := func(v reapReceipt) error {
-		switch v.Result {
-		case "would-remove", "would-delete", "would-archive", "would-abandon":
-			planned++
-		case "archived":
-			archived++
-		case "removed":
-			removed++
-		case "deleted":
-			deleted++
-		case "skipped", "kept", "pending-cleanup":
-			skipped++
-		case "error":
-			subject := v.Worktree
-			switch v.Action {
-			case "archive-job":
-				subject = "job " + v.Job
-			case "reviewer-reap":
-				subject = "reviewer " + v.Label
-			}
-			// A row-level error is the pass's report, not a failed write. A
-			// row whose host the hub cannot serve reports that host skip instead.
-			if v.hostSkip != nil {
-				errs = append(errs, v.hostSkip)
-				break
-			}
-			errs = append(errs, fmt.Errorf("%s %s %s: %s", v.Host, v.Action, subject, v.Reason))
-		}
-		// Every row prints; only changed outcomes append to the receipt file.
-		// A failed or retained archive always appends: its time spaces the
-		// next retry. So does a completed one, which carries its own Drive
-		// and hk record. The day's process-scan-unavailable row always
-		// appends too: its reason can stay identical for days while the
-		// sweep stays blocked, and the day gate already limits it to one a
-		// day (hk 4792). A clone's stale-only skip is the same kind of day
-		// row (hk 7123). An acting prune row always appends too: a path that
-		// is registered, deleted and pruned again is a new prune (reap_prune.go).
-		repeat := h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v) && !inconclusiveCloneRow(v) && !pruneActingRow(v) && !(v.Action == "archive-job" && (v.Result == "error" || v.Result == "archived" || v.Result == "archived-retained"))
-		h.lastRow[reapRowKey(v)] = reapRowSig(v)
-		return s.reapNote(v, o.DryRun || repeat)
-	}
-	note := func(v reapReceipt) {
-		if e := noteErr(v); e != nil {
-			errs = append(errs, e)
-		}
-	}
-	// reviewerNoteErr is note plus one reviewer-reap audit record per new row: a
-	// repeat of the stream's last result and reason writes neither, and is not
-	// printed either except by a dry run, whose output is the report. A repeated
-	// error still counts, so the pass reports it. The day's
-	// process-scan-unavailable row is never a repeat: see note. It returns the
-	// write error so the reviewer sweep can hold its journal checkpoint until
-	// the row is durable.
-	reviewerNoteErr := func(v reapReceipt) error {
-		repeat := h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v)
-		if repeat && !o.DryRun && v.Result != "error" {
-			return nil
-		}
-		var out []error
-		if e := noteErr(v); e != nil {
-			out = append(out, e)
-		}
-		if !repeat {
-			if e := s.audit(r.Name, "reviewer-reap", map[string]any{
-				"pr": v.PR, "label": v.Label, "host": v.Host, "pane": v.Pane, "worktree": v.Worktree, "result": v.Result, "reason": v.Reason,
-			}, o.DryRun); e != nil {
-				out = append(out, e)
-			}
-		}
-		return errors.Join(out...)
-	}
-	reviewerNote := func(v reapReceipt) {
-		if e := reviewerNoteErr(v); e != nil {
-			errs = append(errs, e)
-		}
-	}
-	// matches reports whether a worktree is merged PR p's own: it is on the PR's
-	// branch in this repo and its head is the PR head, or an ancestor of it, so
-	// every commit in the worktree is in the merged PR. A head that is an
-	// ancestor is asked of GitHub once per PR head per pass; a head GitHub does
-	// not know (404) does not match and is not an error. Any other failed read
-	// matches nothing for the rest of the pass and is reported once. A worktree
-	// whose head is the PR head costs no GitHub call.
-	type ancestryKey struct {
-		pr   int
-		head string
-	}
-	ancestry := map[ancestryKey]bool{}
-	ancestryFailed := map[int]bool{}
-	matches := func(w *reap.Worktree, p github.Pull) bool {
-		if w == nil || w.Branch == "" || w.Branch != p.Head.Ref || p.Head.SHA == "" || w.Head == "" || !strings.EqualFold(w.Repo, r.Name) {
-			return false
-		}
-		if w.Head == p.Head.SHA {
-			return true
-		}
-		k := ancestryKey{p.Number, w.Head}
-		if ok, seen := ancestry[k]; seen {
-			return ok
-		}
-		if ancestryFailed[p.Number] {
-			return false
-		}
-		ok, e := s.GH.Ancestor(ctx, r.Name, w.Head, p.Head.SHA)
-		switch {
-		case github.NotFound(e):
-			ok, e = false, nil
-		case e != nil:
-			ancestryFailed[p.Number] = true
-			errs = append(errs, fmt.Errorf("PR %d head ancestry: %w", p.Number, e))
-			return false
-		}
-		ancestry[k] = ok
-		return ok
-	}
-
+	run.reach = newReapJobReach()
 	// A call that wants only the reviewer sweep (the review path) never runs
 	// the merged-PR cleanup, even if the PR merged while the review ran: a held
 	// reviewer spawn must not remove the author's worktree, delete its branch
@@ -1212,442 +1011,19 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 	if reviewersOnly(ctx) && prNum > 0 {
 		// The sweep's rows report through noteErr, which appends to errs:
 		// evaluate it before the outer append reads errs.
-		revErrs := s.reapReviewers(ctx, r, prNum, receipts, now, hosts, acting, !o.DryRun, reviewerNoteErr)
-		return errors.Join(append(errs, revErrs...)...)
+		revErrs := s.reapReviewers(ctx, r, prNum, receipts, run.now, run.hosts, run.acting, !o.DryRun, run.reviewerNoteErr)
+		return errors.Join(append(run.errs, revErrs...)...)
 	}
 
-	reapStage(ctx, "merged PRs")
-	for _, p := range pulls {
-		if e := reapBudgetCheck(ctx, "remaining merged PRs, cleanup, reviewer sweep and archive"); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		if e = ctx.Err(); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		if !(p.Merged || p.MergedAt != nil) || p.Base.Ref != r.Branch {
-			if prNum > 0 {
-				// A reviewer's job ends whatever its PR's state: sweep the
-				// PR's reviewers before refusing the author's path.
-				revErrs := s.reapReviewers(ctx, r, prNum, receipts, now, hosts, acting, !o.DryRun, reviewerNoteErr)
-				errs = append(errs, revErrs...)
-				return errors.Join(append(errs, fmt.Errorf("PR #%d is not a merged PR against %s", p.Number, r.Branch))...)
-			}
-			continue
-		}
-		scanned++
-		// A PR from a worker branch leads to no removal here: only a worktree on
-		// its head branch matches it, and every wk/ worktree belongs to the
-		// worker-worktree pass. A whole-repo pass reads nothing for it and writes
-		// no row; a --pr run still answers with this stage's rows (hk 10919).
-		if prNum == 0 && strings.HasPrefix(p.Head.Ref, workerBranchPrefix) {
-			continue
-		}
-		var mergedAt *time.Time
-		if p.MergedAt != nil {
-			mergedAt = parsedTime(*p.MergedAt)
-		}
-		// A PR bound to a job still resolves the binding here: the worktree
-		// candidate source below reads the bound job's host and cwd, which
-		// outlives any pane. A binding read error only loses that source
-		// this pass.
-		bound, bindErr := s.reapBind(ctx, r, p)
-		if bindErr != nil {
-			errs = append(errs, fmt.Errorf("PR %d job binding: %s", p.Number, integrations.Detail(bindErr)))
-		}
-
-		if mergedAt == nil {
-			continue
-		}
-		// reap.worktree_after is an optional extra delay a host may set.
-		// Zero, the default, leaves the watch verdict below as the only gate.
-		if after > 0 && now.Sub(*mergedAt) < after {
-			continue
-		}
-
-		type cand struct {
-			hs     *reapHost
-			path   string
-			source string
-		}
-		var cands []cand
-		seen := map[string]bool{}
-		add := func(hs *reapHost, path, source string) {
-			if hs == nil || hs.failed || path == "" {
-				return
-			}
-			k := hs.host.Name + "\x00" + path
-			if !seen[k] {
-				seen[k] = true
-				cands = append(cands, cand{hs: hs, path: path, source: source})
-			}
-		}
-		for _, hs := range hosts {
-			for _, pane := range hs.panes {
-				if w := hs.trees[pane.Cwd]; matches(w, p) {
-					add(hs, w.Path, "pane")
-				}
-			}
-		}
-		for _, rec := range receipts {
-			if rec.PR != p.Number || reviewerRow(rec) {
-				continue
-			}
-			path := rec.Worktree
-			if path == "" {
-				path = rec.Cwd
-			}
-			// A worktree already removed or proven gone is terminal: re-adding
-			// it as a candidate would only log the same skip every pass. Live
-			// pane matches are never suppressed.
-			sig := h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: p.Number, Host: rec.Host, Worktree: path})]
-			if terminalWorktreeSig(sig) {
-				continue
-			}
-			add(byName[rec.Host], path, "receipt")
-		}
-		// The job record is the third source: the task's bound job names the
-		// host and cwd panewire wrote at spawn, which outlives a pane that
-		// closed before reap saw it and a close row that recorded no cwd.
-		if records != nil {
-			settled := func(host, path string) bool {
-				return terminalWorktreeSig(h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: p.Number, Host: host, Worktree: path})])
-			}
-			found, e := s.reapJobCandidates(ctx, p, bound, bindErr, records, byName, &reach, settled)
-			if e != nil {
-				errs = append(errs, e)
-			}
-			for _, jc := range found {
-				// A removed or proven-gone worktree is terminal here too.
-				sig := h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: p.Number, Host: jc.host, Worktree: jc.path})]
-				if terminalWorktreeSig(sig) {
-					continue
-				}
-				add(byName[jc.host], jc.path, "job-record")
-			}
-		}
-		// A PR with no discovered worktree on any host leaves no rows and
-		// costs no GitHub calls beyond the listing: the merge-commit and
-		// revert checks only run when there is real work to gate.
-		if len(cands) == 0 {
-			continue
-		}
-		if p.MergeCommitSHA == "" {
-			// The list body carries no merge_commit_sha under this client's API
-			// version; Pull resolves it from GraphQL for the few PRs that name
-			// work. It reads past the caches because a body cached while the PR
-			// was open would not say it merged.
-			fp, e := s.GH.Pull(github.Uncached(ctx), r.Name, p.Number)
-			if e != nil {
-				errs = append(errs, fmt.Errorf("PR %d merge commit: %w", p.Number, e))
-				continue
-			}
-			p.MergeCommitSHA = fp.MergeCommitSHA
-		}
-		if p.MergeCommitSHA == "" {
-			seenHost := map[string]bool{}
-			for _, c := range cands {
-				if seenHost[c.hs.host.Name] {
-					continue
-				}
-				seenHost[c.hs.host.Name] = true
-				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Branch: p.Head.Ref, Result: "skipped", Reason: "merge-commit-unknown"})
-			}
-			continue
-		}
-		watcher, ok := s.GH.(interface {
-			WatchRevert(context.Context, string, int, string) (*github.Pull, error)
-		})
-		if !ok {
-			note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Branch: p.Head.Ref, Result: "skipped", Reason: "revert-check-unavailable"})
-			continue
-		}
-		recovery, e := watcher.WatchRevert(ctx, r.Name, p.Number, p.MergeCommitSHA)
-		if e != nil {
-			errs = append(errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
-			continue
-		}
-		reverted := false
-		if recovery != nil {
-			reason := ""
-			if recovery.MergedAt != nil {
-				// Same convention as the watch role and outcomes ledger: a
-				// recovery PR merged within seven days reverted this PR.
-				if at := parsedTime(*recovery.MergedAt); at != nil && !at.Before(*mergedAt) && !at.After(mergedAt.Add(7*24*time.Hour)) {
-					reason, reverted = "reverted", true
-				}
-			} else if recovery.State == "open" {
-				reason = "recovery-open"
-			}
-			if reverted {
-				// The follow-up ends when the revert itself is covered by a
-				// healthy watch verdict; until then the worktree stays. The
-				// head branch is never deleted, so reverted work stays
-				// fetchable from GitHub.
-				covers, e := s.watchCovers(ctx, r, recovery.MergeCommitSHA)
-				if e != nil {
-					errs = append(errs, fmt.Errorf("PR %d revert verdict: %w", p.Number, e))
-				}
-				if covers {
-					reason = ""
-				}
-			}
-			if reason != "" {
-				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Branch: p.Head.Ref, Result: "skipped", Reason: reason})
-				continue
-			}
-		}
-		// The watch verdict for the merge commit on main is the gate: a PR
-		// whose post-merge main has not passed CI keeps its worktree. A
-		// reverted PR's own merge never turns green, so its follow-up above
-		// decided instead.
-		if !reverted {
-			covers, e := s.watchCovers(ctx, r, p.MergeCommitSHA)
-			if e != nil {
-				errs = append(errs, fmt.Errorf("PR %d watch verdict: %w", p.Number, e))
-			}
-			if !covers {
-				note(reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Branch: p.Head.Ref, Result: "skipped", Reason: "watch-pending"})
-				continue
-			}
-		}
-
-		for _, c := range cands {
-			if e := reapBudgetCheck(ctx, "remaining worktree candidates, reviewer sweep and archive"); e != nil {
-				return errors.Join(append(errs, e)...)
-			}
-			rec := reapReceipt{Action: "remove-worktree", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Cwd: c.path, Worktree: c.path, Branch: p.Head.Ref, Source: c.source}
-			w, e := c.hs.ops.Inspect(ctx, c.path)
-			switch {
-			case w != nil && strings.HasPrefix(w.Branch, workerBranchPrefix):
-				// A worker checkout belongs to the worker-worktree pass, which
-				// has its own discovery, rules and hub-only guard. This older
-				// path neither removes nor records it.
-				continue
-			case e != nil:
-				rec.Result, rec.Reason = "skipped", "worktree-inspect-error"
-				rec.Error = receiptError(e)
-				errs = append(errs, hostUnreachableFailure(c.hs.host.Name, fmt.Errorf("%s %s: %w", c.hs.host.Name, c.path, e)))
-			case w == nil:
-				rec.Result, rec.Reason = "skipped", "worktree-gone"
-			case !matches(w, p):
-				rec.Result, rec.Reason = "skipped", "worktree-changed"
-			case c.hs.viaHub:
-				// Like the ssh path, a worktree a pane still uses waits:
-				// the pane list is re-read immediately before an acting
-				// removal, and the node re-checks once more at removal.
-				if c.hs.paneInUse(w.Path) {
-					rec.Result, rec.Reason = "skipped", "pane-in-use"
-					note(rec)
-					continue
-				}
-				if !acting {
-					rec.Result = "would-remove"
-					note(rec)
-					brec := reapReceipt{Action: "delete-branch", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Worktree: w.Path, Branch: w.Branch, Result: "would-delete"}
-					note(brec)
-					continue
-				}
-				switch e := c.hs.refreshPanes(ctx); {
-				case e != nil:
-					rec.Result, rec.Reason = "skipped", "pane-scan-failed"
-					errs = append(errs, fmt.Errorf("%s pane list: %w", c.hs.host.Name, e))
-				case c.hs.paneInUse(w.Path):
-					rec.Result, rec.Reason = "skipped", "pane-in-use"
-				default:
-					remover, ok := c.hs.ops.(interface {
-						WorktreeRemove(context.Context, string, string, string, []string, bool) (reap.WorktreeRemoveResult, error)
-					})
-					if !ok {
-						rec.Result, rec.Reason = "skipped", "cleanup-unknown:unsupported"
-					} else if result, err := remover.WorktreeRemove(ctx, w.Path, w.Head, r.Branch, s.Config.ReapRegenerable(r), false); err != nil {
-						rec.Result, rec.Reason = "error", err.Error()
-					} else {
-						rec.Files = result.Files
-						rec.Result, rec.Reason = worktreeRemoveVerdict(result)
-						rec.Error = boundReceiptError(result.Detail)
-					}
-				}
-				note(rec)
-				if rec.Result == "removed" {
-					note(reapReceipt{Action: "delete-branch", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Worktree: w.Path, Branch: w.Branch, Result: "deleted"})
-				}
-				continue
-			}
-			if rec.Result != "" {
-				note(rec)
-				continue
-			}
-			rec.Worktree = w.Path
-			main := filepath.Dir(w.Common)
-			entries, e := c.hs.exec.WorktreeEntries(ctx, main)
-			if e != nil {
-				errs = append(errs, fmt.Errorf("%s %s: %w", c.hs.host.Name, w.Path, e))
-				continue
-			}
-			var entry *reap.Entry
-			for i := range entries {
-				if entries[i].Path == w.Path {
-					entry = &entries[i]
-				}
-			}
-			remove := false
-			switch {
-			case c.hs.usageUnknown:
-				rec.Result, rec.Reason = "skipped", "pane-scan-failed"
-			case entry == nil:
-				rec.Result, rec.Reason = "skipped", "unregistered"
-			case entry.Locked:
-				rec.Result, rec.Reason = "skipped", "locked"
-			case entry.Branch == "":
-				rec.Result, rec.Reason = "skipped", "detached"
-			default:
-				clean, e := c.hs.exec.Clean(ctx, w.Path)
-				var ignored []string
-				if e == nil {
-					ignored, e = c.hs.exec.Ignored(ctx, w.Path)
-				}
-				var unsafe []string
-				for _, f := range ignored {
-					if !reap.Regenerable(s.Config.ReapRegenerable(r), f) {
-						unsafe = append(unsafe, f)
-					}
-				}
-				switch {
-				case e != nil:
-					rec.Result, rec.Reason = "skipped", "status-check-failed"
-					rec.Error = receiptError(e)
-					errs = append(errs, fmt.Errorf("%s %s: %w", c.hs.host.Name, w.Path, e))
-				case !clean:
-					rec.Result, rec.Reason = "skipped", "dirty"
-				case len(unsafe) > 0:
-					// `status --porcelain` hides gitignored files but
-					// `worktree remove` deletes them: regenerable output is
-					// expendable, anything else refuses and is named in files.
-					rec.Files = unsafe
-					rec.Result, rec.Reason = "skipped", "ignored-files:"+filesSig(unsafe)
-				case c.hs.paneInUse(w.Path):
-					rec.Result, rec.Reason = "skipped", "pane-in-use"
-				case !c.hs.exec.Pushed(ctx, main, entry.Branch, r.Branch):
-					rec.Result, rec.Reason = "skipped", "unmerged-or-unpushed"
-				case !acting:
-					rec.Result = "would-remove"
-					remove = true
-				default:
-					// The pane list is a stale snapshot by now; a worker
-					// spawned into the worktree after discovery must stop
-					// the removal. Re-scan first, then re-check.
-					switch e := c.hs.refreshPanes(ctx); {
-					case e != nil:
-						rec.Result, rec.Reason = "skipped", "pane-scan-failed"
-						errs = append(errs, fmt.Errorf("%s pane list: %w", c.hs.host.Name, e))
-					case c.hs.paneInUse(w.Path):
-						rec.Result, rec.Reason = "skipped", "pane-in-use"
-					default:
-						// A background process with no pane can hold the
-						// checkout; fail closed when this machine cannot say.
-						if reason := s.processInUse(ctx, w.Path); reason != "" {
-							rec.Result, rec.Reason = "skipped", reason
-							break
-						}
-						if e := budgetCut(ctx, c.hs.exec.RemoveWorktree(ctx, main, w.Path), "guarded worktree removal"); e != nil {
-							rec.Result, rec.Reason = "error", e.Error()
-						} else {
-							rec.Result = "removed"
-							remove = true
-						}
-					}
-				}
-			}
-			note(rec)
-			if !remove {
-				continue
-			}
-			// -d only: git itself refuses a branch that never merged anywhere.
-			brec := reapReceipt{Action: "delete-branch", Repo: r.Name, PR: p.Number, Host: c.hs.host.Name, Worktree: w.Path, Branch: entry.Branch}
-			if acting {
-				if e := budgetCut(ctx, c.hs.exec.DeleteBranch(ctx, main, entry.Branch), "branch deletion"); e != nil {
-					brec.Result, brec.Reason = "skipped", "refused: "+e.Error()
-				} else {
-					brec.Result = "deleted"
-				}
-			} else {
-				brec.Result = "would-delete"
-			}
-			note(brec)
-		}
+	if end := run.sweepMerged(ctx, after, receipts); end != nil {
+		return end.err
 	}
-	// The worker-worktree pass runs on whole-repo passes only: it discovers
-	// wk/ checkouts from the hosts' own worktree lists, so a worktree no pane,
-	// receipt or job record names is still removed once its work is on GitHub.
-	reapStage(ctx, "worker reap")
-	if prNum == 0 {
-		if e := reapBudgetCheck(ctx, "worker worktrees, reviewer sweep and archive"); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		// The worker stage gets two thirds of the budget the pass has left, so
-		// the reviewer sweep and what follows keep the last third: a worker
-		// stage that always fills the budget starves them on every pass.
-		workerCtx, cancelWorker := reapStageShare(ctx, 2, 3)
-		errs = append(errs, s.reapWorkerWorktrees(workerCtx, r, hosts, records, acting, !o.DryRun, noteErr)...)
-		cancelWorker()
-		// The registration prune takes one eighth of what is left after the worker
-		// stage, once a day per host (reap_prune.go); the reviewer sweep follows.
-		reapStage(ctx, "worktree registration prune")
-		pruneCtx, cancelPrune := reapStageShare(ctx, 1, 8)
-		errs = append(errs, s.reapRegistrationPrune(pruneCtx, r, hosts, acting, !o.DryRun, note)...)
-		cancelPrune()
-		// The kept-worktree report reads the record the worker stage saved
-		// (kept_worktrees.go). It runs before the budget check below, which ends
-		// a busy repository's pass.
-		if acting {
-			reapStage(ctx, "kept worktrees")
-			errs = append(errs, s.reportKeptWorktrees(ctx, r)...)
-		}
-	}
-	reapStage(ctx, "reviewer sweep")
-	if e := reapBudgetCheck(ctx, "reviewer sweep, balance, orphan scan and archive"); e != nil {
-		return errors.Join(append(errs, e)...)
-	}
-	revErrs := s.reapReviewers(ctx, r, prNum, receipts, now, hosts, acting, !o.DryRun, reviewerNoteErr)
-	errs = append(errs, revErrs...)
-	// The fleet-wide reviewer balance runs on whole-repo passes only, once a
-	// day: it counts checkouts created and removed per host across all
-	// watched repos and notices when a host's removals stall (hk 5090).
-	reapStage(ctx, "balance")
-	if acting && prNum == 0 {
-		if err := s.reviewerBalance(ctx, o); err != nil {
-			errs = append(errs, err)
-		}
-		if err := s.liveness(ctx, o); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	reapStage(ctx, "orphan checkouts")
-	if prNum == 0 {
-		if e := reapBudgetCheck(ctx, "orphan scan and archive"); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		errs = append(errs, s.reapOrphanCheckouts(ctx, r, receipts, hosts, acting, reviewerNote)...)
-	}
-	reapStage(ctx, "archive")
-	if s.Config.Reap.Archive.Enabled {
-		if e := reapBudgetCheck(ctx, "archive jobs"); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		errs = append(errs, s.reapArchive(ctx, r, prNum, receipts, byName, records, acting, note, func(v reapReceipt) { delete(h.lastRow, reapRowKey(v)) })...)
-	}
-	reapStage(ctx, "orphan worktrees")
-	if prNum == 0 && s.Config.Reap.OrphanWorktrees.Enabled {
-		if e := reapBudgetCheck(ctx, "orphan worktrees"); e != nil {
-			return errors.Join(append(errs, e)...)
-		}
-		orphanCtx, cancelOrphan := reapStageShare(ctx, 1, 4)
-		errs = append(errs, s.reapOrphanWorktrees(orphanCtx, r, hosts, acting && s.Config.Reap.OrphanWorktrees.Act, !o.DryRun, note)...)
-		cancelOrphan()
+	if end := run.sweepRest(ctx, receipts); end != nil {
+		return end.err
 	}
 	reapStage(ctx, "final audit")
 	if e := reapBudgetCheck(ctx, "final receipt and pass audit"); e != nil {
-		return errors.Join(append(errs, e)...)
+		return errors.Join(append(run.errs, e)...)
 	}
 	result := struct {
 		Action   string `json:"action"`
@@ -1667,6 +1043,740 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		// ShareCut names the stage whose budget share ended before its work
 		// did while the pass still had budget; the pass itself completed.
 		ShareCut string `json:"share_cut,omitempty"`
-	}{"reap", r.Name, !acting, scanned, planned, removed, deleted, archived, skipped, len(errs), reach, passState.shareCut()}
-	return errors.Join(append(errs, s.audit(r.Name, "reap", result, o.DryRun))...)
+	}{"reap", r.Name, !run.acting, run.scanned, run.planned, run.removed, run.deleted, run.archived, run.skipped, len(run.errs), run.reach, passState.shareCut()}
+	return errors.Join(append(run.errs, s.audit(r.Name, auditReap, result, o.DryRun))...)
+}
+
+// listPulls reads the PR a run names, or the merged PRs of the scan window and
+// the older ones the receipts name.
+func (run *reapRun) listPulls(ctx context.Context, scan time.Duration, receipts []reapReceipt) *stepEnd {
+	// A receipt-named PR beyond the listing horizon is refetched at most once
+	// per day, measured from its newest row: each attempt appends a check-pr
+	// row, so a persistent skip like reverted, unpushed or refused ignored
+	// files stops costing a GitHub call every poll.
+	const refetchAfter = 24 * time.Hour
+
+	run.pulls = []github.Pull{}
+	if run.prNum > 0 {
+		p, e := run.s.GH.Pull(ctx, run.r.Name, run.prNum)
+		if e != nil {
+			return endStep(e)
+		}
+		run.pulls = append(run.pulls, p)
+	} else {
+		batch, e := run.s.GH.MergedPulls(ctx, run.r.Name, run.r.Branch, run.now.Add(-scan))
+		if e != nil {
+			return endStep(e)
+		}
+		known := map[int]bool{}
+		for _, p := range batch {
+			known[p.Number] = true
+			run.pulls = append(run.pulls, p)
+		}
+		// Receipt-named PRs can be older than the listing horizon. A fetch
+		// failure only loses that PR this pass; it never aborts the rest.
+		for _, rec := range receipts {
+			// The reviewer sweep covers its own hold rows and reviewer-reap rows
+			// whatever the PR's state, so those never queue a refetch (hk 6864).
+			// Any other reviewer-cleanup row names a PR whose bound job's worktree
+			// the listing may have missed, and queues a refetch as before #618
+			// (hk 6987). A check-pr stamp is the attempt a refetch already made,
+			// so it never queues one itself; it still stamps lastPRCheck. A PR
+			// any row names on a worker branch queues none either, whichever
+			// row asks: the merged-PR stage below reads nothing for it
+			// (hk 10919, hk 10933).
+			if rec.PR == 0 || reviewerNoRefetch(rec) || rec.Action == "check-pr" || run.h.workerPR[rec.PR] || known[rec.PR] || run.h.prDone(rec.PR) || run.now.Sub(run.h.lastPRCheck[rec.PR]) < refetchAfter {
+				continue
+			}
+			known[rec.PR] = true
+			// Stamp the attempt before the call: identical outcomes are
+			// deduped and never write a row, so without this a persistent
+			// skip would refetch every pass once the newest row aged out.
+			// The stamp persists even under --dry-run — it is bookkeeping for
+			// the GitHub call that just happened, so repeated dry-run polls
+			// stay bounded too.
+			if e := run.s.reapNote(reapReceipt{Action: "check-pr", Repo: run.r.Name, PR: rec.PR, Result: "checked"}, false); e != nil {
+				run.errs = append(run.errs, e)
+			}
+			p, e := run.s.GH.Pull(ctx, run.r.Name, rec.PR)
+			if e != nil {
+				run.errs = append(run.errs, fmt.Errorf("PR %d: %w", rec.PR, e))
+				continue
+			}
+			run.pulls = append(run.pulls, p)
+			// The rows that named the PR do not say it is a worker's. Record
+			// the branch, so no later pass fetches it again (hk 10933). Like
+			// the stamp, the row persists under --dry-run.
+			if strings.HasPrefix(p.Head.Ref, workerBranchPrefix) {
+				if e := run.s.reapNote(reapReceipt{Action: "check-pr", Repo: run.r.Name, PR: rec.PR, Branch: p.Head.Ref, Result: "checked"}, false); e != nil {
+					run.errs = append(run.errs, e)
+				}
+			}
+		}
+	}
+	sort.Slice(run.pulls, func(i, j int) bool { return run.pulls[i].Number < run.pulls[j].Number })
+	return nil
+}
+
+// scanHosts reads each configured host's panes and worktrees.
+func (run *reapRun) scanHosts(ctx context.Context) *stepEnd {
+	var e error
+	hub, e := run.s.reapHub()
+	if e != nil {
+		return endStep(errors.Join(append(run.errs, e)...))
+	}
+	reapStage(ctx, "host scan")
+	run.hosts = []*reapHost{}
+	run.byName = map[string]*reapHost{}
+	for _, h := range run.s.Config.Hosts {
+		if e := reapBudgetCheck(ctx, "host scans and cleanup"); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		hs, hostErrs := run.s.reapHostScan(ctx, hub, h)
+		run.errs = append(run.errs, hostErrs...)
+		for _, hostErr := range hostErrs {
+			if errors.Is(hostErr, ErrReapRepoBudget) {
+				return endStep(errors.Join(run.errs...))
+			}
+		}
+		run.hosts = append(run.hosts, hs)
+		run.byName[h.Name] = hs
+	}
+	return nil
+}
+
+// noteErr counts, prints and records a row. Errors are counted once, from errs:
+// it appends every "error" row itself, so no row-level failure can be missing
+// from the summary.
+func (run *reapRun) noteErr(v reapReceipt) error {
+	switch v.Result {
+	case "would-remove", "would-delete", "would-archive", "would-abandon":
+		run.planned++
+	case "archived":
+		run.archived++
+	case "removed":
+		run.removed++
+	case "deleted":
+		run.deleted++
+	case "skipped", "kept", "pending-cleanup":
+		run.skipped++
+	case "error":
+		subject := v.Worktree
+		switch v.Action {
+		case "archive-job":
+			subject = "job " + v.Job
+		case "reviewer-reap":
+			subject = "reviewer " + v.Label
+		}
+		// A row-level error is the pass's report, not a failed write. A
+		// row whose host the hub cannot serve reports that host skip instead.
+		if v.hostSkip != nil {
+			run.errs = append(run.errs, v.hostSkip)
+			break
+		}
+		run.errs = append(run.errs, fmt.Errorf("%s %s %s: %s", v.Host, v.Action, subject, v.Reason))
+	}
+	// Every row prints; only changed outcomes append to the receipt file.
+	// A failed or retained archive always appends: its time spaces the
+	// next retry. So does a completed one, which carries its own Drive
+	// and hk record. The day's process-scan-unavailable row always
+	// appends too: its reason can stay identical for days while the
+	// sweep stays blocked, and the day gate already limits it to one a
+	// day (hk 4792). A clone's stale-only skip is the same kind of day
+	// row (hk 7123). An acting prune row always appends too: a path that
+	// is registered, deleted and pruned again is a new prune (reap_prune.go).
+	repeat := run.h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v) && !inconclusiveCloneRow(v) && !pruneActingRow(v) && !(v.Action == "archive-job" && (v.Result == "error" || v.Result == "archived" || v.Result == "archived-retained"))
+	run.h.lastRow[reapRowKey(v)] = reapRowSig(v)
+	return run.s.reapNote(v, run.o.DryRun || repeat)
+}
+
+// note is noteErr with a failed write kept in errs.
+func (run *reapRun) note(v reapReceipt) {
+	if e := run.noteErr(v); e != nil {
+		run.errs = append(run.errs, e)
+	}
+}
+
+// reviewerNoteErr is note plus one reviewer-reap audit record per new row: a
+// repeat of the stream's last result and reason writes neither, and is not
+// printed either except by a dry run, whose output is the report. A repeated
+// error still counts, so the pass reports it. The day's
+// process-scan-unavailable row is never a repeat: see note. It returns the
+// write error so the reviewer sweep can hold its journal checkpoint until
+// the row is durable.
+func (run *reapRun) reviewerNoteErr(v reapReceipt) error {
+	repeat := run.h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v)
+	if repeat && !run.o.DryRun && v.Result != "error" {
+		return nil
+	}
+	var out []error
+	if e := run.noteErr(v); e != nil {
+		out = append(out, e)
+	}
+	if !repeat {
+		if e := run.s.audit(run.r.Name, auditReviewerReap, map[string]any{
+			"pr": v.PR, "label": v.Label, "host": v.Host, "pane": v.Pane, "worktree": v.Worktree, "result": v.Result, "reason": v.Reason,
+		}, run.o.DryRun); e != nil {
+			out = append(out, e)
+		}
+	}
+	return errors.Join(out...)
+}
+
+// reviewerNote is reviewerNoteErr with a failed write kept in errs.
+func (run *reapRun) reviewerNote(v reapReceipt) {
+	if e := run.reviewerNoteErr(v); e != nil {
+		run.errs = append(run.errs, e)
+	}
+}
+
+// matches reports whether a worktree is merged PR p's own: it is on the PR's
+// branch in this repo and its head is the PR head, or an ancestor of it, so
+// every commit in the worktree is in the merged PR. A head that is an
+// ancestor is asked of GitHub once per PR head per pass; a head GitHub does
+// not know (404) does not match and is not an error. Any other failed read
+// matches nothing for the rest of the pass and is reported once. A worktree
+// whose head is the PR head costs no GitHub call.
+func (run *reapRun) matches(ctx context.Context, w *reap.Worktree, p github.Pull) bool {
+	if w == nil || w.Branch == "" || w.Branch != p.Head.Ref || p.Head.SHA == "" || w.Head == "" || !strings.EqualFold(w.Repo, run.r.Name) {
+		return false
+	}
+	if w.Head == p.Head.SHA {
+		return true
+	}
+	k := ancestryKey{p.Number, w.Head}
+	if ok, seen := run.ancestry[k]; seen {
+		return ok
+	}
+	if run.ancestryFailed[p.Number] {
+		return false
+	}
+	ok, e := run.s.GH.Ancestor(ctx, run.r.Name, w.Head, p.Head.SHA)
+	switch {
+	case github.NotFound(e):
+		ok, e = false, nil
+	case e != nil:
+		run.ancestryFailed[p.Number] = true
+		run.errs = append(run.errs, fmt.Errorf("PR %d head ancestry: %w", p.Number, e))
+		return false
+	}
+	run.ancestry[k] = ok
+	return ok
+}
+
+// sweepMerged removes the worktrees and branches of merged PRs.
+func (run *reapRun) sweepMerged(ctx context.Context, after time.Duration, receipts []reapReceipt) *stepEnd {
+	var e error
+	reapStage(ctx, "merged PRs")
+	for _, p := range run.pulls {
+		run.p = p
+		if e := reapBudgetCheck(ctx, "remaining merged PRs, cleanup, reviewer sweep and archive"); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		if e = ctx.Err(); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		if !(run.p.Merged || run.p.MergedAt != nil) || run.p.Base.Ref != run.r.Branch {
+			if run.prNum > 0 {
+				// A reviewer's job ends whatever its PR's state: sweep the
+				// PR's reviewers before refusing the author's path.
+				revErrs := run.s.reapReviewers(ctx, run.r, run.prNum, receipts, run.now, run.hosts, run.acting, !run.o.DryRun, run.reviewerNoteErr)
+				run.errs = append(run.errs, revErrs...)
+				return endStep(errors.Join(append(run.errs, fmt.Errorf("PR #%d is not a merged PR against %s", run.p.Number, run.r.Branch))...))
+			}
+			continue
+		}
+		run.scanned++
+		// A PR from a worker branch leads to no removal here: only a worktree on
+		// its head branch matches it, and every wk/ worktree belongs to the
+		// worker-worktree pass. A whole-repo pass reads nothing for it and writes
+		// no row; a --pr run still answers with this stage's rows (hk 10919).
+		if run.prNum == 0 && strings.HasPrefix(run.p.Head.Ref, workerBranchPrefix) {
+			continue
+		}
+		var mergedAt *time.Time
+		if run.p.MergedAt != nil {
+			mergedAt = parsedTime(*run.p.MergedAt)
+		}
+		// A PR bound to a job still resolves the binding here: the worktree
+		// candidate source below reads the bound job's host and cwd, which
+		// outlives any pane. A binding read error only loses that source
+		// this pass.
+		bound, bindErr := run.s.reapBind(ctx, run.r, run.p)
+		if bindErr != nil {
+			run.errs = append(run.errs, fmt.Errorf("PR %d job binding: %s", run.p.Number, integrations.Detail(bindErr)))
+		}
+
+		if mergedAt == nil {
+			continue
+		}
+		// reap.worktree_after is an optional extra delay a host may set.
+		// Zero, the default, leaves the watch verdict below as the only gate.
+		if after > 0 && run.now.Sub(*mergedAt) < after {
+			continue
+		}
+
+		run.findCandidates(ctx, receipts, bound, bindErr)
+		if !run.gateRemoval(ctx, mergedAt) {
+			continue
+		}
+		for _, c := range run.cands {
+			if e := reapBudgetCheck(ctx, "remaining worktree candidates, reviewer sweep and archive"); e != nil {
+				return endStep(errors.Join(append(run.errs, e)...))
+			}
+			if run.inspectCandidate(ctx, c) {
+				run.removeCandidate(ctx, c)
+			}
+		}
+	}
+	return nil
+}
+
+// findCandidates collects the PR's worktrees from the panes, the receipts and
+// the job record.
+func (run *reapRun) findCandidates(ctx context.Context, receipts []reapReceipt, bound reapBinding, bindErr error) {
+	run.cands = nil
+	seen := map[string]bool{}
+	add := func(hs *reapHost, path, source string) {
+		if hs == nil || hs.failed || path == "" {
+			return
+		}
+		k := hs.host.Name + "\x00" + path
+		if !seen[k] {
+			seen[k] = true
+			run.cands = append(run.cands, reapCandidate{hs: hs, path: path, source: source})
+		}
+	}
+	for _, hs := range run.hosts {
+		for _, pane := range hs.panes {
+			if w := hs.trees[pane.Cwd]; run.matches(ctx, w, run.p) {
+				add(hs, w.Path, "pane")
+			}
+		}
+	}
+	for _, rec := range receipts {
+		if rec.PR != run.p.Number || reviewerRow(rec) {
+			continue
+		}
+		path := rec.Worktree
+		if path == "" {
+			path = rec.Cwd
+		}
+		// A worktree already removed or proven gone is terminal: re-adding
+		// it as a candidate would only log the same skip every pass. Live
+		// pane matches are never suppressed.
+		sig := run.h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: run.p.Number, Host: rec.Host, Worktree: path})]
+		if terminalWorktreeSig(sig) {
+			continue
+		}
+		add(run.byName[rec.Host], path, "receipt")
+	}
+	// The job record is the third source: the task's bound job names the
+	// host and cwd panewire wrote at spawn, which outlives a pane that
+	// closed before reap saw it and a close row that recorded no cwd.
+	if run.records != nil {
+		settled := func(host, path string) bool {
+			return terminalWorktreeSig(run.h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: run.p.Number, Host: host, Worktree: path})])
+		}
+		found, e := run.s.reapJobCandidates(ctx, run.p, bound, bindErr, run.records, run.byName, &run.reach, settled)
+		if e != nil {
+			run.errs = append(run.errs, e)
+		}
+		for _, jc := range found {
+			// A removed or proven-gone worktree is terminal here too.
+			sig := run.h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: run.p.Number, Host: jc.host, Worktree: jc.path})]
+			if terminalWorktreeSig(sig) {
+				continue
+			}
+			add(run.byName[jc.host], jc.path, "job-record")
+		}
+	}
+}
+
+// gateRemoval reports whether the PR's worktrees may go. It holds a PR whose
+// merge was reverted or whose main has not passed since.
+func (run *reapRun) gateRemoval(ctx context.Context, mergedAt *time.Time) bool {
+	// A PR with no discovered worktree on any host leaves no rows and
+	// costs no GitHub calls beyond the listing: the merge-commit and
+	// revert checks only run when there is real work to gate.
+	if len(run.cands) == 0 {
+		return false
+	}
+	if run.p.MergeCommitSHA == "" {
+		// The list body carries no merge_commit_sha under this client's API
+		// version; Pull resolves it from GraphQL for the few PRs that name
+		// work. It reads past the caches because a body cached while the PR
+		// was open would not say it merged.
+		fp, e := run.s.GH.Pull(github.Uncached(ctx), run.r.Name, run.p.Number)
+		if e != nil {
+			run.errs = append(run.errs, fmt.Errorf("PR %d merge commit: %w", run.p.Number, e))
+			return false
+		}
+		run.p.MergeCommitSHA = fp.MergeCommitSHA
+	}
+	if run.p.MergeCommitSHA == "" {
+		seenHost := map[string]bool{}
+		for _, c := range run.cands {
+			if seenHost[c.hs.host.Name] {
+				continue
+			}
+			seenHost[c.hs.host.Name] = true
+			run.note(reapReceipt{Action: "remove-worktree", Repo: run.r.Name, PR: run.p.Number, Host: c.hs.host.Name, Branch: run.p.Head.Ref, Result: "skipped", Reason: "merge-commit-unknown"})
+		}
+		return false
+	}
+	watcher, ok := run.s.GH.(interface {
+		WatchRevert(context.Context, string, int, string) (*github.Pull, error)
+	})
+	if !ok {
+		run.note(reapReceipt{Action: "remove-worktree", Repo: run.r.Name, PR: run.p.Number, Branch: run.p.Head.Ref, Result: "skipped", Reason: "revert-check-unavailable"})
+		return false
+	}
+	recovery, e := watcher.WatchRevert(ctx, run.r.Name, run.p.Number, run.p.MergeCommitSHA)
+	if e != nil {
+		run.errs = append(run.errs, fmt.Errorf("PR %d revert check: %w", run.p.Number, e))
+		return false
+	}
+	reverted := false
+	if recovery != nil {
+		reason := ""
+		if recovery.MergedAt != nil {
+			// Same convention as the watch role and outcomes ledger: a
+			// recovery PR merged within seven days reverted this PR.
+			if at := parsedTime(*recovery.MergedAt); at != nil && !at.Before(*mergedAt) && !at.After(mergedAt.Add(7*24*time.Hour)) {
+				reason, reverted = "reverted", true
+			}
+		} else if recovery.State == "open" {
+			reason = "recovery-open"
+		}
+		if reverted {
+			// The follow-up ends when the revert itself is covered by a
+			// healthy watch verdict; until then the worktree stays. The
+			// head branch is never deleted, so reverted work stays
+			// fetchable from GitHub.
+			covers, e := run.s.watchCovers(ctx, run.r, recovery.MergeCommitSHA)
+			if e != nil {
+				run.errs = append(run.errs, fmt.Errorf("PR %d revert verdict: %w", run.p.Number, e))
+			}
+			if covers {
+				reason = ""
+			}
+		}
+		if reason != "" {
+			run.note(reapReceipt{Action: "remove-worktree", Repo: run.r.Name, PR: run.p.Number, Branch: run.p.Head.Ref, Result: "skipped", Reason: reason})
+			return false
+		}
+	}
+	// The watch verdict for the merge commit on main is the gate: a PR
+	// whose post-merge main has not passed CI keeps its worktree. A
+	// reverted PR's own merge never turns green, so its follow-up above
+	// decided instead.
+	if !reverted {
+		covers, e := run.s.watchCovers(ctx, run.r, run.p.MergeCommitSHA)
+		if e != nil {
+			run.errs = append(run.errs, fmt.Errorf("PR %d watch verdict: %w", run.p.Number, e))
+		}
+		if !covers {
+			run.note(reapReceipt{Action: "remove-worktree", Repo: run.r.Name, PR: run.p.Number, Branch: run.p.Head.Ref, Result: "skipped", Reason: "watch-pending"})
+			return false
+		}
+	}
+
+	return true
+}
+
+// inspectCandidate reads a worktree and reports whether removeCandidate should
+// go on. A worktree that is gone, changed or removed by its node is settled here.
+func (run *reapRun) inspectCandidate(ctx context.Context, c reapCandidate) bool {
+	run.rec = reapReceipt{Action: "remove-worktree", Repo: run.r.Name, PR: run.p.Number, Host: c.hs.host.Name, Cwd: c.path, Worktree: c.path, Branch: run.p.Head.Ref, Source: c.source}
+	var e error
+	run.w, e = c.hs.ops.Inspect(ctx, c.path)
+	switch {
+	case run.w != nil && strings.HasPrefix(run.w.Branch, workerBranchPrefix):
+		// A worker checkout belongs to the worker-worktree pass, which
+		// has its own discovery, rules and hub-only guard. This older
+		// path neither removes nor records it.
+		return false
+	case e != nil:
+		run.rec.Result, run.rec.Reason = "skipped", "worktree-inspect-error"
+		run.rec.Error = receiptError(e)
+		run.errs = append(run.errs, hostUnreachableFailure(c.hs.host.Name, fmt.Errorf("%s %s: %w", c.hs.host.Name, c.path, e)))
+	case run.w == nil:
+		run.rec.Result, run.rec.Reason = "skipped", "worktree-gone"
+	case !run.matches(ctx, run.w, run.p):
+		run.rec.Result, run.rec.Reason = "skipped", "worktree-changed"
+	case c.hs.viaHub:
+		// Like the ssh path, a worktree a pane still uses waits:
+		// the pane list is re-read immediately before an acting
+		// removal, and the node re-checks once more at removal.
+		if c.hs.paneInUse(run.w.Path) {
+			run.rec.Result, run.rec.Reason = "skipped", "pane-in-use"
+			run.note(run.rec)
+			return false
+		}
+		if !run.acting {
+			run.rec.Result = "would-remove"
+			run.note(run.rec)
+			brec := reapReceipt{Action: "delete-branch", Repo: run.r.Name, PR: run.p.Number, Host: c.hs.host.Name, Worktree: run.w.Path, Branch: run.w.Branch, Result: "would-delete"}
+			run.note(brec)
+			return false
+		}
+		switch e := c.hs.refreshPanes(ctx); {
+		case e != nil:
+			run.rec.Result, run.rec.Reason = "skipped", "pane-scan-failed"
+			run.errs = append(run.errs, fmt.Errorf("%s pane list: %w", c.hs.host.Name, e))
+		case c.hs.paneInUse(run.w.Path):
+			run.rec.Result, run.rec.Reason = "skipped", "pane-in-use"
+		default:
+			remover, ok := c.hs.ops.(interface {
+				WorktreeRemove(context.Context, string, string, string, []string, bool) (reap.WorktreeRemoveResult, error)
+			})
+			if !ok {
+				run.rec.Result, run.rec.Reason = "skipped", "cleanup-unknown:unsupported"
+			} else if result, err := remover.WorktreeRemove(ctx, run.w.Path, run.w.Head, run.r.Branch, run.s.Config.ReapRegenerable(run.r), false); err != nil {
+				run.rec.Result, run.rec.Reason = "error", err.Error()
+			} else {
+				run.rec.Files = result.Files
+				run.rec.Result, run.rec.Reason = worktreeRemoveVerdict(result)
+				run.rec.Error = boundReceiptError(result.Detail)
+			}
+		}
+		run.note(run.rec)
+		if run.rec.Result == "removed" {
+			run.note(reapReceipt{Action: "delete-branch", Repo: run.r.Name, PR: run.p.Number, Host: c.hs.host.Name, Worktree: run.w.Path, Branch: run.w.Branch, Result: "deleted"})
+		}
+		return false
+	}
+	if run.rec.Result != "" {
+		run.note(run.rec)
+		return false
+	}
+	return true
+}
+
+// removeCandidate removes a worktree over ssh once every check passes, then its
+// branch.
+func (run *reapRun) removeCandidate(ctx context.Context, c reapCandidate) {
+	run.rec.Worktree = run.w.Path
+	main := filepath.Dir(run.w.Common)
+	entries, e := c.hs.exec.WorktreeEntries(ctx, main)
+	if e != nil {
+		run.errs = append(run.errs, fmt.Errorf("%s %s: %w", c.hs.host.Name, run.w.Path, e))
+		return
+	}
+	var entry *reap.Entry
+	for i := range entries {
+		if entries[i].Path == run.w.Path {
+			entry = &entries[i]
+		}
+	}
+	remove := false
+	switch {
+	case c.hs.usageUnknown:
+		run.rec.Result, run.rec.Reason = "skipped", "pane-scan-failed"
+	case entry == nil:
+		run.rec.Result, run.rec.Reason = "skipped", "unregistered"
+	case entry.Locked:
+		run.rec.Result, run.rec.Reason = "skipped", "locked"
+	case entry.Branch == "":
+		run.rec.Result, run.rec.Reason = "skipped", "detached"
+	default:
+		clean, e := c.hs.exec.Clean(ctx, run.w.Path)
+		var ignored []string
+		if e == nil {
+			ignored, e = c.hs.exec.Ignored(ctx, run.w.Path)
+		}
+		var unsafe []string
+		for _, f := range ignored {
+			if !reap.Regenerable(run.s.Config.ReapRegenerable(run.r), f) {
+				unsafe = append(unsafe, f)
+			}
+		}
+		switch {
+		case e != nil:
+			run.rec.Result, run.rec.Reason = "skipped", "status-check-failed"
+			run.rec.Error = receiptError(e)
+			run.errs = append(run.errs, fmt.Errorf("%s %s: %w", c.hs.host.Name, run.w.Path, e))
+		case !clean:
+			run.rec.Result, run.rec.Reason = "skipped", "dirty"
+		case len(unsafe) > 0:
+			// `status --porcelain` hides gitignored files but
+			// `worktree remove` deletes them: regenerable output is
+			// expendable, anything else refuses and is named in files.
+			run.rec.Files = unsafe
+			run.rec.Result, run.rec.Reason = "skipped", "ignored-files:"+filesSig(unsafe)
+		case c.hs.paneInUse(run.w.Path):
+			run.rec.Result, run.rec.Reason = "skipped", "pane-in-use"
+		case !c.hs.exec.Pushed(ctx, main, entry.Branch, run.r.Branch):
+			run.rec.Result, run.rec.Reason = "skipped", "unmerged-or-unpushed"
+		case !run.acting:
+			run.rec.Result = "would-remove"
+			remove = true
+		default:
+			// The pane list is a stale snapshot by now; a worker
+			// spawned into the worktree after discovery must stop
+			// the removal. Re-scan first, then re-check.
+			switch e := c.hs.refreshPanes(ctx); {
+			case e != nil:
+				run.rec.Result, run.rec.Reason = "skipped", "pane-scan-failed"
+				run.errs = append(run.errs, fmt.Errorf("%s pane list: %w", c.hs.host.Name, e))
+			case c.hs.paneInUse(run.w.Path):
+				run.rec.Result, run.rec.Reason = "skipped", "pane-in-use"
+			default:
+				// A background process with no pane can hold the
+				// checkout; fail closed when this machine cannot say.
+				if reason := run.s.processInUse(ctx, run.w.Path); reason != "" {
+					run.rec.Result, run.rec.Reason = "skipped", reason
+					break
+				}
+				if e := budgetCut(ctx, c.hs.exec.RemoveWorktree(ctx, main, run.w.Path), "guarded worktree removal"); e != nil {
+					run.rec.Result, run.rec.Reason = "error", e.Error()
+				} else {
+					run.rec.Result = "removed"
+					remove = true
+				}
+			}
+		}
+	}
+	run.note(run.rec)
+	if !remove {
+		return
+	}
+	// -d only: git itself refuses a branch that never merged anywhere.
+	brec := reapReceipt{Action: "delete-branch", Repo: run.r.Name, PR: run.p.Number, Host: c.hs.host.Name, Worktree: run.w.Path, Branch: entry.Branch}
+	if run.acting {
+		if e := budgetCut(ctx, c.hs.exec.DeleteBranch(ctx, main, entry.Branch), "branch deletion"); e != nil {
+			brec.Result, brec.Reason = "skipped", "refused: "+e.Error()
+		} else {
+			brec.Result = "deleted"
+		}
+	} else {
+		brec.Result = "would-delete"
+	}
+	run.note(brec)
+}
+
+// sweepRest runs the stages after the merged PRs: workers, reviewers, balance,
+// orphans and archive.
+func (run *reapRun) sweepRest(ctx context.Context, receipts []reapReceipt) *stepEnd {
+	// The worker-worktree pass runs on whole-repo passes only: it discovers
+	// wk/ checkouts from the hosts' own worktree lists, so a worktree no pane,
+	// receipt or job record names is still removed once its work is on GitHub.
+	reapStage(ctx, "worker reap")
+	if run.prNum == 0 {
+		if e := reapBudgetCheck(ctx, "worker worktrees, reviewer sweep and archive"); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		// The worker stage gets two thirds of the budget the pass has left, so
+		// the reviewer sweep and what follows keep the last third: a worker
+		// stage that always fills the budget starves them on every pass.
+		workerCtx, cancelWorker := reapStageShare(ctx, 2, 3)
+		stageErrs := run.s.reapWorkerWorktrees(workerCtx, run.r, run.hosts, run.records, run.acting, !run.o.DryRun, run.noteErr)
+		run.errs = append(run.errs, stageErrs...)
+		cancelWorker()
+		// The registration prune takes one eighth of what is left after the worker
+		// stage, once a day per host (reap_prune.go); the reviewer sweep follows.
+		reapStage(ctx, "worktree registration prune")
+		pruneCtx, cancelPrune := reapStageShare(ctx, 1, 8)
+		pruneErrs := run.s.reapRegistrationPrune(pruneCtx, run.r, run.hosts, run.acting, !run.o.DryRun, run.note)
+		run.errs = append(run.errs, pruneErrs...)
+		cancelPrune()
+		// The kept-worktree report reads the record the worker stage saved
+		// (kept_worktrees.go). It runs before the budget check below, which ends
+		// a busy repository's pass.
+		if run.acting {
+			reapStage(ctx, "kept worktrees")
+			stageErrs := run.s.reportKeptWorktrees(ctx, run.r)
+			run.errs = append(run.errs, stageErrs...)
+		}
+	}
+	reapStage(ctx, "reviewer sweep")
+	if e := reapBudgetCheck(ctx, "reviewer sweep, balance, orphan scan and archive"); e != nil {
+		return endStep(errors.Join(append(run.errs, e)...))
+	}
+	revErrs := run.s.reapReviewers(ctx, run.r, run.prNum, receipts, run.now, run.hosts, run.acting, !run.o.DryRun, run.reviewerNoteErr)
+	run.errs = append(run.errs, revErrs...)
+	// The fleet-wide reviewer balance runs on whole-repo passes only, once a
+	// day: it counts checkouts created and removed per host across all
+	// watched repos and notices when a host's removals stall (hk 5090).
+	reapStage(ctx, "balance")
+	if run.acting && run.prNum == 0 {
+		if err := run.s.reviewerBalance(ctx, run.o); err != nil {
+			run.errs = append(run.errs, err)
+		}
+		if err := run.s.liveness(ctx, run.o); err != nil {
+			run.errs = append(run.errs, err)
+		}
+	}
+	reapStage(ctx, "orphan checkouts")
+	if run.prNum == 0 {
+		if e := reapBudgetCheck(ctx, "orphan scan and archive"); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		stageErrs := run.s.reapOrphanCheckouts(ctx, run.r, receipts, run.hosts, run.acting, run.reviewerNote)
+		run.errs = append(run.errs, stageErrs...)
+	}
+	reapStage(ctx, "archive")
+	if run.s.Config.Reap.Archive.Enabled {
+		if e := reapBudgetCheck(ctx, "archive jobs"); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		stageErrs := run.s.reapArchive(ctx, run.r, run.prNum, receipts, run.byName, run.records, run.acting, run.note, func(v reapReceipt) { delete(run.h.lastRow, reapRowKey(v)) })
+		run.errs = append(run.errs, stageErrs...)
+	}
+	reapStage(ctx, "orphan worktrees")
+	if run.prNum == 0 && run.s.Config.Reap.OrphanWorktrees.Enabled {
+		if e := reapBudgetCheck(ctx, "orphan worktrees"); e != nil {
+			return endStep(errors.Join(append(run.errs, e)...))
+		}
+		orphanCtx, cancelOrphan := reapStageShare(ctx, 1, 4)
+		stageErrs := run.s.reapOrphanWorktrees(orphanCtx, run.r, run.hosts, run.acting && run.s.Config.Reap.OrphanWorktrees.Act, !run.o.DryRun, run.note)
+		run.errs = append(run.errs, stageErrs...)
+		cancelOrphan()
+	}
+	return nil
+}
+
+// ancestryKey names a worktree head asked of GitHub against a merged PR's head.
+type ancestryKey struct {
+	pr   int
+	head string
+}
+
+// reapRun is one reap pass of a repository: what its steps share.
+type reapRun struct {
+	s      *Service
+	r      config.Repo
+	prNum  int
+	o      Options
+	now    time.Time
+	acting bool
+
+	h       *reapHistory
+	pulls   []github.Pull
+	hosts   []*reapHost
+	byName  map[string]*reapHost
+	records *passJobRecords
+	reach   reapJobReach
+
+	// ancestry and ancestryFailed keep what matches asked GitHub in this pass.
+	ancestry       map[ancestryKey]bool
+	ancestryFailed map[int]bool
+
+	errs                                                  []error
+	scanned, planned, removed, deleted, skipped, archived int
+
+	// The merged PR being swept, its worktrees, and the one being removed.
+	p     github.Pull
+	cands []reapCandidate
+	rec   reapReceipt
+	w     *reap.Worktree
+}
+
+// reapCandidate is a worktree that may be a merged PR's own, and the source that
+// named it.
+type reapCandidate struct {
+	hs     *reapHost
+	path   string
+	source string
 }

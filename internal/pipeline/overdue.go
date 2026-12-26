@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/mgh3326/mergewake/internal/prstatus"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -347,7 +348,7 @@ func overdueHeld(v gateVerdict) bool {
 		}
 		return true
 	}
-	return v.State == "pending" && checksCompleted(v)
+	return v.State == prstatus.Pending && checksCompleted(v)
 }
 
 // openAge is how long the clock that started at start has counted at now: the
@@ -482,7 +483,7 @@ func (s *Service) overdueExcluded(ctx context.Context, r config.Repo, pr github.
 // pass tries again.
 func (s *Service) mergeOverdue(ctx context.Context, r config.Repo, pr github.Pull, p policy.Policy, v gateVerdict) {
 	if e := s.announceOverdue(ctx, r, pr, p, v); e != nil {
-		_ = s.audit(r.Name, "merge-overdue-error", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "error": integrations.Detail(e)}, false)
+		_ = s.audit(r.Name, auditMergeOverdueError, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "error": integrations.Detail(e)}, false)
 	}
 }
 
@@ -579,7 +580,7 @@ func (s *Service) sendOverdue(ctx context.Context, r config.Repo, pr github.Pull
 			if ae := sent.add("decided " + key); ae != nil {
 				return errors.Join(e, ae)
 			}
-			return s.audit(r.Name, "merge-overdue-delivery-failed", map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "condition": condition, "error": integrations.Detail(errors.Join(leadErr, e))}, false)
+			return s.audit(r.Name, auditMergeOverdueDeliveryFailed, map[string]any{"pr": pr.Number, "head": pr.Head.SHA, "condition": condition, "error": integrations.Detail(errors.Join(leadErr, e))}, false)
 		}
 		if !s.isDeskLane(taskLane) {
 			fyi = fmt.Sprintf("[mergewake] FYI merge_overdue %s#%d head=%s | %s after %s | lead lane unavailable; sent to %s",
@@ -592,7 +593,7 @@ func (s *Service) sendOverdue(ctx context.Context, r config.Repo, pr github.Pull
 	overdueCounts.Lock()
 	overdueCounts.n[r.Name]++
 	overdueCounts.Unlock()
-	audit := s.audit(r.Name, "merge_overdue", map[string]any{
+	audit := s.audit(r.Name, auditMergeOverdue, map[string]any{
 		"repo": r.Name, "pr": pr.Number, "head": pr.Head.SHA, "condition": condition,
 		"age": age.Round(time.Minute).String(), "route": route, "lane": lane,
 	}, false)
