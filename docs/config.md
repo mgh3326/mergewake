@@ -412,9 +412,9 @@ in path order.
 The due age is one hour when the reason says the answer was not there yet
 (`watch-pending`, `too-young`, `recovery-open`, `job-active:<state>`,
 `pane-in-use`, `pane-scan-failed`, `busy`) or that a read or a node call failed
-(`ancestry-unread`, `verdict-unread`, `open-pr-unread`, `revert-check-failed`,
-`merge-commit-unknown`, `merged-at-unknown`, `job-unreadable`,
-`job-binding-error`, `status-check-failed`, `git-failed`,
+(`ancestry-unread`, `branch-head-unread`, `verdict-unread`, `open-pr-unread`,
+`revert-check-failed`, `merge-commit-unknown`, `merged-at-unknown`,
+`job-unreadable`, `job-binding-error`, `status-check-failed`, `git-failed`,
 `worktree-inspect-error`, `guard-error`). It is six hours for every other reason,
 an unknown one included. So a checkout kept for something a person then fixes
 (`dirty`, `unpushed`, `ignored-files`) goes up to six hours after the fix, not on
@@ -440,6 +440,13 @@ A candidate goes when its work is on GitHub:
   descendant), so a merge that broke main waits while its revert, if any, is
   open and until that revert's own merge is green. The head branch is never
   deleted on the remote, and a reverted PR's work stays fetchable from GitHub.
+  The checkout's commit is on GitHub when it is the PR's head or an ancestor of
+  it, or is in the base. When it is none of these, the pass reads the head of the
+  checkout's own branch on GitHub, past the caches: a commit pushed to that
+  branch after the merge counts while it is the branch's head. Only equality
+  counts, so an ancestor of the branch head, a commit on another branch and a
+  branch that no longer exists stay `unpushed`. A read that fails keeps the
+  checkout with `branch-head-unread`.
 - A worktree whose newest PR closed unmerged, or that has no PR at all, goes
   once the hk job record encoded by `wk/<job>` on that host is terminal
   (`completed`, `abandoned`, `escalated` or `lost`). A live job, an unknown
@@ -462,8 +469,9 @@ refused stays and gets one `remove-worktree` row with its precise reason —
 `unpushed`, `dirty`, `pane-in-use`, `locked`, `ignored-files:<count>-<hash>`, a
 guarded-removal refusal, or a rule keeping it (`watch-pending`,
 `recovery-open`, `reverted`, `job-active:<state>`, `job-conflict`, `open-pr`).
-A watch-verdict or ancestry read that fails never becomes `watch-pending` or
-`unpushed`: the row's reason is `verdict-unread` or `ancestry-unread`. When the
+A watch-verdict, ancestry or branch-head read that fails never becomes
+`watch-pending` or `unpushed`: the row's reason is `verdict-unread`,
+`ancestry-unread` or `branch-head-unread`. When the
 budget cuts any read a candidate's judgment needs, there is no row, and the
 host's cursor stays at that candidate.
 

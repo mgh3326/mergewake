@@ -721,8 +721,9 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	if w.after > 0 && w.now.Sub(*mergedAt) < w.after {
 		return "too-young", false
 	}
-	// A head the merged PR (and the base) does not contain is local work
-	// GitHub never got; it must never be removed, and the reason says so.
+	// A head that the merged PR and the base do not contain, and that is not
+	// its branch's head either, is local work GitHub never got; it must never be
+	// removed, and the reason says so.
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
 		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
 		// The base is asked only once the PR head has answered no. A failed or
@@ -734,7 +735,9 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		case e != nil:
 			return unreadAnswer(e, "ancestry-unread")
 		case !ok:
-			return "unpushed", false
+			if reason, cut := w.onItsBranch(ctx, c, errs); cut || reason != "" {
+				return reason, cut
+			}
 		}
 	}
 	mergeSHA := p.MergeCommitSHA
@@ -795,6 +798,30 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		return unreadAnswer(e, "verdict-unread")
 	}
 	return "watch-pending", false
+}
+
+// onItsBranch is asked for a head that neither the merged PR nor the base
+// contains: a commit pushed to the branch after the merge is still on GitHub
+// while it is the branch's head. Only equality counts, as the node's guard
+// refuses anything else. The head is read past the caches, since an earlier
+// read can be from before the push. It returns as merged does, "" when the
+// branch holds the checkout's head.
+func (w *workerPass) onItsBranch(ctx context.Context, c workerCand, errs *[]error) (reason string, cut bool) {
+	head, e := w.s.GH.Head(github.Uncached(ctx), w.r.Name, c.branch)
+	what := "branch head " + c.branch
+	if cutRead(ctx, e, what, "branch head read", errs) {
+		return "", true
+	}
+	switch {
+	case github.NotFound(e):
+		return "unpushed", false
+	case e != nil:
+		*errs = append(*errs, fmt.Errorf("%s: %w", what, e))
+		return "branch-head-unread", false
+	case head != c.head:
+		return "unpushed", false
+	}
+	return "", false
 }
 
 // unreadAnswer is merged's result for a read that failed with e: reason, or a
