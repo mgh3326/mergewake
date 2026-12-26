@@ -360,17 +360,26 @@ already named stays, with one `hub-required` row. The main checkout and
 
 Hosts are handled one at a time, in `worktree_drain` order: the pass lists a
 host, judges its candidates and moves to the next. A host's share of the repo
-budget is set when its turn starts, from the time the stage has left then: half is
-divided equally between the hosts left to list, and half between them by how many
-candidates of each are due. With n hosts left, this one included, that is
-`left × (1/(2n) + due/(2 × due of all of them))`, or `left / n` when none of them
-has one due. A due candidate is an entry of `worker-worktrees-seen.json` (below)
-with no `open_pr` whose `judged_at` is absent, in the future, or as old as the due
-age of its `reason` (below) or older. The count reads the record only, so a
-candidate judged first for a new closed PR or a `would-remove` reason is not
-counted before its age says so. The file is read once, before the first host; a
-dry run, a missing file, an unreadable one and a host without an entry count no
-due candidate. The count decides only time. Time a host does not use passes to the
+budget is set when its turn starts, from the time the stage has left then. A host
+is unrecorded when `worker-worktrees-seen.json` (below) has no entry for it, or
+one with no `listed_at` and no entries, which is what a listing cut before its
+first row writes. With n hosts left to list, this one included, u of them
+unrecorded, an unrecorded host gets `left / n`: no count says its listing is
+short, and a listing that does not fit records nothing. The other n − u are
+recorded and divide `left × (n − u) / n` between them, half equally and half by
+how many candidates of each are due. For a recorded host that is
+`left × (1/(2n) + (n − u)/n × due/(2 × due of the recorded ones))`, or `left / n`
+when none of them has one due. A due candidate is an entry of the file with no
+`open_pr` whose `judged_at` is absent, in the future, or as old as the due age of
+its `reason` (below) or older, and whose `last_seen` is absent or no more than 24
+hours old: a host whose listing keeps failing keeps its entries, but after a day
+they no longer hold a share for it. The 24 hours decide the count only, not the
+order or the file. The count reads the record only, so a candidate judged first
+for a new closed PR or a `would-remove` reason is not counted before its age says
+so, and one recorded with `open_pr` is not counted in the pass that finds that PR
+closed. The file is read once, before the first host; a dry run, a missing file
+and an unreadable one leave every host unrecorded, so the time is divided
+equally. The count decides only time. Time a host does not use passes to the
 later ones and a slow host never uses another's share; with no budget there is no
 share.
 A guarded removal keeps its own bound,
@@ -395,8 +404,10 @@ order. A candidate's entry is the one of its path and branch in
 | --- | --- |
 | Its branch has an open PR in this pass's inventory | last: that judgment reads nothing remote |
 | No entry, or no `judged_at` | first |
+| The entry has `open_pr`, so the PR it saw open has closed since | first |
 | The newest closed PR of its branch is not the entry's `pr` (one of the two absent counts) | first |
-| The recorded `reason` is `would-remove` or `open-pr` | first |
+| The recorded `reason` is `open-pr` | first |
+| The recorded `reason` is `would-remove` and the pass removes (`reap.act` on, no dry run or shadow) | first |
 | `judged_at` is in the future, or as old as the due age of its reason or older | second |
 | Anything else | not judged in this pass |
 
@@ -411,14 +422,17 @@ in path order.
 
 The due age is one hour when the reason says the answer was not there yet
 (`watch-pending`, `too-young`, `recovery-open`, `job-active:<state>`,
-`pane-in-use`, `pane-scan-failed`, `busy`) or that a read or a node call failed
+`pane-in-use`, `pane-scan-failed`, `busy`), that only the revert's own merge is
+still to be green (`reverted`), or that a read or a node call failed
 (`ancestry-unread`, `branch-head-unread`, `verdict-unread`, `open-pr-unread`,
 `revert-check-failed`, `merge-commit-unknown`, `merged-at-unknown`,
 `job-unreadable`, `job-binding-error`, `status-check-failed`, `git-failed`,
 `worktree-inspect-error`, `guard-error`). It is six hours for every other reason,
 an unknown one included. So a checkout kept for something a person then fixes
 (`dirty`, `unpushed`, `ignored-files`) goes up to six hours after the fix, not on
-the next pass.
+the next pass. A `would-remove` entry in a pass that does not remove is due at
+six hours too, so planning it again takes no place under the removal cap before
+that.
 
 The resume cursor is kept per host in the repository's state; a dry run does not
 read it. A host cut while its candidates are judged records the one it stopped
@@ -490,8 +504,14 @@ judgment's in full, `would-remove`, or `not-judged` when no pass has judged it
 yet), `open_pr` and `first_seen`, `last_seen` and `judged_at`. `open_pr` (omitted
 when false) is that the pass's PR inventory had an open PR from the branch,
 judged or not, whatever `reason` names; a pass that did not read the inventory
-keeps the recorded value, and a new entry starts false. `first_seen` stays while
-the path keeps its branch. An entry goes when the checkout is removed or found gone,
+keeps the recorded value, and a new entry starts false. `judged_at` is when the
+checkout was last judged, and is absent when no pass has judged it. A pass that
+read the inventory also drops it, keeping `reason`, `pr` and `first_seen`, when
+the entry had `open_pr`, the branch has no open PR now and the checkout was not
+judged: that PR may have merged under the same number, and without `open_pr`
+nothing else would say the judgment is out of date. The checkout is then judged
+first and counts as due. `first_seen` stays while the path keeps its branch. An
+entry goes when the checkout is removed or found gone,
 or when a whole listing, one neither cut nor failed, no longer names it. A pass
 whose pane scan was incomplete (the full pane list was not read, or a pane's cwd
 could not be inspected) does not count as a full listing. A whole listing covers
