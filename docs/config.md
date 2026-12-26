@@ -229,6 +229,15 @@ whose tip moved on does not match.
 The head commit is read once per PR per daemon process, shared with the task
 lookup below; a worktree that matches the head exactly costs no extra call.
 
+A whole-repo pass does none of this for a merged PR whose head branch starts
+with `wk/`. Only a worktree on the PR's head branch matches a PR, and every
+`wk/` worktree belongs to the [worker-worktree pass](#worker-worktrees), so
+such a PR leads to no removal here. The pass counts it in `prs_scanned` and
+moves on: this merged-PR cleanup makes no GitHub or host call for it, reads
+neither its job binding nor its job record, and writes no row for it. The
+worker-worktree pass writes the reason a listed worktree stays, per worktree
+and host. `reap --pr <n>` handles such a PR like any other.
+
 #### Reviewer checkouts
 
 A review pass creates one checkout per reviewer and never removes it itself
@@ -266,7 +275,8 @@ A merged PR whose body or head commit carries `Mergewake-Task: <id>` is
 reaped through its job as well as its worktree: the same binding the findings
 router uses — hk task → bound job (`refs.job_id`) → the job record panewire
 wrote at spawn (`host`, `cwd`). The binding is read once per merged PR per
-daemon process (a task with no job yet is asked again each pass) and names a
+daemon process (a task with no job yet is asked again each pass; a whole-repo
+pass reads none here for a `wk/` head branch) and names a
 third worktree source beside live panes and prior `reap.jsonl` rows: the
 record's host (mapped to a configured host by `name` or `machine`) and cwd,
 which outlive any pane. A PR without the trailer, or whose task has no bound
@@ -300,7 +310,9 @@ receipt. A record that cannot be read yields no candidate and is reported, and
 never counts as a missing job; the pass summary's `job_records` counts what the
 source reached (`prs`, `worktrees`) and what it could not (`no-task-trailer`,
 `no-bound-job`, `no-job-record`, `job-without-cwd`, `job-host-unconfigured`,
-`binding-error`, `job-read-error`), for merged PRs past `worktree_after`.
+`binding-error`, `job-read-error`), for merged PRs past `worktree_after` whose
+job record this cleanup reads: a whole-repo pass reads none for a `wk/` head
+branch, so those PRs are in none of these counts.
 The API version the client sends carries no `merge_commit_sha` on REST pull
 objects, so when candidates do exist it is resolved from GraphQL for that PR
 before the revert check. The
@@ -729,6 +741,9 @@ PR is refetched only while it still has pending work and at most once a day —
 each attempt appends a `check-pr` row whose timestamp bounds the next try —
 so once every worktree its rows named reached `removed` or `worktree-gone` it
 is skipped outright, and a persistent skip stops polling GitHub every pass.
+A `remove-worktree` row whose `branch` starts with `wk/` queues no refetch,
+since the merged-PR cleanup reads nothing for that PR; a PR another row names
+for another reason is fetched as usual.
 A single PR's fetch failure never aborts the pass.
 
 ### `reap.archive`
@@ -977,7 +992,7 @@ Every mechanism evaluates progress made against expected completions over the UT
 | 9 | `task-events` | Attempted handoffkeep task event posts (`hk-task-event`). A `task-event-fields-refused` row for an event that posted successfully is the same event, not a second attempt; only a refusal with no successful post counts. | Successful task event posts (`hk-task-event` carrying `result` and no `error`). | `task_events_min_attempts: 10`<br>`task_events_max_refusal_pct: 20` |
 | 10 | `outcome-publish` | Eligible outcomes published (`outcome-published` in `outcomes.jsonl`) plus errors. | Outcomes successfully published. | `outcome_publish_min_errors: 5`<br>(Stalls if errors >= 5 and published == 0) |
 | 11 | `review-retry` | Review passes deferred for retry up to the evaluated day (`review-retry-deferred`). | Deferred review passes resolved (retried, superseded via `reviewer-head-moved`, or PR closed/merged) or within grace window. | `review_retry_max_deferred_hours: 24`<br>(Stalls if >= 2 unresolved deferrals exceed threshold; single miss does not alert) |
-| 12 | `worker-worktrees` | Worker worktrees the sweeps took custody of per host: the first `reap.jsonl` row (`remove-worktree` or `legacy-sweep`) naming the host's worktree. No spawn rows exist for workers, so first sighting is made. | Worktrees removed that day per host (`remove-worktree` with `result: "removed"` or `"already-gone"`, or a gone proof: `reason: "worktree-gone"`, `"already-gone"` or `"gone"`). Reviewer (`mwr-*`) and consult (`consult-*`) checkouts never count; hostless rows are unattributed, never stalling. | `worker_worktrees_min_made: 10`<br>`worker_worktrees_max_removed_pct: 50`<br>`worker_worktrees_window_days: 7`<br>(Stalls if any host reaches made and its removed share falls below the threshold; the trailing window feeds the per-host open balance) |
+| 12 | `worker-worktrees` | Worker worktrees the sweeps took custody of per host: the first `reap.jsonl` row (`remove-worktree` or `legacy-sweep`) naming the host's worktree. No spawn rows exist for workers, so first sighting is made. | Worktrees removed that day per host (`remove-worktree` with `result: "removed"` or `"already-gone"`, or a gone proof: `reason: "worktree-gone"`, `"already-gone"` or `"gone"`). Reviewer (`mwr-*`) and consult (`consult-*`) checkouts never count; hostless rows are unattributed, never stalling. A `wk/` worktree removed by hand after its merge gets no gone row from the merged-PR stage, so it stays open in this count for the window. | `worker_worktrees_min_made: 10`<br>`worker_worktrees_max_removed_pct: 50`<br>`worker_worktrees_window_days: 7`<br>(Stalls if any host reaches made and its removed share falls below the threshold; the trailing window feeds the per-host open balance) |
 | 13 | `notices` | Reviewer-problem events recorded that day, by cause (`notice-cause` rows; a `gave-up` row is an event too). | Events that became a notice (`sent: true`). | Stalls if a fix-needed cause (`spawn:auth`, `spawn:workspace`, `spawn:node-upgrade`, `spawn:host-unconfigured`, `spawn:repo-root`, `spawn:brief-upload`) appears at all that day, or a cause passes `notifier.cause_threshold` in one repo that day. Its `reason` names each cause's counts. |
 
 #### Stall notices and repeat rule
