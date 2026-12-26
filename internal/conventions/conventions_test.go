@@ -32,7 +32,6 @@ var longFuncs = []string{
 	"internal/pipeline.Reap",
 	"internal/pipeline.ReapLegacy",
 	"internal/pipeline.RetryReview",
-	"internal/pipeline.Review",
 	"internal/pipeline.baseChangesDropped",
 	"internal/pipeline.buildRoundContext",
 	"internal/pipeline.deliverDeferNotices",

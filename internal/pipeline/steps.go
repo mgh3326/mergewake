@@ -24,3 +24,8 @@ type passEnd struct {
 }
 
 func endPass(out passOutcome, err error) *passEnd { return &passEnd{out, err} }
+
+// stepEnd is how a step ended a run that returns only an error.
+type stepEnd struct{ err error }
+
+func endStep(err error) *stepEnd { return &stepEnd{err} }
