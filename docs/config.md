@@ -87,7 +87,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | `enabled` | `false` | Gates the `reap` command and daemon role. |
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
-| `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on an equal share of the time the stage has left, so a host it cuts resumes after its last judged candidate on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
+| `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts resumes after its last judged candidate on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
 | Reap pass log fields | — | The daemon emits one `repository reap completed`, `repository reap failed` or `repository reap stopped on budget` JSON line per repository. `repo` identifies the repository; `total_ms` is wall time; `git_ms`, `github_ms`, `hosts_ms`, `panewire_ms` and `hk_ms` are accumulated call times; matching `*_calls` fields count calls. GitHub time is HTTP request time, `git_ms` is local git command time, `panewire_ms` counts Panewire CLI calls, `hosts_ms` counts SSH/host commands and remote hub operations, and `hk_ms` counts task/job lookup calls. A failure line includes `error`; a budget line has one `left` field identifying either the next stage or the bounded in-flight operation, and includes `error` when independent failures occurred. |
 | `scan_after` | `720h` | Merged-PR listing window: only PRs merged within this span are discovered each pass. Older work still arrives via prior `reap.jsonl` rows. |
 | `legacy_every` | `24h` | How often the daemon's reap role runs the legacy sweep for a repo; `0` or `off` disables it. The last attempt per repo is kept in the state dir, so a restart inside the interval waits. |
@@ -347,10 +347,18 @@ already named stays, with one `hub-required` row. The main checkout and
 `mwr-*` reviewer checkouts are never candidates.
 
 Hosts are handled one at a time, in `worktree_drain` order: the pass lists a
-host, judges its candidates and moves to the next. Each host's share of the repo
-budget is the time the stage has left divided by the hosts left to list, so time
-a host does not use passes to the later ones and a slow host never uses another's
-share; with no budget there is no share. A guarded removal keeps its own bound,
+host, judges its candidates and moves to the next. A host's share of the repo
+budget is set when its turn starts, from the time the stage has left then: half is
+divided equally between the hosts left to list, and half between them by how many
+candidates of each are due. With n hosts left, this one included, that is
+`left × (1/(2n) + due/(2 × due of all of them))`, or `left / n` when none of them
+has one due. A due candidate is an entry of `worker-worktrees-seen.json` (below)
+with no `open_pr` whose `judged_at` is absent or six hours old or older. The file
+is read once, before the first host; a dry run, a missing file, an unreadable one
+and a host without an entry count no due candidate. The count decides only time:
+it changes no judgment and no order. Time a host does not use passes to the later
+ones and a slow host never uses another's share; with no budget there is no share.
+A guarded removal keeps its own bound,
 so it can outlast its host's share. When it does, or the stage ends before a
 host is reached, the next pass starts with the first host that lost its turn
 and takes the others in order after it. Listing may use at most half of a
@@ -367,8 +375,11 @@ its candidates are judged resumes at the one it stopped before and wraps round;
 a host judged through, a partly listed one included, clears its entry; a host
 that was skipped or not reached, or whose listing failed (or was cut before any
 row), keeps it. Every host the pass reaches prints one `worker-worktrees` line
-with `listed` (the `worktree.list` rows read), `candidates`, `removed`, `kept`
-and, when the listing was cut, `listing: "partial"`.
+with `listed` (the `worktree.list` rows read), `candidates`, `removed`, `kept`,
+`due` (its due candidates as the record had them before the pass), `share_ms`
+(its share, `0` when the stage has no deadline or the host is not listed),
+`used_ms` (the wall time of its turn, a PR inventory read included) and, when the
+listing was cut, `listing: "partial"`.
 
 A candidate goes when its work is on GitHub:
 

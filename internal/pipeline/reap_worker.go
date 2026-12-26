@@ -43,11 +43,13 @@ type workerRows struct {
 	Kept       map[string]int
 	// Partial marks a listing the host's share cut.
 	Partial bool
+	// Share is the host's share of the stage, zero when it has no deadline.
+	Share time.Duration
 }
 
 // reapWorkerWorktrees is one repo's worker-worktree pass over every host, one
-// host at a time: list it, judge its candidates, then the next. Each host's time
-// is the stage time left divided by the hosts left, so a slow listing or read
+// host at a time: list it, judge its candidates, then the next. Each host has its
+// own share of the stage time left (workerHostShare), so a slow listing or read
 // never uses another's share; a guarded removal can, and then the next pass
 // starts at the host that lost its turn. durable reports that this pass writes
 // its rows: only then is the stage's resume cursor read and saved
@@ -74,11 +76,15 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 	}
 	next := from.clone()
 	order := startHostsAt(workerHostOrder(s.Config, hosts), from.First)
-	// Only a host the hub can list takes time, so only those divide it.
-	left := 0
+	// Read once, before the first host: what this pass records does not move
+	// its own shares.
+	due := w.dueCounts()
+	// Only a host the hub can list takes time, so only those divide it. dueLeft
+	// holds their due counts in turn order, the next host's first.
+	var dueLeft []int
 	for _, hs := range order {
 		if workerListable(hs) {
-			left++
+			dueLeft = append(dueLeft, due[hs.host.Name])
 		}
 	}
 	// first is the first host this pass leaves without its turn: the one after
@@ -98,6 +104,7 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 			break
 		}
 		rows := workerRows{Kept: map[string]int{}}
+		turn := time.Now()
 		switch {
 		case hs.failed:
 			// A skipped host was not discovered: its cursor entry survives
@@ -118,12 +125,13 @@ func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts 
 				first = hs.host.Name
 			}
 			var hostErrs []error
-			rows, hostErrs = w.reapHost(ctx, hs, left, &next, note)
+			rows, hostErrs = w.reapHost(ctx, hs, dueLeft, &next, note)
 			errs = append(errs, hostErrs...)
-			left--
+			dueLeft = dueLeft[1:]
 		}
 		line := map[string]any{"action": "worker-worktrees", "repo": r.Name, "host": hs.host.Name, "apply": acting,
-			"listed": rows.Listed, "candidates": rows.Candidates, "removed": rows.Removed, "kept": rows.Kept}
+			"listed": rows.Listed, "candidates": rows.Candidates, "removed": rows.Removed, "kept": rows.Kept,
+			"due": due[hs.host.Name], "share_ms": rows.Share.Milliseconds(), "used_ms": time.Since(turn).Milliseconds()}
 		if rows.Partial {
 			line["listing"] = "partial"
 		}
@@ -158,14 +166,32 @@ func workerListable(hs *reapHost) bool {
 	return ok && hs.viaHub && !hs.failed
 }
 
-// reapHost lists and judges one host on its share of the stage, hostsLeft
-// counting this host, and records in next where the host resumes. Listing uses
-// at most half of the share; the rows it read by then are judged.
-func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, hostsLeft int, next *workerCursor, note func(reapReceipt)) (workerRows, []error) {
+// workerHostShare is the share of remaining that host, an index into due, gets
+// when due holds the due counts of the hosts left: half of remaining is divided
+// equally between them and half by their counts. With nothing due it is all
+// divided equally.
+func workerHostShare(remaining time.Duration, due []int, host int) time.Duration {
+	equal := remaining / time.Duration(len(due))
+	total := 0
+	for _, n := range due {
+		total += n
+	}
+	if total == 0 {
+		return equal
+	}
+	return (equal + remaining*time.Duration(due[host])/time.Duration(total)) / 2
+}
+
+// reapHost lists and judges one host on its share of the stage, dueLeft holding
+// the due counts of the hosts left, this host's first, and records in next where
+// the host resumes. Listing uses at most half of the share; the rows it read by
+// then are judged.
+func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []int, next *workerCursor, note func(reapReceipt)) (workerRows, []error) {
 	rows := workerRows{Kept: map[string]int{}}
 	var deadline time.Time
 	if b, _ := ctx.Value(reapBudgetKey{}).(reapBudget); !b.deadline.IsZero() {
-		deadline = time.Now().Add(max(time.Until(b.deadline), 0) / time.Duration(hostsLeft))
+		rows.Share = workerHostShare(max(time.Until(b.deadline), 0), dueLeft, 0)
+		deadline = time.Now().Add(rows.Share)
 	}
 	hostCtx, cancel := reapStageUntil(ctx, deadline)
 	defer func() { cancel() }()
