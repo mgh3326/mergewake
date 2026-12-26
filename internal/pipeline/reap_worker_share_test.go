@@ -118,7 +118,7 @@ func (f *shareFix) scan(t *testing.T) []*reapHost {
 func (f *shareFix) run(ctx context.Context, hosts []*reapHost, durable bool) ([]reapReceipt, []error) {
 	var rows []reapReceipt
 	errs := f.s.reapWorkerWorktrees(ctx, testRepo, hosts, newPassJobRecords(f.s.Sink.(reapJobs)), true, durable,
-		func(r reapReceipt) { rows = append(rows, r) })
+		func(r reapReceipt) error { rows = append(rows, r); return nil })
 	return rows, errs
 }
 
@@ -374,7 +374,7 @@ func TestWorkerShareDividesTheStage(t *testing.T) {
 			skipped.failed = true
 			ctx := budgetCtx(t, 4*time.Second)
 			stage, _ := ctx.Deadline()
-			f.s.reapWorkerWorktrees(ctx, testRepo, []*reapHost{listed, skipped}, newPassJobRecords(p), true, true, func(reapReceipt) {})
+			f.s.reapWorkerWorktrees(ctx, testRepo, []*reapHost{listed, skipped}, newPassJobRecords(p), true, true, func(reapReceipt) error { return nil })
 			if got := stage.Sub(p.job["a1"]); got < 0 || got > 500*time.Millisecond {
 				t.Fatalf("the only listed host ends %s before the stage, want the whole time left", got)
 			}
@@ -511,7 +511,7 @@ func TestWorkerShareSkippedHostKeepsItsEntry(t *testing.T) {
 	skipped, _ := f.s.reapScanHost(context.Background(), hub, f.s.Config.Hosts[1])
 	skipped.failed = true
 	errs := f.s.reapWorkerWorktrees(context.Background(), testRepo, []*reapHost{listed, skipped},
-		newPassJobRecords(f.sink), true, true, func(reapReceipt) {})
+		newPassJobRecords(f.sink), true, true, func(reapReceipt) error { return nil })
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}

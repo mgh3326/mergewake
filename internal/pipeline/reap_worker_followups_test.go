@@ -91,7 +91,7 @@ func TestWorkerOrderWouldRemoveFollowsActing(t *testing.T) {
 
 			var rows []reapReceipt
 			errs := f.s.reapWorkerWorktrees(context.Background(), testRepo, f.scan(t)[:1], newPassJobRecords(f.sink), tc.acting, true,
-				func(r reapReceipt) { rows = append(rows, r) })
+				func(r reapReceipt) error { rows = append(rows, r); return nil })
 			if len(errs) != 0 {
 				t.Fatal(errs)
 			}

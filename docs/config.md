@@ -514,15 +514,17 @@ judged: that PR may have merged under the same number, and without `open_pr`
 nothing else would say the judgment is out of date. The checkout is then judged
 first and counts as due. `first_seen` stays while the path keeps its branch. An
 entry goes when the checkout is removed or found gone,
-or when a whole listing, one neither cut nor failed, no longer names it. A pass
+or when a whole listing, one neither cut nor failed, does not name it on the
+entry's own `branch`; a listing that does name it there keeps the entry unchanged
+(`last_seen` too), since the checkout is still there. A pass
 whose pane scan was incomplete (the full pane list was not read, or a pane's cwd
 could not be inspected) does not count as a full listing. A whole listing covers
 only the clones the pass knows (above), so an entry also goes once nothing names
 its clone: no pane is in it and it is not `<work_root>/<repo>`. `listed_at` moves
 only on a whole listing, so a stale one means the host was not fully listed
 since.
-A gone entry, one a whole listing no longer names, also gets a gone row
-(below) when that listing proves the checkout gone. No removal rule reads the
+A gone entry, one a whole listing does not name on its branch, also gets a gone
+row (below) when that listing proves the checkout gone. No removal rule reads the
 file.
 The stage reads it to divide its time between the hosts and to order and choose
 each host's candidates (above), and the kept-worktree report below reads it; a
@@ -546,8 +548,13 @@ to that point of the pass, is not already terminal (`removed`, or
 `worktree-gone`), so a row another stage or `reap --pr` wrote is not repeated.
 An entry without `common`, written by an older version, gives no row. Acting and
 shadow passes write these rows; a dry run reads no record and writes none. The
-entry leaves the record whether or not a row is written, and rule four keeps a
-pass whose save failed from writing the row again. `worker-worktrees` counts
+entry leaves the record once its row is written or its newest row is already
+terminal, so a pass whose save failed does not write the row again. When the
+row's write fails, or `reap.jsonl` cannot be read, the entry stays unchanged
+(`last_seen` too), the next pass proves the checkout gone again and tries the row
+again, and the error is one error of the pass; the rows of the other paths are
+still written. A kept entry stays listed in the kept-worktree report below, and
+once its `last_seen` is more than 24 h old it is no longer counted as due. `worker-worktrees` counts
 the row as a gone proof, and `author-worktree-sweep` counts it as made and done
 for its path that day.
 

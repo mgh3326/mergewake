@@ -56,16 +56,23 @@ type workerRows struct {
 // never uses another's share; a guarded removal can, and then the next pass
 // starts at the host that lost its turn. durable reports that this pass writes
 // its rows: only then is the stage's resume cursor read and saved
-// (worker_cursor.go).
-func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts []*reapHost, records *passJobRecords, acting, durable bool, note func(reapReceipt)) []error {
+// (worker_cursor.go). noteErr writes each row of the stage; a row whose write
+// fails is an error of the stage, and the gone rows keep their entry on that
+// (workerGoneRows).
+func (s *Service) reapWorkerWorktrees(ctx context.Context, r config.Repo, hosts []*reapHost, records *passJobRecords, acting, durable bool, noteErr func(reapReceipt) error) []error {
 	after, e := config.OptionalDuration(s.Config.Reap.WorktreeAfter)
 	if e != nil {
 		return []error{e}
 	}
 	w := &workerPass{s: s, r: r, records: records, acting: acting, now: s.now(), after: after,
 		healthyCache: map[string]workerAnswer{}, ancestry: map[string]workerAnswer{}, resumable: durable,
-		seen: map[string]*workerSighting{}}
+		seen: map[string]*workerSighting{}, noteErr: noteErr}
 	var errs []error
+	note := func(v reapReceipt) {
+		if e := noteErr(v); e != nil {
+			errs = append(errs, e)
+		}
+	}
 	var from workerCursor
 	if durable {
 		c, e := s.workerStageCursor(r.Name)
@@ -223,7 +230,7 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []worke
 	sight := &workerSighting{cands: found.cands, whole: !found.failed && !found.partial && scanned, judged: map[string]reapReceipt{},
 		named: found.named, clones: found.clones}
 	w.seen[hs.host.Name] = sight
-	w.workerGoneRows(hs, sight, note, &errs)
+	w.workerGoneRows(hs, sight, &errs)
 
 	var inv *workerInventory
 	if len(found.cands) > 0 {
@@ -390,6 +397,9 @@ type workerPass struct {
 	record workerSeen
 	// seen is what this pass saw of each host it listed (worker_seen.go).
 	seen map[string]*workerSighting
+	// noteErr writes a row of this pass and reports its write error; the gone
+	// rows go through it so a failed write keeps its entry (workerGoneRows).
+	noteErr func(reapReceipt) error
 }
 
 // workerAnswer is one cached GitHub answer: yes, no, or the error that left it
@@ -436,10 +446,11 @@ type workerListing struct {
 	// stays.
 	failed bool
 	errs   []error
-	// named is every path a clone's listing read this pass named, whatever its
-	// branch or head, refused clones included; clones is the common dir of each
-	// clone listed to the end and neither refused nor left inconclusive.
-	named  map[string]bool
+	// named is every path a clone's listing read this pass named, with the
+	// branches it named them on, whatever its head, refused clones included;
+	// clones is the common dir of each clone listed to the end and neither
+	// refused nor left inconclusive.
+	named  map[string]map[string]bool
 	clones map[string]bool
 }
 
@@ -449,7 +460,7 @@ type workerListing struct {
 // receipt or job record names is still found. listCtx bounds the listing and ctx
 // the identity proof of a guessed clone.
 func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note func(reapReceipt)) workerListing {
-	out := workerListing{named: map[string]bool{}, clones: map[string]bool{}}
+	out := workerListing{named: map[string]map[string]bool{}, clones: map[string]bool{}}
 	lister, ok := hs.ops.(reap.StatusFreeLister)
 	if !ok {
 		return out
@@ -507,7 +518,14 @@ func (w *workerPass) discover(ctx, listCtx context.Context, hs *reapHost, note f
 		out.rows += len(rows)
 		var listed []workerCand
 		for _, row := range rows {
-			out.named[filepath.Clean(row.Path)] = true
+			p, branch := filepath.Clean(row.Path), row.Branch
+			if row.Detached {
+				branch = ""
+			}
+			if out.named[p] == nil {
+				out.named[p] = map[string]bool{}
+			}
+			out.named[p][branch] = true
 			if row.Detached || !strings.HasPrefix(row.Branch, workerBranchPrefix) {
 				continue
 			}

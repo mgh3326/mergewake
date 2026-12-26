@@ -73,7 +73,10 @@ func (f *shareFix) verdicts(t *testing.T, acting bool) map[string]string {
 	t.Helper()
 	got := map[string]string{}
 	errs := f.s.reapWorkerWorktrees(context.Background(), testRepo, f.scan(t), newPassJobRecords(f.s.Sink.(reapJobs)), acting, true,
-		func(r reapReceipt) { got[r.Worktree] = fmt.Sprintf("%s|%s|%d", r.Result, r.Reason, r.PR) })
+		func(r reapReceipt) error {
+			got[r.Worktree] = fmt.Sprintf("%s|%s|%d", r.Result, r.Reason, r.PR)
+			return nil
+		})
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
