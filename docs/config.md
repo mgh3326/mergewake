@@ -1323,7 +1323,16 @@ With `executor: panewire` each missing pass is first offered to a reviewer pane:
    missing record or an unreadable hk names no host. A resumed reviewer is
    read the same way (`reviewer_job.go`): a finished or overdue reviewer's
    record is read again and then its host, and a reviewer hk cannot read is
-   looked for on the host its spawn receipt names. Nothing else is read. Findings left only in
+   looked for on the host its spawn receipt names. Nothing else is read. A
+   resumed reviewer's pane read whose host the hub answers as unreachable
+   (`node_lost`, `node_unavailable`, `node_timeout`, `hub_draining`,
+   `unexpected-response` or `unknown`) is an unknown pane state, not a
+   failure: under `review.timeout` the pass stays pending (`reviewer-host-waiting`
+   once per reviewer label and reason) with no failure, backoff, notice,
+   nudge, replacement or new finish/gone timestamp, and at or past
+   `review.timeout` the overdue path replaces it only after the second budget,
+   as `lost:overdue`. Every other host read error still counts, and a
+   cancelled or expired run returns the context error and records nothing. Findings left only in
    mergewake's own `<jobs>/<label>/findings.json`, or announced on a
    findings lane by a pane from before `panewire done --result`, are
    ignored: no findings inbox is listed or acknowledged and no attachment is

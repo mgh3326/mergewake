@@ -68,6 +68,11 @@ type reviewerJob struct {
 	FinishedSeenAt *time.Time `json:"finished_seen_at,omitempty"`
 	// GoneSeenAt is when the finished pane was first observed missing.
 	GoneSeenAt *time.Time `json:"gone_seen_at,omitempty"`
+	// HostWaits are the unreachable-host reads already audited for this
+	// reviewer, one per label and hub reason, so repeated polls write one
+	// reviewer-host-waiting row rather than one per poll. Nil on a record
+	// written before the field existed.
+	HostWaits []hostWait `json:"host_waits,omitempty"`
 	// Replaced lists the reviewers this pass replaced for a lost result.
 	// A replaced reviewer may still finish validly while its
 	// replacement runs; the pass collects such a late result (lateReviewerResult).
@@ -87,6 +92,13 @@ type reviewerJob struct {
 	// job that produced it, not the policy at collection time. Nil on a record
 	// written before the field existed.
 	Routing *reviewRouting `json:"routing,omitempty"`
+}
+
+// hostWait names one (label, reason) pair of an unreachable reviewer host read
+// that already left its reviewer-host-waiting row in decisions.jsonl.
+type hostWait struct {
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
 }
 
 // reviewRouting is the grade decision of a reviewer pass: the PR grade, the

@@ -914,14 +914,31 @@ func (run *passRun) readResumed(ctx context.Context) *passEnd {
 			}
 		}
 		if e == nil && run.collected == nil && state != "completed" && state != "escalated" && state != "lost" {
+			unknownPane := false
 			finished, gone, running, err := run.x.reviewerFinished(ctx, run.rec, run.rj)
 			if err != nil {
-				return endPass(run.out, err)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return endPass(run.out, ctxErr)
+				}
+				if !isHostUnreachable(err) {
+					return endPass(run.out, err)
+				}
+				if e := run.noteHostUnreachable(err); e != nil {
+					return endPass(run.out, e)
+				}
+				finished, gone, running = false, false, false
+				unknownPane = true
 			}
 			if clearFinishedSeenAt(&run.rj, running) {
 				if err := run.x.saveReviewerJob(run.rj); err != nil {
 					return endPass(run.out, err)
 				}
+			}
+			if unknownPane && !overBudget {
+				if run.revisit != nil {
+					return endPass(run.out, run.x.pending(run.revisit, run.rj, "still running"))
+				}
+				return endPass(run.out, errPassPending)
 			}
 			// An escalated or lost job is held for the operator by the switch below,
 			// whatever its age.
@@ -938,8 +955,11 @@ func (run *passRun) readResumed(ctx context.Context) *passEnd {
 					run.collected, run.remoteRecord, run.spawn = b, &fresh, false
 				} else if err := ctx.Err(); err != nil {
 					return endPass(run.out, fmt.Errorf("panewire reviewer %s: %w", run.label, err))
-				} else if retry && run.s.now().Sub(run.rj.budgetStart())/2 < timeout {
-					// Give transient read errors one additional review budget to recover.
+				} else if (retry || unknownPane) && run.s.now().Sub(run.rj.budgetStart())/2 < timeout {
+					// Give transient read errors and an unknown pane one additional review budget to recover.
+					if run.revisit != nil {
+						run.revisit(run.x.repo.Name, run.x.pr.Number, run.label, run.rj.budgetStart().Add(2*timeout+revisitMargin))
+					}
 					return endPass(run.out, errPassPending)
 				} else {
 					return run.replaceUnanswered(ctx, timeout, finished, gone, fresh)
@@ -995,6 +1015,34 @@ func (run *passRun) readResumed(ctx context.Context) *passEnd {
 		}
 	}
 	return nil
+}
+
+// noteHostUnreachable writes one reviewer-host-waiting row per reviewer label
+// and hub reason, so a wait on an unreachable host is visible in
+// decisions.jsonl without a row per poll.
+func (run *passRun) noteHostUnreachable(err error) error {
+	var unreachable *reap.HostUnreachable
+	if !errors.As(err, &unreachable) {
+		return nil
+	}
+	for _, w := range run.rj.HostWaits {
+		if w.Label == run.label && w.Reason == unreachable.Reason {
+			return nil
+		}
+	}
+	host := run.rec.Host
+	if host == "" {
+		host = unreachable.Machine
+	}
+	row := map[string]any{
+		"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass,
+		"label": run.label, "host": host, "reason": unreachable.Reason,
+	}
+	if e := run.s.audit(run.x.repo.Name, auditReviewerHostWaiting, row, false); e != nil {
+		return e
+	}
+	run.rj.HostWaits = append(run.rj.HostWaits, hostWait{Label: run.label, Reason: unreachable.Reason})
+	return run.x.saveReviewerJob(run.rj)
 }
 
 // replaceUnanswered gives a finished reviewer its grace to write a result and
