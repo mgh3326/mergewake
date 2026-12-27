@@ -916,7 +916,16 @@ func (run *passRun) readResumed(ctx context.Context) *passEnd {
 		if e == nil && run.collected == nil && state != "completed" && state != "escalated" && state != "lost" {
 			finished, gone, running, err := run.x.reviewerFinished(ctx, run.rec, run.rj)
 			if err != nil {
-				return endPass(run.out, err)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return endPass(run.out, ctxErr)
+				}
+				if !isHostUnreachable(err) {
+					return endPass(run.out, err)
+				}
+				if e := run.noteHostUnreachable(err); e != nil {
+					return endPass(run.out, e)
+				}
+				finished, gone, running = false, false, false
 			}
 			if clearFinishedSeenAt(&run.rj, running) {
 				if err := run.x.saveReviewerJob(run.rj); err != nil {
@@ -995,6 +1004,34 @@ func (run *passRun) readResumed(ctx context.Context) *passEnd {
 		}
 	}
 	return nil
+}
+
+// noteHostUnreachable writes one reviewer-host-waiting row per reviewer label
+// and hub reason, so a wait on an unreachable host is visible in
+// decisions.jsonl without a row per poll.
+func (run *passRun) noteHostUnreachable(err error) error {
+	var unreachable *reap.HostUnreachable
+	if !errors.As(err, &unreachable) {
+		return nil
+	}
+	for _, w := range run.rj.HostWaits {
+		if w.Label == run.label && w.Reason == unreachable.Reason {
+			return nil
+		}
+	}
+	host := run.rec.Host
+	if host == "" {
+		host = unreachable.Machine
+	}
+	row := map[string]any{
+		"pr": run.pr.Number, "head": run.pr.Head.SHA, "pass": run.plan.pass,
+		"label": run.label, "host": host, "reason": unreachable.Reason,
+	}
+	if e := run.s.audit(run.x.repo.Name, auditReviewerHostWaiting, row, false); e != nil {
+		return e
+	}
+	run.rj.HostWaits = append(run.rj.HostWaits, hostWait{Label: run.label, Reason: unreachable.Reason})
+	return run.x.saveReviewerJob(run.rj)
 }
 
 // replaceUnanswered gives a finished reviewer its grace to write a result and

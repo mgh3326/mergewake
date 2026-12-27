@@ -126,6 +126,7 @@ const (
 	auditReviewerCloseSkipped          = "reviewer-close-skipped"
 	auditReviewerFinishGrace           = "reviewer-finish-grace"
 	auditReviewerHeadMoved             = "reviewer-head-moved"
+	auditReviewerHostWaiting           = "reviewer-host-waiting"
 	auditReviewerNudge                 = "reviewer-nudge"
 	auditReviewerNudgeOutcome          = "reviewer-nudge-outcome"
 	auditReviewerReap                  = "reviewer-reap"
