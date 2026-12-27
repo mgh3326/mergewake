@@ -245,6 +245,9 @@ func TestResumedHostUnreachableOverdueReplacesOnce(t *testing.T) {
 		if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); !errors.Is(err, ErrReviewPending) {
 			t.Fatalf("at +%v: err=%v, want ErrReviewPending", at, err)
 		}
+		if len(f.v.got) == 0 || !f.v.got[len(f.v.got)-1].at.Equal(start.Add(50*time.Minute+revisitMargin)) {
+			t.Fatalf("at +%v: revisits=%v, want a revisit at twice the budget", at, f.v.got)
+		}
 		if len(f.runner.spawns) != 1 {
 			t.Fatalf("at +%v: spawns=%d, want the original reviewer only", at, len(f.runner.spawns))
 		}
@@ -273,6 +276,82 @@ func TestResumedHostUnreachableOverdueReplacesOnce(t *testing.T) {
 	}
 	if waits := auditRows(t, f.s, f.r, "reviewer-host-waiting"); len(waits) != 1 {
 		t.Fatalf("reviewer-host-waiting rows=%v, want one across all polls", waits)
+	}
+}
+
+// The same two-budget wait holds when job.result answers found:false while
+// the pane inventory is unreachable, and the async pass re-arms its timer for
+// the second budget.
+func TestResumedHostUnreachableFoundFalseWaitsTwoBudgets(t *testing.T) {
+	f := asyncReview(t)
+	f.s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1m", Maximum: "30m", Failures: 3}
+	if err := f.review(t); err != nil {
+		t.Fatalf("initial review: %v", err)
+	}
+	old := readReviewerJob(t, f.s, f.r, 1)
+	start := old.budgetStart()
+	hub := unreachableReviewerHub(t, f.s, "node_timeout")
+	hub.mu.Lock()
+	hub.jobResultError = ""
+	hub.jobResult = json.RawMessage(`{"found":false}`)
+	hub.mu.Unlock()
+	for _, at := range []time.Duration{26 * time.Minute, 49 * time.Minute} {
+		f.c.t = start.Add(at)
+		if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); !errors.Is(err, ErrReviewPending) {
+			t.Fatalf("at +%v: err=%v, want ErrReviewPending", at, err)
+		}
+		if len(f.runner.spawns) != 1 {
+			t.Fatalf("at +%v: spawns=%d, want the original reviewer only", at, len(f.runner.spawns))
+		}
+		if rows := auditRows(t, f.s, f.r, "review-result-lost"); len(rows) != 0 {
+			t.Fatalf("at +%v: review-result-lost rows=%v", at, rows)
+		}
+		if len(f.v.got) == 0 || !f.v.got[len(f.v.got)-1].at.Equal(start.Add(50*time.Minute+revisitMargin)) {
+			t.Fatalf("at +%v: revisits=%v, want a revisit at twice the budget", at, f.v.got)
+		}
+	}
+	f.c.t = start.Add(51 * time.Minute)
+	err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{})
+	if err != nil && !errors.Is(err, ErrReviewPending) {
+		t.Fatalf("past twice the budget: err=%v", err)
+	}
+	if len(f.runner.spawns) != 2 {
+		t.Fatalf("spawns=%d, want one replacement", len(f.runner.spawns))
+	}
+	rows := auditRows(t, f.s, f.r, "review-result-lost")
+	if len(rows) != 1 || rows[0]["label"] != old.Label || rows[0]["collect_error"] != lostOverdue {
+		t.Fatalf("review-result-lost rows=%v, want one lost:overdue for %s", rows, old.Label)
+	}
+}
+
+// An unreachable-host wait under review.timeout skips the stale-failure path
+// even when the record is older than the stale bound.
+func TestResumedHostUnreachableUnderBudgetSkipsStale(t *testing.T) {
+	f := asyncReview(t)
+	f.s.Config.Review.Timeout = "10m"
+	f.s.Config.Review.Panewire.StaleAfter = "5m"
+	f.s.Config.Daemon.PR.ReviewRetry = config.ReviewRetry{Initial: "1m", Maximum: "30m", Failures: 3}
+	if err := f.review(t); err != nil {
+		t.Fatalf("initial review: %v", err)
+	}
+	old := readReviewerJob(t, f.s, f.r, 1)
+	unreachableReviewerHub(t, f.s, "node_timeout")
+	f.c.t = old.Recorded.Add(6 * time.Minute)
+	if err := f.s.RetryReview(f.ctx, f.r, f.g.pull, Options{}); !errors.Is(err, ErrReviewPending) {
+		t.Fatalf("err=%v, want ErrReviewPending", err)
+	}
+	st := retryStateOf(t, f.s, f.r)
+	if st.Failures != 0 || st.Backoffs != 0 || st.Escalated || !st.Next.IsZero() {
+		t.Fatalf("state=%+v, want no failure, backoff or escalation", st)
+	}
+	if len(f.runner.spawns) != 1 || f.s.Notifier.(*fakeNotifier).count != 0 {
+		t.Fatalf("spawns=%d notices=%d", len(f.runner.spawns), f.s.Notifier.(*fakeNotifier).count)
+	}
+	if rows := auditRows(t, f.s, f.r, "reviewer-stale"); len(rows) != 0 {
+		t.Fatalf("reviewer-stale rows=%v", rows)
+	}
+	if got := readReviewerJob(t, f.s, f.r, 1); got.Label != old.Label {
+		t.Fatalf("label=%q, want %q", got.Label, old.Label)
 	}
 }
 
