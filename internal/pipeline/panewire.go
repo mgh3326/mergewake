@@ -3224,7 +3224,7 @@ that are ignored.
 			}, false)
 		}
 	}
-	return text
+	return briefText(text)
 }
 
 // fallbackContext is x.context for the oversize-delta fallback. The round
@@ -3298,7 +3298,7 @@ func (x *panewireExecutor) redactedDelta(ctx context.Context) deltaRedaction {
 			return x.s.GH.ReadFile(ctx, x.repo.Name, rev, path)
 		})
 		r := &x.redacted
-		r.diff, r.count, r.paths, r.patterns, r.deletedPaths = redactRemovedDiffLinesOldSide(x.diff, old)
+		r.diff, r.count, r.paths, r.patterns, r.deletedPaths = redactRemovedDiffLinesOldSide(briefSafeDiff(x.diff), old)
 		r.oldSideSkipped = old.skipped()
 	})
 	return x.redacted

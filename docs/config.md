@@ -1494,7 +1494,7 @@ on it.
   changed lines and their impact paths (callers, config and data they feed) and
   reports a defect outside the shown hunks only when a changed line causes it,
   anchored on that changed line (`fleet-review` §Rounds); a finding on any other
-  line fails the same new-side-line check as before. The panewire brief carries the delta patch inline instead of `git diff`.
+  line fails the same new-side-line check as before. The panewire brief carries the delta patch inline instead of `git diff`, and leaves out as a whole any file block whose text is not UTF-8 or holds a NUL byte, naming its sha256 in place of the text.
   Secret-like strings in removed lines are redacted, including in mixed hunks;
   added and context lines are verbatim.
   When the previous patch cannot be read, the round reviews the whole diff and
