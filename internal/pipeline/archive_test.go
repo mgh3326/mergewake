@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -2267,57 +2268,64 @@ func (r archiveDriveReadBlockRunner) Run(ctx context.Context, name string, args 
 
 // A Drive manifest read that stalls costs its own job, not the run: the job is
 // skipped with drive-read-timeout, the next job is still archived, and the run
-// does not stop on max_run.
+// does not stop on max_run. The bubble's clock stands still while a real
+// process runs, so only the read blocked on its context can reach the 50ms.
+// The fixture's hk server listens on a socket, so it is made outside the bubble.
 func TestArchiveJobsDriveManifestCatTimeoutSkipsJobAndContinues(t *testing.T) {
 	f := newArchiveFixture(t, noAgents)
 	f.s.Config.Reap.Archive.MaxRun = "5s"
 	f.s.Config.Reap.Archive.DriveReadTimeout = "50ms"
-	jobDir(t, f.jobs, "bad-job", 20*24*time.Hour)
-	jobDir(t, f.jobs, "good-job", 21*24*time.Hour)
-	writeFile(t, filepath.Join(f.drive, "tasks", "77", "bad-job", "manifest.json"), "{}")
-	f.s.Runner = archiveDriveReadBlockRunner{base: f.run, op: "cat", match: "bad-job"}
-	started := time.Now()
-	if err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{Shadow: true}); err != nil {
-		t.Fatalf("stalled manifest read failed the run: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
-		t.Fatalf("stalled read held the run for %s", elapsed)
-	}
-	out := f.out.String()
-	for _, want := range []string{`"job":"bad-job","result":"skipped","reason":"drive-read-timeout"`, `"job":"good-job","result":"would-archive"`} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("missing %s in output: %s", want, out)
+	synctest.Test(t, func(t *testing.T) {
+		jobDir(t, f.jobs, "bad-job", 20*24*time.Hour)
+		jobDir(t, f.jobs, "good-job", 21*24*time.Hour)
+		writeFile(t, filepath.Join(f.drive, "tasks", "77", "bad-job", "manifest.json"), "{}")
+		f.s.Runner = archiveDriveReadBlockRunner{base: f.run, op: "cat", match: "bad-job"}
+		started := time.Now()
+		if err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{Shadow: true}); err != nil {
+			t.Fatalf("stalled manifest read failed the run: %v", err)
 		}
-	}
-	if strings.Contains(out, `"stopped_on_budget":true`) {
-		t.Fatalf("per-read timeout reported as max_run stop: %s", out)
-	}
+		if elapsed := time.Since(started); elapsed > 3*time.Second {
+			t.Fatalf("stalled read held the run for %s", elapsed)
+		}
+		out := f.out.String()
+		for _, want := range []string{`"job":"bad-job","result":"skipped","reason":"drive-read-timeout"`, `"job":"good-job","result":"would-archive"`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %s in output: %s", want, out)
+			}
+		}
+		if strings.Contains(out, `"stopped_on_budget":true`) {
+			t.Fatalf("per-read timeout reported as max_run stop: %s", out)
+		}
+	})
 }
 
-// The same bound covers the existence probe that precedes the manifest read.
+// The same bound covers the existence probe that precedes the manifest read, and
+// the probe test runs in a synctest bubble for the same reason as the cat test.
 func TestArchiveJobsDriveManifestExistsTimeoutSkipsJobAndContinues(t *testing.T) {
 	f := newArchiveFixture(t, noAgents)
 	f.s.Config.Reap.Archive.MaxRun = "5s"
 	f.s.Config.Reap.Archive.DriveReadTimeout = "50ms"
-	jobDir(t, f.jobs, "bad-job", 20*24*time.Hour)
-	jobDir(t, f.jobs, "good-job", 21*24*time.Hour)
-	f.s.Runner = archiveDriveReadBlockRunner{base: f.run, op: "exists", match: "bad-job"}
-	started := time.Now()
-	if err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{Shadow: true}); err != nil {
-		t.Fatalf("stalled existence probe failed the run: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
-		t.Fatalf("stalled probe held the run for %s", elapsed)
-	}
-	out := f.out.String()
-	for _, want := range []string{`"job":"bad-job","result":"skipped","reason":"drive-read-timeout"`, `"job":"good-job","result":"would-archive"`} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("missing %s in output: %s", want, out)
+	synctest.Test(t, func(t *testing.T) {
+		jobDir(t, f.jobs, "bad-job", 20*24*time.Hour)
+		jobDir(t, f.jobs, "good-job", 21*24*time.Hour)
+		f.s.Runner = archiveDriveReadBlockRunner{base: f.run, op: "exists", match: "bad-job"}
+		started := time.Now()
+		if err := f.s.ArchiveJobs(context.Background(), "", 14*24*time.Hour, Options{Shadow: true}); err != nil {
+			t.Fatalf("stalled existence probe failed the run: %v", err)
 		}
-	}
-	if strings.Contains(out, `"stopped_on_budget":true`) {
-		t.Fatalf("per-read timeout reported as max_run stop: %s", out)
-	}
+		if elapsed := time.Since(started); elapsed > 3*time.Second {
+			t.Fatalf("stalled probe held the run for %s", elapsed)
+		}
+		out := f.out.String()
+		for _, want := range []string{`"job":"bad-job","result":"skipped","reason":"drive-read-timeout"`, `"job":"good-job","result":"would-archive"`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %s in output: %s", want, out)
+			}
+		}
+		if strings.Contains(out, `"stopped_on_budget":true`) {
+			t.Fatalf("per-read timeout reported as max_run stop: %s", out)
+		}
+	})
 }
 
 // A stalled Drive read is transient: its prior skip is not terminal, so the job
