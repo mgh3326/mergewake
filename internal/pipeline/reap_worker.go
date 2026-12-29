@@ -698,17 +698,17 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	case open[c.branch]:
 		return keep("open-pr")
 	case p != nil && (p.Merged || p.MergedAt != nil):
-		reverted := false
-		reason, cut := w.merged(ctx, hs, c, p, &reverted, errs)
+		asMerged := false
+		reason, cut := w.merged(ctx, hs, c, p, &asMerged, errs)
 		if cut {
 			return nil
 		}
 		if reason != "" {
 			return keep(reason)
 		}
-		// Changed files go only with a merge that stands: after a revert they
-		// may belong to the next try.
-		if !reverted {
+		// Changed files go only with the merged work: after a revert, or in a
+		// checkout that moved past the PR, they may belong to the next try.
+		if asMerged {
 			c.expendable = w.r.Reap.ExpendableChanges
 		}
 	default:
@@ -798,9 +798,10 @@ func paneUse(hs *reapHost, path string) string {
 // merged is the merged-PR rule: the merge is followed by a watch verdict that
 // is healthy, or by a revert whose own follow-up is green. It returns a keep
 // reason, or "" when the checkout may go; cut reports that the budget cut a
-// read, so there is no reason to give. reverted is set when the revert watch
-// answers a merged revert of the PR.
-func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, reverted *bool, errs *[]error) (reason string, cut bool) {
+// read, so there is no reason to give. asMerged is set when the merged PR's
+// head contains the checkout's commit and the revert watch answers no merged
+// revert of the PR.
+func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, asMerged *bool, errs *[]error) (reason string, cut bool) {
 	var mergedAt *time.Time
 	if p.MergedAt != nil {
 		mergedAt = parsedTime(*p.MergedAt)
@@ -819,8 +820,10 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	// A head that the merged PR and the base do not contain, and that is not
 	// its branch's head either, is local work GitHub never got; it must never be
 	// removed, and the reason says so.
+	inPR := p.Head.SHA != "" && c.head == p.Head.SHA
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
 		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
+		inPR = ok
 		// The base is asked only once the PR head has answered no. A failed or
 		// cut read is not made good by the other comparison, cached or not.
 		if e == nil && !ok {
@@ -864,7 +867,7 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
 		return "revert-check-failed", false
 	}
-	*reverted = recovery != nil && recovery.MergedAt != nil
+	*asMerged = inPR && (recovery == nil || recovery.MergedAt == nil)
 	if recovery != nil {
 		if recovery.MergedAt != nil {
 			at := parsedTime(*recovery.MergedAt)

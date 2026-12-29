@@ -539,10 +539,16 @@ checkout with `open-pr`; a read that fails keeps it with `open-pr-unread`.
 worktree go although files in it changed. It is for tools that rewrite files in
 every checkout they open, such as Unity with `*.meta` and `ProjectSettings/`.
 The globs are sent with the guarded removal, as `expendable`, only when the
-candidate passed the merged rule above. They are never sent for a PR closed
-unmerged, for a checkout with no PR, under the unbound-worktree rule, or for a
-merged PR that was reverted since (its changes may belong to the next try):
-those keep a changed worktree. The node approves modified, deleted, added and
+candidate passed the merged rule above and the checkout's commit is the merged
+PR's head or an ancestor of it. They are never sent for a PR closed unmerged,
+for a checkout with no PR, under the unbound-worktree rule, for a checkout that
+moved past the merged PR (a commit only the base has, or one pushed to the
+branch after the merge), or for a merged PR that mergewake reverted since: its
+changes may belong to the next try, so those keep a changed worktree. **Only
+mergewake's own recovery revert counts** (the PR from `mergewake/recovery`). A
+revert made by hand, with GitHub's Revert button or a pushed `git revert`, is
+not detected: the globs are still sent for that PR, and the matching changes are
+lost. The node approves modified, deleted, added and
 untracked paths that match, a rename only when both of its paths match, and
 never an unmerged path or a changed submodule. **The approved changes are lost
 with the worktree: only their names are kept.** A `removed` row carries them in

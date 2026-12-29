@@ -263,3 +263,37 @@ func TestWorkerWorktreeUnmergedReadsTheTaskBindingAgain(t *testing.T) {
 		})
 	}
 }
+
+// The globs go only for a checkout the merged PR's head contains. A head found
+// only in the base, one pushed to the branch after the merge, and a PR that
+// names no head may hold the next try's changes. Each still reaches the guarded
+// removal.
+func TestWorkerWorktreeExpendableNeedsTheMergedHead(t *testing.T) {
+	pastPR := [2]string{headSHA, "prhead"}
+	pastBase := [2]string{headSHA, "main"}
+	for _, tc := range []struct {
+		name, prHead string
+		notAncestor  map[[2]string]bool
+		sent         bool
+	}{
+		{name: "behind the PR head", prHead: "prhead", sent: true},
+		{name: "in the base only", prHead: "prhead", notAncestor: map[[2]string]bool{pastPR: true}},
+		{name: "pushed after the merge", prHead: "prhead", notAncestor: map[[2]string]bool{pastPR: true, pastBase: true}},
+		{name: "PR without a head", prHead: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := workerPR(40, true, "abc123")
+			pr.Head.SHA = tc.prHead
+			s, hub, gh := expendableFixture(t, pr)
+			gh.notAncestor, gh.head = tc.notAncestor, headSHA
+			rows := reapOnce(t, s, expendableRepo())
+			removes := hub.ops("worktree.remove")
+			if len(removes) != 1 {
+				t.Fatalf("removes: %#v rows: %v", removes, rows)
+			}
+			if _, sent := removes[0]["expendable"]; sent != tc.sent {
+				t.Fatalf("expendable sent = %v, want %v", sent, tc.sent)
+			}
+		})
+	}
+}
