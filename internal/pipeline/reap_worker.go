@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -677,6 +678,14 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	if reason := paneUse(hs, c.path); reason != "" {
 		return keep(reason)
 	}
+	// bound reads the job hk binds p's task to when a rule first asks, and the
+	// closed-unmerged and unbound rules share that read.
+	bound := sync.OnceValues(func() (string, error) {
+		if p == nil {
+			return "", nil
+		}
+		return w.s.prJobNow(ctx, w.r, *p)
+	})
 	// unbound is the no-owning-job verdict the unbound-worker rule took over.
 	unbound := ""
 	switch {
@@ -692,10 +701,10 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 		}
 	default:
 		// A closed-unmerged PR or none at all: the job has to be over.
-		reason, cut := w.unmerged(ctx, hs, c, p, errs)
+		reason, cut := w.unmerged(ctx, hs, c, p, bound, errs)
 		if !cut && w.unboundAfter > 0 && workerUnboundReason(reason) {
 			unbound = reason
-			reason, cut = w.unboundLiveness(ctx, c, p, errs)
+			reason, cut = w.unboundLiveness(ctx, c, p, bound, errs)
 		}
 		if cut {
 			return nil
@@ -910,20 +919,22 @@ func unreadAnswer(e error, reason string) (string, bool) {
 // wk/<job> on this host must be terminal. A PR binding another job refuses the
 // checkout instead of standing in for the branch's own job. It returns as
 // merged does.
-func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
+func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, bound func() (string, error), errs *[]error) (reason string, cut bool) {
 	job := c.job
 	if job == "" || !reap.ValidJobName(job) {
 		return "job-unknown", false
 	}
 	if p != nil {
-		b, e := w.s.reapBind(ctx, w.r, *p)
+		boundJob, e := bound()
 		if cutRead(ctx, e, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
 			return "", true
 		}
 		switch {
-		case e != nil:
+		// A sink that reads no task's job binds none; the job read below
+		// refuses the checkout.
+		case e != nil && !errors.Is(e, errNoTaskJobs):
 			return "job-binding-error", false
-		case b.Job != "" && b.Job != job:
+		case boundJob != "" && boundJob != job:
 			return "job-conflict", false
 		}
 	}
@@ -966,10 +977,14 @@ func jobActiveReason(state string) string {
 	return "job-active:" + state
 }
 
+// errNoTaskJobs is prJobNow's answer for a sink that reads no task's job.
+var errNoTaskJobs = errors.New("the sink reads no task's job")
+
 // prJobNow is the job hk binds p's task to at this read. reapBind keeps a
 // binding for the life of the process and a task can be bound again, so the
-// unbound-worker rule does not ask it. A PR naming a task whose job the sink
-// cannot be asked about is an error, never a task with no job.
+// closed-unmerged and unbound-worker rules do not ask it. A PR naming a task
+// whose job the sink cannot be asked about is an error, never a task with no
+// job.
 func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (string, error) {
 	task, err := s.prTask(ctx, r, p)
 	if err != nil || task == "" {
@@ -977,7 +992,7 @@ func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (s
 	}
 	jobs, ok := s.Sink.(reapJobs)
 	if !ok {
-		return "", errors.New("the sink reads no task's job")
+		return "", errNoTaskJobs
 	}
 	job, _, err := jobs.TaskJob(ctx, task)
 	return job, err
@@ -987,11 +1002,11 @@ func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (s
 // job, then the job the branch names, each on any host. It returns a keep
 // reason, or "" when neither is live: hk does not have it, or its state is
 // terminal. It returns as merged does.
-func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
-	var bound string
+func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, bound func() (string, error), errs *[]error) (reason string, cut bool) {
+	var boundJob string
 	var bindErr error
 	if p != nil {
-		bound, bindErr = w.s.prJobNow(ctx, w.r, *p)
+		boundJob, bindErr = bound()
 		if cutRead(ctx, bindErr, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
 			return "", true
 		}
@@ -1001,7 +1016,7 @@ func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *githu
 		branchJob = ""
 	}
 	unread := false
-	for _, job := range []string{bound, branchJob} {
+	for _, job := range []string{boundJob, branchJob} {
 		switch {
 		case job == "":
 			continue
