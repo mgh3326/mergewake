@@ -483,7 +483,7 @@ is the verdict the rule took over, and the first line that matches decides:
 | --- | --- |
 | The job the PR's task is bound to, or the job the branch names (asked in that order), has a record on any host that is not terminal | `job-active:<state>` |
 | Either record cannot be read | `job-unreadable` |
-| The PR's job binding cannot be read | `job-binding-error` |
+| The PR names a task whose job cannot be read, by a failed read or a sink that reads none | `job-binding-error` |
 | An open PR from the branch, or that read fails | `open-pr`, `open-pr-unread` |
 | The node refuses the evidence read, answers no evidence, or reports an error in it | `<why>:evidence-unavailable`, `<why>:evidence-<error>` |
 | The evidence's worktree differs from the candidate in path, branch, head, common dir or repository | `worktree-changed` |
@@ -494,6 +494,8 @@ is the verdict the rule took over, and the first line that matches decides:
 | `touched_at` is younger than the limit | `<why>:too-young` |
 | None of the above | removed, `unbound:<why>` |
 
+The rule asks hk for the task's job at each judgment and takes no binding an
+earlier pass read, so a task bound to another job since is judged by that job.
 A job hk does not have, and a branch that names no valid job, are not live. The
 node evidence is read last, after every cheaper check, and in a pass that does
 not act too, so its `would-remove` row is true to the rule. The removal is the

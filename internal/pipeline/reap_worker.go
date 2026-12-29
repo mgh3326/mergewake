@@ -966,15 +966,32 @@ func jobActiveReason(state string) string {
 	return "job-active:" + state
 }
 
+// prJobNow is the job hk binds p's task to at this read. reapBind keeps a
+// binding for the life of the process and a task can be bound again, so the
+// unbound-worker rule does not ask it. A PR naming a task whose job the sink
+// cannot be asked about is an error, never a task with no job.
+func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (string, error) {
+	task, err := s.prTask(ctx, r, p)
+	if err != nil || task == "" {
+		return "", err
+	}
+	jobs, ok := s.Sink.(reapJobs)
+	if !ok {
+		return "", errors.New("the sink reads no task's job")
+	}
+	job, _, err := jobs.TaskJob(ctx, task)
+	return job, err
+}
+
 // unboundLiveness is the job part of the unbound-worker rule: the PR's bound
 // job, then the job the branch names, each on any host. It returns a keep
 // reason, or "" when neither is live: hk does not have it, or its state is
 // terminal. It returns as merged does.
 func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
-	var bound reapBinding
+	var bound string
 	var bindErr error
 	if p != nil {
-		bound, bindErr = w.s.reapBind(ctx, w.r, *p)
+		bound, bindErr = w.s.prJobNow(ctx, w.r, *p)
 		if cutRead(ctx, bindErr, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
 			return "", true
 		}
@@ -984,7 +1001,7 @@ func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *githu
 		branchJob = ""
 	}
 	unread := false
-	for _, job := range []string{bound.Job, branchJob} {
+	for _, job := range []string{bound, branchJob} {
 		switch {
 		case job == "":
 			continue

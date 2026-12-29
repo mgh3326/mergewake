@@ -23,14 +23,23 @@ type unboundSetup struct {
 	s   *Service
 	hub *fakeReapHub
 	gh  *workerGH
-	// jobs is the sink's records, and jobErrs fails the read of one.
-	jobs    *jobSink
-	jobErrs map[string]error
+	// jobs is the sink's records; jobErrs fails the read of one, and
+	// taskErrs the read of a task's job.
+	jobs     *jobSink
+	jobErrs  map[string]error
+	taskErrs map[string]error
 }
 
 type jobReadErrs struct {
 	*jobSink
-	errs map[string]error
+	errs, taskErrs map[string]error
+}
+
+func (s jobReadErrs) TaskJob(ctx context.Context, task string) (string, string, error) {
+	if err := s.taskErrs[task]; err != nil {
+		return "", "", err
+	}
+	return s.jobSink.TaskJob(ctx, task)
 }
 
 func (s jobReadErrs) Job(ctx context.Context, id string) (integrations.JobRecord, error) {
@@ -52,7 +61,8 @@ func unboundFixture(t *testing.T, why string) unboundSetup {
 	s.Config.Reap.WorkerUnboundAfter = ""
 	s.Now = func() time.Time { return unboundNow }
 	hub.evidence = map[string]map[string]any{workerCwd: idleEvidence(100 * time.Hour)}
-	f := unboundSetup{s: s, hub: hub, gh: gh, jobs: s.Sink.(*jobSink), jobErrs: map[string]error{}}
+	f := unboundSetup{s: s, hub: hub, gh: gh, jobs: s.Sink.(*jobSink), jobErrs: map[string]error{},
+		taskErrs: map[string]error{}}
 	switch why {
 	case "job-conflict":
 		// The PR's task is bound to a job with another id than the branch.
@@ -65,7 +75,7 @@ func unboundFixture(t *testing.T, why string) unboundSetup {
 	default:
 		t.Fatalf("no fixture for %q", why)
 	}
-	s.Sink = jobReadErrs{f.jobs, f.jobErrs}
+	s.Sink = jobReadErrs{f.jobs, f.jobErrs, f.taskErrs}
 	return f
 }
 
@@ -214,6 +224,72 @@ func TestWorkerUnboundDecisionTable(t *testing.T) {
 	}
 }
 
+// The rule asks hk for the task's job at each judgment: what an earlier pass of
+// the same Service read does not stand in for it.
+func TestWorkerUnboundReadsTheTaskBindingAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		change     func(unboundSetup)
+	}{
+		{"bound again to a live job", "job-active:working", func(f unboundSetup) {
+			f.jobs.jobs["3074"] = "new"
+			f.job("new", "node-a", "working")
+		}},
+		{"no longer readable", "job-binding-error", func(f unboundSetup) {
+			f.taskErrs["3074"] = errors.New("hk is down")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := unboundFixture(t, "job-conflict")
+			f.hub.evidence[workerCwd] = idleEvidence(71 * time.Hour)
+			if row := f.row(t); row["reason"] != "job-conflict:too-young" {
+				t.Fatalf("first pass: %v", row)
+			}
+			tc.change(f)
+			f.s.Now = func() time.Time { return unboundNow.Add(workerDueAge) }
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			rows := workerLogRows(t, f.s)
+			if len(rows) != 2 || rows[1]["result"] != "skipped" || rows[1]["reason"] != tc.want {
+				t.Fatalf("rows: %v", rows)
+			}
+			if n := len(f.hub.ops("worktree.remove")); n != 0 {
+				t.Fatalf("removals %d, want none", n)
+			}
+		})
+	}
+}
+
+// A PR that names a task keeps its checkout while the task's job cannot be
+// read, on a branch that names no job of its own too: a failed read, and a sink
+// that reads none.
+func TestWorkerUnboundUnreadBindingKeeps(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		disable func(unboundSetup)
+	}{
+		{"the task read fails", func(f unboundSetup) { f.taskErrs["3074"] = errors.New("hk is down") }},
+		{"the sink reads no jobs", func(f unboundSetup) { f.s.Sink = integrations.Noop{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := unboundFixture(t, "job-unknown")
+			pr := workerPR(40, false, "")
+			pr.Head.Ref = "wk/group/job"
+			f.gh.closed = []github.Pull{pr}
+			f.hub.branches[workerCwd] = pr.Head.Ref
+			f.hub.lists[workerCommon][1] = listedRow(workerCwd, pr.Head.Ref)
+			tc.disable(f)
+			if row := f.row(t); row["result"] != "skipped" || row["reason"] != "job-binding-error" || row["pr"] != float64(40) {
+				t.Fatalf("row: %v", row)
+			}
+			if f.evidenceReads() != 0 || len(f.hub.ops("worktree.remove")) != 0 {
+				t.Fatalf("evidence reads %d, removals %v", f.evidenceReads(), f.hub.ops("worktree.remove"))
+			}
+		})
+	}
+}
+
 // With the rule off every verdict is main's and the node is asked for no
 // evidence.
 func TestWorkerUnboundOffKeepsTodaysVerdicts(t *testing.T) {
@@ -354,8 +430,9 @@ func TestWorkerUnboundBudgetCutRecordsNothing(t *testing.T) {
 		if cutJob {
 			errs["old"] = ctx.Err()
 		}
-		s := &Service{Config: repoConfig(t.TempDir()), GH: &workerGH{}, Sink: jobReadErrs{jobs, errs}}
-		w := &workerPass{s: s, r: testRepo, records: newPassJobRecords(jobReadErrs{jobs, errs}), acting: true,
+		sink := jobReadErrs{jobSink: jobs, errs: errs}
+		s := &Service{Config: repoConfig(t.TempDir()), GH: &workerGH{}, Sink: sink}
+		w := &workerPass{s: s, r: testRepo, records: newPassJobRecords(sink), acting: true,
 			now: unboundNow, unboundAfter: time.Hour}
 		guard := &guardFake{head: headSHA}
 		hs := &reapHost{host: reap.Host{Name: "node", Machine: "node-a"}, ops: cutEvidence{guard}, viaHub: true,
