@@ -831,6 +831,36 @@ A single PR's fetch failure never aborts the pass.
 | `cache_paths` | Built-in Go, Node, Python, and tool cache directories | Directory paths matched by complete path segments inside the job folder. Matching files are excluded from Drive and listed once per matched cache root with reason `cache` and a file count. An explicit empty list disables cache exclusions and the rebuildable-tree rules below; entries must be relative directory paths ending in `/` (maximum 64, each at most 4096 bytes). |
 | `omit_media` | `false` | When `true`, a job folder's images and video are not copied to Drive. They stay on the job host and are deleted with the folder; the record names only the count and bytes. The rule and its exceptions are in step 1 below. Off, the archive copies media as before. |
 | `media_keep` | `[]` | Shell globs matched against job names, as `exclude` is. A job whose name matches is copied whole, media included, even with `omit_media` on. Invalid globs are configuration errors. |
+| `hold_files` | `[]` | 일반 파일 이름에 적용할 대소문자 구분 없는 셸 glob 목록. 디렉터리 부분은 제외합니다. |
+| `hold_checkouts` | `false` | 작업 폴더 자체 또는 하위에 Git 작업 사본이 있으면 보류합니다. |
+| `hold_files_except` | `[]` | `exclude`처럼 작업 이름에 적용하는 glob 목록. 일치하면 파일 규칙만 해제합니다. |
+| `hold_lane` | 비어 있음 | 담당 레인을 읽을 수 없을 때 알릴 레인. 두 보류 규칙 중 하나라도 켜면 필수입니다. |
+
+잘못된 glob은 설정 오류입니다. 두 보관 경로 모두 이름, 작업 종료, 패널 사용 여부와
+경과 시간을 확인한 뒤 아래 순서로 판정합니다. 이미 Drive에 올린 폴더의 삭제를
+재개할 때도 같습니다. 2번과 6번이 모두 맞으면 두 이유를 함께 기록합니다.
+
+| 순서 | 조건 | 처리 |
+| --- | --- | --- |
+| 1 | `drop` 대상 | 기존 삭제 규칙을 적용합니다. |
+| 2 | `hold_checkouts`가 켜져 있고 캐시와 자동 감지 디렉터리 밖에 Git 작업 사본이 있음 | `held:checkout`으로 보류합니다. |
+| 3 | Git 작업 사본 목록 조회 실패 | 오류를 기록하고 폴더를 남깁니다. |
+| 4 | 루트에 일반 파일 `KEEP-WHOLE`이 있음 | 파일 보류를 해제하고 전체 복사를 요청합니다. |
+| 5 | 작업 이름이 `hold_files_except`와 일치 | 파일 보류를 해제합니다. |
+| 6 | 캐시와 자동 감지 디렉터리 밖의 일반 파일 이름이 `hold_files`와 일치 | `held:file` 또는 `held:checkout,file`로 보류합니다. |
+| 7 | 해당 사항 없음 | 기존 보관 절차를 따릅니다. |
+
+`media_keep`만으로는 보류가 풀리지 않습니다. 보류한 폴더는 복사와 삭제를
+건너뛰며, 행에 레인과 전체 일치 개수, 상대 경로 최대 20개를 기록합니다.
+reap은 하루에 한 번까지 다시 판정합니다. 실제 실행에서 호스트별로 최신
+`job.claim`의 `payload.owner_lane` 또는 `hold_lane`에 `order` 알림을 한 번 보냅니다.
+호스트와 폴더별 사유를 한 메시지에 담고, 길이 제한을 넘는 폴더는 개수만
+표시한 뒤 다음 실행에서 알립니다. 전송에 성공하면 두 장비가
+`archive-held/<host>/<job>` 문서를 공유해 같은 폴더의 중복 알림을 막습니다.
+
+담당 레인은 직접 폴더를 삭제하거나 루트에 빈 `KEEP-WHOLE` 파일을 두어
+다음 보관 때 전체를 복사한 뒤 삭제하게 할 수 있습니다. Git 작업 사본 보류는
+해당 작업 사본을 옮기거나 제거해야 풀립니다.
 
 The built-in `cache_paths` are `pkg/mod/`, `go-build/`, `.gocache/`,
 `gocache/`, `node_modules/`, `.npm/`, `.pnpm-store/`, `.yarn/cache/`,
@@ -858,7 +888,7 @@ copied whole by `media_keep` or `KEEP-WHOLE`.
 A panewire job dir (`<jobs>/<job>` on a `hosts[]` entry) is archived as one
 unit. Directories containing a `.git` file or directory are named as
 `git-tracked` exclusions and none of their files are copied. The source job dir
-is deleted after a successful archive even when a nested checkout is dirty,
+is deleted after a successful archive when no hold applies, even when a nested checkout is dirty,
 has a stash or unpushed commits, or cannot be checked. Each such checkout's
 `git-tracked` exclusion records its state (`dirty`, `stash`, `unpushed`, or
 `git-error`) in the manifest and hk note. Ignored files do not make a checkout

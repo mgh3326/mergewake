@@ -119,10 +119,13 @@ type Archiver struct {
 	// and again after it. Refusal preserves the published result.
 	BeforeRemove func(context.Context) error
 
-	Runner   reap.Runner
-	DriveDir string
-	SSH      string
-	Exclude  []string
+	HoldFiles, HoldFilesExcept []string
+	HoldCheckouts              bool
+	HoldLane                   string
+	Runner                     reap.Runner
+	DriveDir                   string
+	SSH                        string
+	Exclude                    []string
 	// CachePaths are the cache directory names. A non-nil empty slice turns
 	// off the cache paths and the rebuildable-tree rules (rebuildableRules).
 	CachePaths        []string
@@ -966,6 +969,9 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 	checkouts, err := gitCheckouts(ctx, a, h, dir)
 	if err != nil {
 		return nil, err
+	}
+	if hold := a.hold(ctx, h, job, dir, files, checkouts); hold != nil {
+		return nil, hold
 	}
 	// A .git entry at the job root makes the whole job dir a checkout. There
 	// is no safe archive subset to infer, so keep the source for explicit cleanup.
