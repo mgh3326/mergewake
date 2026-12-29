@@ -290,6 +290,73 @@ func TestWorkerUnboundUnreadBindingKeeps(t *testing.T) {
 	}
 }
 
+// idleOps is a guardFake whose node reports the worktree on branch, idle.
+type idleOps struct {
+	*guardFake
+	branch string
+}
+
+func (o idleOps) Inspect(_ context.Context, path string) (*reap.Worktree, error) {
+	return &reap.Worktree{Path: path, Common: workerCommon, Branch: o.branch, Head: o.head, Repo: "example/project"}, nil
+}
+
+func (o idleOps) InspectWithEvidence(ctx context.Context, path, _ string) (*reap.Worktree, *reap.WorktreeEvidence, error) {
+	wt, err := o.Inspect(ctx, path)
+	inUse := false
+	return wt, &reap.WorktreeEvidence{TouchedAt: unboundNow.Add(-100 * time.Hour).Unix(), ProcessInUse: &inUse}, err
+}
+
+// What an earlier judgment of the pass read of a job does not stand in for hk's
+// answer now: a job can spawn, or a finished one start again, between two
+// judgments that share the pass's records.
+func TestWorkerUnboundReadsJobRecordsAgain(t *testing.T) {
+	for _, tc := range []struct {
+		// before is the job's state at the first judgment, "" when hk has none.
+		name, before string
+	}{
+		{"spawned since a miss", ""},
+		{"started again since it finished", "completed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jobs := &jobSink{jobs: map[string]string{}, recs: map[string]integrations.JobRecord{}}
+			if tc.before != "" {
+				jobs.recs["next"] = integrations.JobRecord{State: tc.before, Host: "node-a"}
+			}
+			s := &Service{Config: repoConfig(t.TempDir()), GH: &workerGH{}, Sink: jobs}
+			w := &workerPass{s: s, r: testRepo, records: newPassJobRecords(jobs), acting: true,
+				now: unboundNow, unboundAfter: time.Hour}
+			guard := &guardFake{head: headSHA}
+			judge := func(branch string, p *github.Pull) *reapReceipt {
+				hs := &reapHost{host: reap.Host{Name: "node", Machine: "node-a"}, ops: idleOps{guard, branch},
+					viaHub: true, trees: map[string]*reap.Worktree{}}
+				cand := workerCand{path: workerCwd, branch: branch, head: headSHA,
+					job: strings.TrimPrefix(branch, "wk/"), common: workerCommon}
+				var errs []error
+				rec := w.evaluate(context.Background(), hs, cand, map[string]*github.Pull{branch: p}, nil, &errs)
+				if rec == nil || len(errs) != 0 {
+					t.Fatalf("%s: row %v, errors %v", branch, rec, errs)
+				}
+				return rec
+			}
+			// The first judgment reads the job while its branch still names it.
+			if rec := judge("wk/next", nil); rec.Result != "removed" {
+				t.Fatalf("first judgment: %+v", rec)
+			}
+			jobs.jobs["3074"] = "next"
+			jobs.recs["next"] = integrations.JobRecord{State: "working", Host: "node-a"}
+			pr := workerPR(40, false, "")
+			pr.Head.Ref = "wk/group/job"
+			removes := guard.removes
+			if rec := judge(pr.Head.Ref, &pr); rec.Result != "skipped" || rec.Reason != "job-active:working" {
+				t.Fatalf("second judgment: %+v", rec)
+			}
+			if guard.removes != removes {
+				t.Fatal("a checkout of a live job was removed")
+			}
+		})
+	}
+}
+
 // With the rule off every verdict is main's and the node is asked for no
 // evidence.
 func TestWorkerUnboundOffKeepsTodaysVerdicts(t *testing.T) {

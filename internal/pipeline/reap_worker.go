@@ -1009,7 +1009,7 @@ func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *githu
 			unread = true
 			continue
 		}
-		rec, err := w.records.job(ctx, job)
+		rec, err := w.records.fresh(ctx, job)
 		switch {
 		case errors.Is(err, integrations.ErrJobNotFound):
 		case cutRead(ctx, err, "job "+job, "hk job lookup", errs):

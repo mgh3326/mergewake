@@ -494,8 +494,10 @@ is the verdict the rule took over, and the first line that matches decides:
 | `touched_at` is younger than the limit | `<why>:too-young` |
 | None of the above | removed, `unbound:<why>` |
 
-The rule asks hk for the task's job at each judgment and takes no binding an
-earlier pass read, so a task bound to another job since is judged by that job.
+The rule asks hk for the task's job and for each job's record at each judgment.
+It takes no binding an earlier pass read, and no missing or finished record read
+earlier in the pass, so a task bound to another job, or a job spawned or started
+again since, is judged as it is now.
 A job hk does not have, and a branch that names no valid job, are not live. The
 node evidence is read last, after every cheaper check, and in a pass that does
 not act too, so its `would-remove` row is true to the rule. The removal is the
