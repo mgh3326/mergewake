@@ -393,30 +393,6 @@ func (o timedHubOps) InspectWithEvidence(ctx context.Context, path, base string)
 	o.measure("inspect", st)
 	return v, evidence, budgetCut(ctx, err, "worktree inspect")
 }
-func (o timedHubOps) Capture(ctx context.Context, p reap.Pane, dir string, since *time.Time, append bool) (reap.Capture, error) {
-	st := time.Now()
-	v, e := o.Ops.Capture(ctx, p, dir, since, append)
-	o.measure("capture", st)
-	return v, budgetCut(ctx, e, "pane capture")
-}
-func (o timedHubOps) Composer(ctx context.Context, p reap.Pane) (string, error) {
-	st := time.Now()
-	v, e := o.Ops.Composer(ctx, p)
-	o.measure("composer", st)
-	return v, budgetCut(ctx, e, "pane composer scan")
-}
-func (o timedHubOps) CloseExact(ctx context.Context, p reap.Pane) (string, error) {
-	st := time.Now()
-	v, e := o.Ops.CloseExact(ctx, p)
-	o.measure("pane-close", st)
-	return v, budgetCut(ctx, e, "pane close")
-}
-func (o timedHubOps) JobDone(ctx context.Context, job, lane string) error {
-	st := time.Now()
-	e := o.Ops.JobDone(ctx, job, lane)
-	o.measure("job-done", st)
-	return budgetCut(ctx, e, "panewire job-done check")
-}
 func (o timedHubOps) WorktreeList(ctx context.Context, common, cursor string) (reap.WorktreePage, error) {
 	st := time.Now()
 	v, e := o.Ops.(reap.WorktreeLister).WorktreeList(ctx, common, cursor)

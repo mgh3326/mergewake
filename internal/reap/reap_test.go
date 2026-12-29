@@ -338,18 +338,8 @@ func TestJoinQuoting(t *testing.T) {
 	}
 }
 
-func TestExistsScreenAndPushed(t *testing.T) {
-	report := "/jobs/wk-7/report.md"
-	screen := `herdr pane read "$2" > "$1/pane-screen.txt"`
-	stat := `m=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) && test "$m" -gt "$2" 2>/dev/null && echo yes || echo no`
+func TestPushed(t *testing.T) {
 	outs := map[string]string{
-		key("sh", []string{"-c", `test -f "$1" && echo yes || echo no`, "sh", report}):                       "yes\n",
-		key("sh", []string{"-c", `test -f "$1" && echo yes || echo no`, "sh", "/jobs/wk-8/report.md"}):       "no\n",
-		key("sh", []string{"-c", screen, "sh", "/jobs/wk-8", "w1:p2"}):                                       "",
-		key("sh", []string{"-c", `test -d "$1" && echo yes || echo no`, "sh", "/jobs/wk-7"}):                 "yes\n",
-		key("sh", []string{"-c", `test -d "$1" && echo yes || echo no`, "sh", "/jobs/stray"}):                "no\n",
-		key("sh", []string{"-c", stat, "sh", report, "1000"}):                                                "yes\n",
-		key("sh", []string{"-c", stat, "sh", report, "9999999999"}):                                          "no\n",
 		key("git", []string{"-C", "/repo", "merge-base", "--is-ancestor", "wk/x", "origin/main"}):            "",
 		key("git", []string{"-C", "/repo", "rev-list", "--count", "--left-right", "wk/y...wk/y@{upstream}"}): "0\t2\n",
 	}
@@ -362,26 +352,6 @@ func TestExistsScreenAndPushed(t *testing.T) {
 		key("git", []string{"-C", "/repo", "merge-base", "--is-ancestor", "wk/z", "main"}):                   errors.New("exit 1"),
 	}
 	e, _ := testExec(outs, errs)
-	if ok, err := e.Exists(context.Background(), report); err != nil || !ok {
-		t.Fatal("report should exist")
-	}
-	for _, tt := range []struct {
-		path string
-		want bool
-	}{{"/jobs/wk-7", true}, {"/jobs/stray", false}} {
-		if ok, err := e.DirExists(context.Background(), tt.path); err != nil || ok != tt.want {
-			t.Fatalf("%s: %v %v", tt.path, ok, err)
-		}
-	}
-	if fresh, err := e.NewerThan(context.Background(), report, 1000); err != nil || !fresh {
-		t.Fatal("fresh report rejected")
-	}
-	if fresh, err := e.NewerThan(context.Background(), report, 9999999999); err != nil || fresh {
-		t.Fatal("stale report accepted")
-	}
-	if saved, err := e.Screen(context.Background(), "w1:p2", "/jobs/wk-8"); err != nil || saved != "/jobs/wk-8/pane-screen.txt" {
-		t.Fatalf("%q %v", saved, err)
-	}
 	if !e.Pushed(context.Background(), "/repo", "wk/x", "main") {
 		t.Fatal("merged branch rejected")
 	}
@@ -393,7 +363,7 @@ func TestExistsScreenAndPushed(t *testing.T) {
 	}
 }
 
-func TestJobDirAndValidJobName(t *testing.T) {
+func TestValidJobName(t *testing.T) {
 	h := Host{Name: "local", Jobs: "/jobs"}
 	if d := h.JobDir("wk-7"); d != "/jobs/wk-7" {
 		t.Fatal(d)
@@ -408,34 +378,6 @@ func TestJobDirAndValidJobName(t *testing.T) {
 	}
 	if (Host{Name: "local"}).JobDir("wk-7") != "" {
 		t.Fatal("job dir without jobs base")
-	}
-}
-
-func TestComposerState(t *testing.T) {
-	claude := func(input string) string {
-		return "⏺ Done.\n\n────────────\n" + input + "\n────────────\n  ? for shortcuts\n"
-	}
-	for _, tt := range []struct {
-		name, agent, screen, want string
-	}{
-		{"claude empty", "claude", claude("❯ "), ComposerEmpty},
-		{"claude draft", "claude", claude("❯ also fix the docs"), ComposerText},
-		{"claude multi-line draft", "claude", claude("❯ \n  second line"), ComposerText},
-		// An echoed prompt above the dividers is history, not a draft.
-		{"claude echo above", "claude", "❯ fix it\n" + claude("❯ "), ComposerEmpty},
-		{"claude no dividers", "claude", "❯ \n", ComposerUnknown},
-		{"claude glyph-only draft", "claude", claude("❯ \n  >>"), ComposerText},
-		{"claude draft starting with >", "claude", claude("❯ > quote"), ComposerText},
-		{"codex empty", "codex", "• Done\n\n› \n", ComposerEmpty},
-		{"codex draft", "codex", "• Done\n\n› run the tests\n", ComposerText},
-		{"codex empty with footer", "codex", "• Done\n\n› \n\n  ⏎ send\n", ComposerEmpty},
-		{"codex draft on second line", "codex", "• Done\n\n›\n  please also fix docs\n\n  ⏎ send\n", ComposerText},
-		{"codex no prompt", "codex", "• Done\n", ComposerUnknown},
-		{"other agent", "other", claude("❯ "), ComposerUnknown},
-	} {
-		if got := ComposerState(tt.agent, tt.screen); got != tt.want {
-			t.Errorf("%s: got %s want %s", tt.name, got, tt.want)
-		}
 	}
 }
 

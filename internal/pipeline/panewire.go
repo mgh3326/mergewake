@@ -2636,8 +2636,7 @@ func (x *panewireExecutor) giveUpWait(ctx context.Context, plan *passPlan, rj re
 // is released (a job with no record has none), drops the record and runs the pass
 // again once under a new label with the held lease. After a replacement it
 // returns review-unavailable and leaves no record behind. A reviewer still
-// working past its deadline has its screen saved and its pane closed too,
-// because its result can no longer be used.
+// working past its deadline keeps its pane; its result can no longer be used.
 func (x *panewireExecutor) replaceLostReviewer(ctx context.Context, plan *passPlan, rj reviewerJob, job integrations.JobRecord, cause, leaseSHA string) (passOutcome, error) {
 	s, cfg, pr := x.s, x.s.Config.Review.Panewire, x.pr
 	out := passOutcome{}
