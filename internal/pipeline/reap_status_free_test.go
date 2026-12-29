@@ -46,7 +46,7 @@ func TestOrphanListingSendsNoStatusKey(t *testing.T) {
 		viaHub: true,
 		trees:  map[string]*reap.Worktree{},
 	}
-	_ = s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{hs}, false, true, func(reapReceipt) {})
+	_ = s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{hs}, false, true, orphanDetached{}, func(reapReceipt) {})
 	lists := hub.ops("worktree.list")
 	if len(lists) == 0 {
 		t.Fatal("the orphan stage listed no clone")

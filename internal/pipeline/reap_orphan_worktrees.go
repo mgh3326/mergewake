@@ -59,8 +59,9 @@ func resumeOrphanWorktreeVisits(visits []orphanWorktreeVisit, from orphanWorktre
 // reapOrphanWorktrees considers registered one-level worktrees below each
 // configured work root. Unknown evidence is always a kept row. The default
 // configuration is shadow-only; acting additionally requires reap.act and
-// the CLI's acting mode.
-func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts []*reapHost, acting, durable bool, note func(reapReceipt)) []error {
+// the CLI's acting mode. acting removes on the daemon's own host; det removes
+// detached checkouts on hub hosts.
+func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts []*reapHost, acting, durable bool, det orphanDetached, note func(reapReceipt)) []error {
 	if !s.Config.Reap.OrphanWorktrees.Enabled {
 		return nil
 	}
@@ -69,6 +70,8 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 		return []error{fmt.Errorf("reap.orphan_worktrees.min_age: %w", err)}
 	}
 	limit := s.Config.Reap.OrphanWorktrees.PerHostOrDefault()
+	// A pass that writes no row must not remove: the row holds the commit.
+	removeDetached := det.passActing && durable && s.Config.Reap.OrphanWorktrees.ActDetached
 	from, cursorErr := s.orphanWorktreeCursor(r.Name)
 	if cursorErr != nil {
 		// A stale or damaged cursor must not make the stage permanently fail.
@@ -352,7 +355,27 @@ func (s *Service) reapOrphanWorktrees(ctx context.Context, r config.Repo, hosts 
 				if !panesRead && !paneFree("pane-in-use") {
 					continue
 				}
-				// Hub hosts only record would-remove, including in acting mode.
+				rec.Head = wt.Head
+				if entry.Detached && removeDetached {
+					final, err := s.removeOrphanDetached(ctx, r, hs, rec, age, det, cutCandidate)
+					if err != nil {
+						errs = append(errs, err)
+					}
+					if budgetStopped {
+						break
+					}
+					lastVisited[visit.host] = entry.Path
+					if final != nil {
+						note(*final)
+						counts[hs.host.Name+"\x00"+kind]++
+						// A failed call ends this host, as a failed inspect does.
+						if err != nil {
+							break
+						}
+					}
+					continue
+				}
+				// Every other hub candidate is only recorded, in acting mode too.
 				lastVisited[visit.host] = entry.Path
 				rec.Result = "would-remove"
 				note(rec)

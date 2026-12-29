@@ -542,18 +542,27 @@ type Reap struct {
 }
 
 // OrphanWorktrees configures the shadow-first sweep for registered worktrees
-// under hosts[].work_root. Act defaults false; MinAge and PerHost have safe
-// defaults when omitted.
+// under hosts[].work_root. Act and ActDetached default false; MinAge and
+// PerHost have safe defaults when omitted. ActDetached removes detached
+// checkouts on hub hosts, which Act does not.
 type OrphanWorktrees struct {
-	Enabled bool   `yaml:"enabled"`
-	Act     bool   `yaml:"act"`
-	MinAge  string `yaml:"min_age"`
-	PerHost int    `yaml:"per_host"`
+	Enabled     bool   `yaml:"enabled"`
+	Act         bool   `yaml:"act"`
+	ActDetached bool   `yaml:"act_detached"`
+	MinAge      string `yaml:"min_age"`
+	PerHost     int    `yaml:"per_host"`
 }
 
 const (
 	OrphanWorktreeMinAgeDefault  = 14 * 24 * time.Hour
 	OrphanWorktreePerHostDefault = 20
+)
+
+// The node takes an age of one day to one year for the removal of a detached
+// checkout (panewire docs/node-commands.md, untouched_s).
+const (
+	orphanDetachedMinAgeLow  = 24 * time.Hour
+	orphanDetachedMinAgeHigh = 365 * 24 * time.Hour
 )
 
 func (o OrphanWorktrees) MinAgeOrDefault() (time.Duration, error) {
@@ -1235,11 +1244,21 @@ func validateReap(c *Config) error {
 	if c.Reap.OrphanWorktrees.Act && !c.Reap.Enabled {
 		return errors.New("reap.orphan_worktrees.act requires reap.enabled")
 	}
+	if c.Reap.OrphanWorktrees.ActDetached && !c.Reap.OrphanWorktrees.Enabled {
+		return errors.New("reap.orphan_worktrees.act_detached requires reap.orphan_worktrees.enabled")
+	}
+	if c.Reap.OrphanWorktrees.ActDetached && !c.Reap.Enabled {
+		return errors.New("reap.orphan_worktrees.act_detached requires reap.enabled")
+	}
 	if c.Reap.OrphanWorktrees.MinAge == "" {
 		c.Reap.OrphanWorktrees.MinAge = "14d"
 	}
-	if _, err := Age(c.Reap.OrphanWorktrees.MinAge); err != nil {
+	orphanAge, err := Age(c.Reap.OrphanWorktrees.MinAge)
+	if err != nil {
 		return errors.New("reap.orphan_worktrees.min_age must be a positive duration")
+	}
+	if c.Reap.OrphanWorktrees.ActDetached && (orphanAge < orphanDetachedMinAgeLow || orphanAge > orphanDetachedMinAgeHigh) {
+		return errors.New("reap.orphan_worktrees.min_age must be 1d to 365d with reap.orphan_worktrees.act_detached")
 	}
 	if c.Reap.OrphanWorktrees.PerHost < 0 {
 		return errors.New("reap.orphan_worktrees.per_host must not be negative")

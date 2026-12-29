@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"sync"
@@ -68,8 +67,7 @@ func (s *Service) orphanCommitMerged(ctx context.Context, r config.Repo, head st
 
 // orphanProofAskable reports whether GitHub can be asked about head at all.
 func (s *Service) orphanProofAskable(head string) bool {
-	_, err := hex.DecodeString(head)
-	return err == nil && len(head) == 40 && s.GH != nil
+	return fullCommitID(head) && s.GH != nil
 }
 
 // orphanProofRemembered reports whether head is already proven pushed, so that

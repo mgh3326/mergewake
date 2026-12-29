@@ -705,6 +705,7 @@ reap:
   orphan_worktrees:
     enabled: false
     act: false
+    act_detached: false
     min_age: 14d
     per_host: 20
 ```
@@ -712,8 +713,9 @@ reap:
 | Key | Required / default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Runs the orphan worktree listing and inspection stage. When false, the stage does no work and uses no budget. |
-| `act` | `false` | Enables removal for candidates that pass every guard. It also requires the top-level `reap.act: true` and an acting reap invocation. |
-| `min_age` | `14d` | Minimum age of the newest of the linked worktree's git index, `HEAD` and top-level directory mtimes and the time of the last `logs/HEAD` entry. A hub host's candidates are aged by the node's `touched_at`, whose rule the node owns. Accepts Go durations and whole days. |
+| `act` | `false` | Enables removal for candidates that pass every guard on the daemon's own host. It also requires the top-level `reap.act: true` and an acting reap invocation. It removes nothing on a hub host. |
+| `act_detached` | `false` | Enables removal of detached checkouts on hub hosts ([below](#removing-detached-checkouts-on-hub-hosts)). It needs `enabled` and `reap.enabled`, and a `min_age` of 1 to 365 days; anything else is a configuration error. It also requires `reap.act: true` and an acting reap invocation. `act` does not turn it on, and it does not turn `act` on. |
+| `min_age` | `14d` | Minimum age of the newest of the linked worktree's git index, `HEAD` and top-level directory mtimes and the time of the last `logs/HEAD` entry. A hub host's candidates are aged by the node's `touched_at`, whose rule the node owns. Accepts Go durations and whole days. With `act_detached` it must be 1 to 365 days, and the node is asked to hold the same age in whole seconds. |
 | `per_host` | `20` | Maximum candidates considered per host and repo pass. A persisted rotating cursor advances between passes. |
 
 When enabled, this stage runs after the worker, reviewer, orphan-checkout, and archive stages. It receives one quarter of the repo budget remaining at that point; each candidate checks the stage budget before inspection.
@@ -738,9 +740,11 @@ Before a worktree is planned or removed, the pass requires all four checks:
    repeat that scan immediately before `git worktree remove`.
 
 Unknown evidence keeps the worktree with a reason. Each considered path writes
-an `orphan-worktree` row with `would-remove` or `kept`; the `kind` is `exp`,
-`detached`, `branch`, `worker-owned`, or `other`. The CLI also prints counts by
-host and kind for routing-policy review before `act` is enabled.
+an `orphan-worktree` row with `would-remove`, `removed` or `kept`; the `kind`
+is `exp`, `detached`, `branch`, `worker-owned`, or `other`. A `would-remove`
+row of a hub host carries `head`, the commit the checkout is on. The CLI also
+prints counts by host and kind for routing-policy review before `act` is
+enabled.
 
 On hub hosts, the work root is taken from the clone listing, so that a
 configured root that is a symlink still matches. When one listed path ends in the
@@ -755,8 +759,9 @@ worktree identity, lock and modification status, ignored paths and truncation,
 merge and upstream state, the latest touch time, and process usage. The stage
 also checks the full pane list; a list that cannot be read keeps every candidate
 that reaches this check as `pane-scan-failed`, with one error per host and pass.
-Hub worktrees are never removed yet, even with
-`act: true`. Candidates that pass every guard produce `would-remove`.
+A hub worktree is removed only when it is detached and `act_detached` is on
+([below](#removing-detached-checkouts-on-hub-hosts)); `act: true` alone removes
+none. Every other candidate that passes every guard produces `would-remove`.
 
 Hub candidates are kept with the first applicable reason:
 
@@ -789,6 +794,72 @@ Hub candidates are kept with the first applicable reason:
   uses the worktree.
 
 The stage is disabled by default.
+
+##### Removing detached checkouts on hub hosts
+
+With `act_detached: true`, an acting pass removes a hub host's checkout that
+is detached, passes every guard above, and so is clean, on GitHub, unused and
+untouched for `min_age`. It never removes:
+
+- a worktree on a named branch, which is only recorded;
+- the main clone, a locked worktree, or a path the reviewer reap records;
+- a checkout with a modified or untracked file, or an ignored file outside
+  `reap.regenerable`;
+- a commit not proven pushed, a checkout younger than `min_age` or of unknown
+  age, or one a process or pane uses;
+- a checkout whose directory names an unfinished job;
+- anything in a pass that does not act: `reap.act` off, shadow or dry run.
+
+The daemon's own host and ssh hosts are not affected: `act` governs the former
+as before.
+
+**Job check.** The directory's base name is read as a job name, as are the name
+without a final `-checkout`, without a leading `<repository>.`, and without
+both. Each is read from hk at that moment. A job that is not `completed`,
+`abandoned`, `escalated` or `lost` keeps the checkout as `job-active:<state>`.
+A read that fails, or a task sink that reads no jobs, keeps it as
+`job-unreadable`. A name hk does not know is no obstacle.
+
+**The two rows.** Before the command is sent, the pass appends a `would-remove`
+row with `head`, the full commit id. It is appended even when the path's last
+row was the same, and when it cannot be written nothing is removed. The pass
+then sends `worktree.remove` with `detached: true`, `untouched_s` (`min_age` in
+whole seconds), `expect_head`, `base` and `regenerable`, and writes the final
+row, with `head` too:
+
+- `removed`;
+- `kept` with the node's outcome as the reason, such as `too-recent`,
+  `touched-unknown`, `process-in-use`, `process-scan-incomplete`,
+  `outside-work-root`, `worktree-changed` or `dirty`. An ignored file reads as
+  `ignored-files:<count-hash>`, with `files`, and an outcome mergewake does not
+  know as `cleanup-unknown:<outcome>`;
+- `kept` with `host-removal-unavailable` when the hub or node refuses an
+  argument;
+- `kept` with `guard-error` and `error` when the call fails. The stage reports
+  one error for the host and goes on to the next host.
+
+The pass summary and the counts take the checkout once, by its final row. A
+checkout the node keeps refusing adds both rows each time it is visited. A call
+that fails after the stage budget ended gets no final row, and the checkout
+stays first in line; the node may still have removed it, and the `would-remove`
+row holds its commit.
+
+**Getting a removed checkout back.** Take `worktree` and `head` from the row and
+run, in that host's clone:
+
+```sh
+git worktree add --detach <path> <head>
+```
+
+If the clone no longer has the commit, `git fetch origin <head>` first. Ignored
+files that went with the checkout are the regenerable ones and are not
+restored.
+
+**Older node or hub.** `untouched_s` came with panewire's hk 11780. A hub or
+node without it refuses the request, and the checkout stays as
+`host-removal-unavailable`. The request is never sent again without
+`untouched_s`: the node would then apply its older rule for reviewer checkouts,
+with no age.
 
 #### Panewire transport
 

@@ -433,6 +433,16 @@ func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, ba
 	return v, e
 }
 
+// WorktreeRemoveUntouched runs on a mutation context, as WorktreeRemove does.
+func (o timedHubOps) WorktreeRemoveUntouched(ctx context.Context, cwd, head, base string, regenerable []string, untouchedS int64) (reap.WorktreeRemoveResult, error) {
+	st := time.Now()
+	mutationCtx, cancel := reap.MutationContext(ctx)
+	defer cancel()
+	v, e := o.Ops.(untouchedRemover).WorktreeRemoveUntouched(mutationCtx, cwd, head, base, regenerable, untouchedS)
+	o.measure("worktree-remove", st)
+	return v, e
+}
+
 // WorktreePrune runs on a mutation context, not the repository budget: a
 // budget that ends while the prune runs does not drop its answer. The error is
 // the node's answer as it is, not a budget cut: the caller classifies it.

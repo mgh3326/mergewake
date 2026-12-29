@@ -409,7 +409,7 @@ func TestOrphanWorktreeLocalPushedCheckBudgetCut(t *testing.T) {
 	f.s.GH = gh
 	sweep := func(ctx context.Context) (rows []reapReceipt, errs []error) {
 		repo := config.Repo{Name: testRepo.Name, Branch: "main"}
-		errs = f.s.reapOrphanWorktrees(ctx, repo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+		errs = f.s.reapOrphanWorktrees(ctx, repo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 		return rows, errs
 	}
 	rows, errs := sweep(orphanShare(t, 3*time.Second))

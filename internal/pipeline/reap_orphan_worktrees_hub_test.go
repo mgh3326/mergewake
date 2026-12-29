@@ -38,6 +38,12 @@ type orphanHubNode struct {
 	panes         []reap.Pane
 	panesOK       bool
 	beforeInspect func(*http.Request)
+	// worktree.remove answers removeError as a node error, else removeAnswer
+	// (removed when nil); removeArgs keeps what each call sent.
+	removeAnswer map[string]any
+	removeError  string
+	removeArgs   []map[string]any
+	beforeRemove func(*http.Request)
 }
 
 func cleanOrphanHubNode(root string) *orphanHubNode {
@@ -132,6 +138,25 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 				result["evidence"] = n.evidence
 			}
 			write(map[string]any{"result": result})
+		case "worktree.remove":
+			f.mu.Lock()
+			n.removeArgs = append(n.removeArgs, cmd.Args)
+			before := n.beforeRemove
+			f.mu.Unlock()
+			if before != nil {
+				before(r)
+				if r.Context().Err() != nil {
+					return
+				}
+			}
+			switch {
+			case n.removeError != "":
+				write(map[string]any{"error": n.removeError})
+			case n.removeAnswer != nil:
+				write(map[string]any{"result": n.removeAnswer})
+			default:
+				write(map[string]any{"result": map[string]any{"outcome": "removed"}})
+			}
 		default:
 			t.Errorf("unexpected hub operation %s", cmd.Op)
 			w.WriteHeader(http.StatusBadRequest)
@@ -149,7 +174,7 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 }
 
 func (f *orphanHubFixture) sweep(ctx context.Context, acting, durable bool) (rows []reapReceipt, errs []error) {
-	errs = f.s.reapOrphanWorktrees(ctx, testRepo, f.hosts, acting && f.s.Config.Reap.Act && f.s.Config.Reap.OrphanWorktrees.Act, durable, func(r reapReceipt) { rows = append(rows, r) })
+	errs = f.s.reapOrphanWorktrees(ctx, testRepo, f.hosts, acting && f.s.Config.Reap.Act && f.s.Config.Reap.OrphanWorktrees.Act, durable, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	return rows, errs
 }
 
@@ -171,12 +196,15 @@ func TestOrphanWorktreeHubWouldRemove(t *testing.T) {
 	f.assertCalls(t, "node worktree.list", "node worktree.inspect", "panes")
 }
 
-func TestOrphanWorktreeHubEvidenceVerdicts(t *testing.T) {
-	tests := []struct {
-		name, reason string
-		change       func(*orphanHubNode)
-		wantError    bool
-	}{
+type orphanHubVerdict struct {
+	name, reason string
+	change       func(*orphanHubNode)
+	wantError    bool
+}
+
+// orphanHubVerdicts are the guards of the hub branch, one case each.
+func orphanHubVerdicts() []orphanHubVerdict {
+	return []orphanHubVerdict{
 		{name: "clean with process false"},
 		{name: "old node", reason: "host-evidence-unavailable", change: func(n *orphanHubNode) { n.inspectError = "invalid_args" }},
 		{name: "old hub", reason: "host-evidence-unavailable", change: func(n *orphanHubNode) { n.inspectError = "invalid_request" }},
@@ -215,7 +243,10 @@ func TestOrphanWorktreeHubEvidenceVerdicts(t *testing.T) {
 		{name: "pane scan fails", reason: "pane-scan-failed", wantError: true, change: func(n *orphanHubNode) { n.panesOK = false }},
 		{name: "pane uses tree", reason: "pane-in-use", change: func(n *orphanHubNode) { n.panes = []reap.Pane{{ID: "p1", Cwd: orphanHubPath}} }},
 	}
-	for _, tc := range tests {
+}
+
+func TestOrphanWorktreeHubEvidenceVerdicts(t *testing.T) {
+	for _, tc := range orphanHubVerdicts() {
 		t.Run(tc.name, func(t *testing.T) {
 			n := cleanOrphanHubNode(orphanHubRoot)
 			if tc.change != nil {
