@@ -373,6 +373,9 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 			}
 			if rec.Hold != nil {
 				holds = append(holds, heldJob{h.Name, job, rec.Hold})
+				// Delivery may finish after another job has reused this name.
+				// Keep the sighting time for the mtime and min_age checks.
+				rec.Time = s.now().UTC()
 				newHolds = append(newHolds, rec)
 				continue
 			}
@@ -843,8 +846,10 @@ hosts:
 				errs = append(errs, fmt.Errorf("%s job %s: %s", h.Name, job, row.Reason))
 			}
 			counts[row.Result]++
-			if acting && row.Hold != nil {
+			if row.Hold != nil {
 				holds = append(holds, heldJob{h.Name, job, row.Hold})
+			}
+			if acting && row.Hold != nil {
 				heldRows = append(heldRows, row)
 			} else if e := s.archiveNote(row, o.DryRun); e != nil {
 				errs = append(errs, e)

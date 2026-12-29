@@ -2475,8 +2475,12 @@ func TestArchiveHoldNotices(t *testing.T) {
 	}
 	run := func(o Options) error { return f.s.ArchiveJobs(context.Background(), "", 0, o) }
 	for _, o := range []Options{{DryRun: true}, {Shadow: true}} {
+		f.out.Reset()
 		if err := run(o); err != nil || n.count != 0 || f.hkCalls() != 0 {
 			t.Fatalf("preview: %v %+v", err, n.events)
+		}
+		if !strings.Contains(f.out.String(), `"held":3`) {
+			t.Errorf("preview %+v: missing held count: %s", o, f.out)
 		}
 	}
 	n.err = errors.New("offline")
@@ -2819,4 +2823,108 @@ func TestReapArchiveHoldConfirmed(t *testing.T) {
 	if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || reads() != 3 || n.count != 2 {
 		t.Fatalf("reuse: %v reads=%d events=%+v", err, reads(), n.events)
 	}
+}
+
+type holdDeliveryHook struct {
+	*fakeNotifier
+	onSend func()
+}
+
+func (n holdDeliveryHook) Notify(ctx context.Context, e integrations.Event) error {
+	n.onSend()
+	return n.fakeNotifier.Notify(ctx, e)
+}
+
+func TestReapArchiveHoldBatchReuse(t *testing.T) {
+	f := holdFixture(t)
+	checked := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	now := checked
+	f.s.Now = func() time.Time { return now }
+	// Long names put the last jobs beyond the first message's byte limit.
+	var jobs []string
+	states := map[string]string{}
+	for i := 0; i < 11; i++ {
+		job := fmt.Sprintf("batch-%02d-%s", i, strings.Repeat("x", 170))
+		jobs = append(jobs, job)
+		dir := jobDir(t, f.jobs, job, 48*time.Hour)
+		writeFile(t, filepath.Join(dir, "model.glb"), "model")
+		states[job] = "completed"
+		f.seedArchive(t, job, "skipped", "awaiting-min-age", checked.Add(-36*time.Hour))
+	}
+	f.withJobs(t, states)
+	first, last := jobs[0], jobs[len(jobs)-1]
+	n := f.s.Notifier.(*fakeNotifier)
+	f.s.Notifier = holdDeliveryHook{n, func() {
+		// Both a sent job and an overflow job are replaced during delivery.
+		now = checked.Add(10 * time.Minute)
+		for _, job := range []string{first, last} {
+			claim := filepath.Join(f.jobs, job, "events", "00001-job.claim.json")
+			writeFile(t, claim, `{"payload":{"owner_lane":"replacement"}}`)
+			stamp := checked.Add(5 * time.Minute)
+			if err := os.Chtimes(claim, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}}
+	run := func() {
+		t.Helper()
+		if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	f.s.Notifier = n
+	sent := f.hk.Documents()
+	if n.count != 1 || len(sent) == 0 || len(sent) > len(jobs)-2 {
+		t.Fatalf("first batch: sends=%d documents=%d", n.count, len(sent))
+	}
+	for _, row := range f.rows(t) {
+		if row.Hold == nil {
+			continue
+		}
+		_, confirmed := sent["archive-held/local/"+row.Job]
+		if !row.Time.Equal(checked) || row.Hold.Notified != confirmed {
+			t.Errorf("%s: check=%v confirmed=%v want %v %v", row.Job[:8], row.Time, row.Hold.Notified, checked, confirmed)
+		}
+	}
+	before := len(f.hk.Requests())
+	run()
+	var reads int
+	for _, req := range f.hk.Requests()[before:] {
+		if req.Method == "GET" && strings.HasPrefix(req.Path, "/v1/documents/") {
+			reads++
+		}
+	}
+	want := len(jobs) - len(sent) - 1
+	if n.count != 2 || reads != want {
+		t.Errorf("second pass: sends=%d reads=%d want 2 and %d", n.count, reads, want)
+		if n.count != 2 {
+			return
+		}
+	}
+	after := f.hk.Documents()
+	for _, job := range jobs {
+		key := "archive-held/local/" + job
+		_, previous := sent[key]
+		_, stored := after[key]
+		if stored != (job != last) || strings.Contains(n.events[1].Text, job) != (!previous && job != last) {
+			t.Errorf("job %s: first=%v stored=%v message=%s", job[:8], previous, stored, n.events[1].Text)
+		}
+	}
+	// At the daily recheck, both replacements need a fresh min_age sighting.
+	now = checked.Add(25 * time.Hour)
+	run()
+	rows := f.rows(t)
+	for _, job := range []string{first, last} {
+		var latest reapReceipt
+		for _, row := range rows {
+			if row.Job == job {
+				latest = row
+			}
+		}
+		if latest.Reason != "awaiting-min-age" || latest.Hold != nil {
+			t.Errorf("reused %s: %+v", job[:8], latest)
+		}
+	}
+	f.checkHeldSource(t)
 }

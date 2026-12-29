@@ -177,7 +177,10 @@ func (s *Service) reapReceipts(repo string) ([]reapReceipt, error) {
 }
 
 func (s *Service) reapNote(v reapReceipt, dry bool) error {
-	v.Time = s.now().UTC()
+	// Batched archive holds already carry the time of the filesystem check.
+	if v.Hold == nil || v.Time.IsZero() {
+		v.Time = s.now().UTC()
+	}
 	if e := s.Print(v); e != nil {
 		return e
 	}
