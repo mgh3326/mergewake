@@ -554,15 +554,17 @@ func (h HubHost) worktreePage(ctx context.Context, common, cursor string, status
 // checkout (no branch): the node refuses a detached worktree unless the
 // request says so, and refuses a branch worktree when it does.
 func (h HubHost) WorktreeRemove(ctx context.Context, cwd, expectHead, base string, regenerable []string, detached bool) (WorktreeRemoveResult, error) {
-	return h.WorktreeRemoveDisposable(ctx, cwd, expectHead, base, regenerable, nil, detached)
+	return h.WorktreeRemoveDisposable(ctx, cwd, expectHead, base, regenerable, nil, nil, detached)
 }
 
-// WorktreeRemoveDisposable sends the disposable untracked list with the same
-// guarded removal. A node that predates the argument refuses the whole
-// request; the call is then retried without it, so that node's own dirty check
-// decides and a worktree holding only a disposable file waits for the node
-// upgrade instead of removing anything unguarded.
-func (h HubHost) WorktreeRemoveDisposable(ctx context.Context, cwd, expectHead, base string, regenerable, disposable []string, detached bool) (WorktreeRemoveResult, error) {
+// WorktreeRemoveDisposable sends the disposable untracked list and the
+// expendable change globs with the same guarded removal; an empty list is left
+// out. expendable is for a branch worktree only: the node refuses it with
+// detached. A node that predates an argument refuses the whole request; the
+// call is then retried without expendable first and, if still refused, without
+// disposable too. That node's own dirty check decides, so a worktree with such
+// a file waits for the node upgrade instead of removing anything unguarded.
+func (h HubHost) WorktreeRemoveDisposable(ctx context.Context, cwd, expectHead, base string, regenerable, disposable, expendable []string, detached bool) (WorktreeRemoveResult, error) {
 	// The node refuses a null list as invalid_request, so "no regenerable
 	// globs" is sent as an empty list. The list goes as configured: a
 	// slash-free name never becomes a directory approval, only an explicit
@@ -574,10 +576,17 @@ func (h HubHost) WorktreeRemoveDisposable(ctx context.Context, cwd, expectHead, 
 	if len(disposable) > 0 {
 		args["disposable"] = disposable
 	}
+	if len(expendable) > 0 {
+		args["expendable"] = expendable
+	}
 	v, err := h.removeCommand(ctx, args)
-	if err != nil && len(disposable) > 0 && UnsupportedArg(err) {
-		delete(args, "disposable")
-		v, err = h.removeCommand(ctx, args)
+	// The newer argument goes first, so a node that only lacks expendable
+	// still honours disposable.
+	for _, name := range []string{"expendable", "disposable"} {
+		if _, sent := args[name]; sent && err != nil && UnsupportedArg(err) {
+			delete(args, name)
+			v, err = h.removeCommand(ctx, args)
+		}
 	}
 	if err != nil {
 		return WorktreeRemoveResult{}, err
@@ -587,11 +596,14 @@ func (h HubHost) WorktreeRemoveDisposable(ctx context.Context, cwd, expectHead, 
 
 func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (WorktreeRemoveResult, error) {
 	var v struct {
-		Outcome     string   `json:"outcome"`
-		Files       []string `json:"files"`
-		RetryAfterS int      `json:"retry_after_s"`
-		Detail      string   `json:"detail"`
-		Error       string   `json:"error"`
+		Outcome      string   `json:"outcome"`
+		Files        []string `json:"files"`
+		FilesTotal   int      `json:"files_total"`
+		Changed      []string `json:"changed"`
+		ChangedTotal int      `json:"changed_total"`
+		RetryAfterS  int      `json:"retry_after_s"`
+		Detail       string   `json:"detail"`
+		Error        string   `json:"error"`
 	}
 	if err := h.Hub.Command(ctx, h.Machine, "worktree.remove", args, &v); err != nil {
 		return WorktreeRemoveResult{}, unreachableNode(h.Machine, err)
@@ -600,7 +612,8 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	if detail == "" {
 		detail = v.Error
 	}
-	return WorktreeRemoveResult{Outcome: v.Outcome, Files: v.Files, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
+	return WorktreeRemoveResult{Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
+		Changed: v.Changed, ChangedTotal: v.ChangedTotal, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }
 
 // WorktreePruner is the node's worktree.prune: it removes the stale

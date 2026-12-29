@@ -37,6 +37,9 @@ const workerBranchPrefix = "wk/"
 // workerSource is the receipt Source of a row this pass wrote.
 const workerSource = "worktree-list"
 
+// workerDirtyFiles is the most paths a dirty row names.
+const workerDirtyFiles = 20
+
 // workerRows counts one host's work in a pass.
 type workerRows struct {
 	// Listed is the worktree.list rows read, of every clone and branch.
@@ -441,6 +444,9 @@ type workerCand struct {
 	head   string
 	job    string
 	common string // the clone's git common dir
+	// expendable are the changed-path globs this judgment lets the removal
+	// delete, empty unless the merged rule passed it (evaluate).
+	expendable []string
 }
 
 // workerListing is what discovery read of one host.
@@ -692,12 +698,18 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	case open[c.branch]:
 		return keep("open-pr")
 	case p != nil && (p.Merged || p.MergedAt != nil):
-		reason, cut := w.merged(ctx, hs, c, p, errs)
+		reverted := false
+		reason, cut := w.merged(ctx, hs, c, p, &reverted, errs)
 		if cut {
 			return nil
 		}
 		if reason != "" {
 			return keep(reason)
+		}
+		// Changed files go only with a merge that stands: after a revert they
+		// may belong to the next try.
+		if !reverted {
+			c.expendable = w.r.Reap.ExpendableChanges
 		}
 	default:
 		// A closed-unmerged PR or none at all: the job has to be over.
@@ -786,8 +798,9 @@ func paneUse(hs *reapHost, path string) string {
 // merged is the merged-PR rule: the merge is followed by a watch verdict that
 // is healthy, or by a revert whose own follow-up is green. It returns a keep
 // reason, or "" when the checkout may go; cut reports that the budget cut a
-// read, so there is no reason to give.
-func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
+// read, so there is no reason to give. reverted is set when the revert watch
+// answers a merged revert of the PR.
+func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, reverted *bool, errs *[]error) (reason string, cut bool) {
 	var mergedAt *time.Time
 	if p.MergedAt != nil {
 		mergedAt = parsedTime(*p.MergedAt)
@@ -851,6 +864,7 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
 		return "revert-check-failed", false
 	}
+	*reverted = recovery != nil && recovery.MergedAt != nil
 	if recovery != nil {
 		if recovery.MergedAt != nil {
 			at := parsedTime(*recovery.MergedAt)
@@ -1107,7 +1121,7 @@ func terminalJobState(state string) bool {
 
 // remove is the one removal path: re-read the pane list, revalidate the whole
 // candidate identity through the node, then ask the node's guarded removal
-// with the disposable list. A refusal is a row with its reason; nothing is
+// with the disposable list and the candidate's expendable globs. A refusal is a row with its reason; nothing is
 // deleted here, so a refused removal leaves the checkout, draft included. A
 // budget cut in either read returns nil, as in evaluate.
 func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
@@ -1116,7 +1130,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 		return rec
 	}
 	remover, ok := hs.ops.(interface {
-		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
+		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
 	})
 	if !ok || !hs.viaHub {
 		return keep("hub-guard-unavailable")
@@ -1156,7 +1170,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 		return keep("worktree-changed")
 	}
 	result, e := remover.WorktreeRemoveDisposable(ctx, c.path, c.head, w.r.Branch,
-		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, false)
+		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, c.expendable, false)
 	if ctx.Err() != nil {
 		w.overran = true
 	}
@@ -1169,8 +1183,14 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	switch result.Outcome {
 	case "removed":
 		rec.Result = "removed"
+		// The changes are gone with the worktree; their names are kept.
+		if len(result.Changed) > 0 {
+			rec.Changed, rec.ChangedTotal = result.Changed, result.ChangedTotal
+		}
 	case "dirty":
 		rec.Result, rec.Reason = "skipped", "dirty"
+		rec.Files = result.Files[:min(len(result.Files), workerDirtyFiles)]
+		rec.FilesTotal = result.FilesTotal
 	case "unmerged-or-unpushed", "unpushed":
 		rec.Result, rec.Reason = "skipped", "unpushed"
 	case "ignored-files":

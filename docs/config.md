@@ -48,6 +48,7 @@ host, model IDs, commands, and task ID are placeholders. None is a discovery rul
  | `hk_task_events` | `true` | With the `handoffkeep` sink, post a task event to hk's `POST /v1/task-events` for each PR with a `Mergewake-Task` trailer: `mergewake.pr` when an open, ready PR is first observed, `mergewake.review` when a review run claims a pass, `mergewake.merge` after mergewake's own merge, and `mergewake.revert` when a watch revert PR is merged (a revert merged more than seven days before mergewake first sees it is not posted). Dry runs and shadow mode post nothing. A failed post never fails the action; each post is an `hk-task-event` row in `decisions.jsonl`. Set `false` for a repo whose hk predates the endpoint (handoffkeep#136). |
 | `review.checkout_exclude` | Empty | Sparse reviewer checkout (hk 5099): git non-cone patterns excluded from a spec-placed reviewer's node worktree, relative to the repo root, without a leading `!`, `/` or `-`. Empty, the default, means today's full checkout. At most 64 patterns, each at most 4096 bytes, with no `..`, NUL or newline and no leading `-` (argv safety); invalid config fails at load. A PR path that would read as a flag (leading `-` or a control character) takes the full checkout for that spawn. A non-empty list adds one `--checkout-exclude` per pattern and one `--checkout-include` per PR-changed path (added, modified or renamed; deleted files excluded; at most 500 paths). More than 500 changed paths takes the full checkout and writes a `reviewer-checkout-sparse-skipped` audit row. An older hub or CLI that refuses the new flags falls back to a full spec spawn for 10 minutes (`reviewer-checkout-sparse-refused` row); a node with git older than 2.37 falls back to a full checkout with `checkout_mode=full`. The spawn answer and job record carry `checkout_mode=sparse\|full`, recorded on the `reviewer-spawn` audit row when present. The reviewer brief names the patterns and tells the reviewer to run `git sparse-checkout list` (or check `core.sparseCheckout`); absent files under those patterns are not findings, read one with `git show HEAD:<path>`. |
 | `reap.regenerable` | Empty | Per-repository additions to `reap.regenerable`, validated with the same rule (a trailing `/` is an explicit directory approval, matching a wholly ignored directory of that name at any depth). Additive to the global list and used only for this repo's passes, so panewire alone can approve its `.local/` test state dir without exposing other repos. Empty, the default, means the global list. |
+| `reap.expendable_changes` | Empty | Globs of changed or untracked files that a **merged** PR's worker worktree may lose when it is removed, for files a tool rewrites in every checkout it opens (Unity's `*.meta` and `ProjectSettings/`). The changes are deleted and only their names are kept. At most 32 entries; a glob ending in `/` approves every changed file below a directory of that name at any depth, and other globs match as `reap.regenerable` globs do (`*.meta` matches the last path segment). An entry that is empty, absolute, contains `..` or has no literal character is refused at load, as is one `reap.regenerable` would refuse. Empty, the default, is off. See Worker worktrees. |
 
 ### Release wake (interim)
 
@@ -515,7 +516,8 @@ Unity's `Library/`, `bin/` and `obj/` count as expendable when listed there, as
 the defaults do); the branch must be released — its origin head equal to the
 checkout, or, when the remote ref is gone as delete-branch-on-merge leaves it,
 the checkout's commit in the base the node proves — and no live pane (agent or
-plain shell) may use it. Immediately before the call the pass revalidates the
+plain shell) may use it. The one exception to the modified and untracked rule is
+`expendable_changes`, below. Immediately before the call the pass revalidates the
 whole candidate through the node — same origin, common dir, path, branch and
 head — and keeps a checkout that changed. The pass deletes nothing itself, so a
 refused removal leaves the checkout and its report draft as they were. Anything
@@ -532,9 +534,32 @@ host's cursor stays at that candidate.
 The pass reads the PR inventories once, so right before a removal it asks GitHub
 again, past the caches, for open PRs from that branch. One found keeps the
 checkout with `open-pr`; a read that fails keeps it with `open-pr-unread`.
+
+`repos[].reap.expendable_changes` (default empty, off) lets a merged PR's
+worktree go although files in it changed. It is for tools that rewrite files in
+every checkout they open, such as Unity with `*.meta` and `ProjectSettings/`.
+The globs are sent with the guarded removal, as `expendable`, only when the
+candidate passed the merged rule above. They are never sent for a PR closed
+unmerged, for a checkout with no PR, under the unbound-worktree rule, or for a
+merged PR that was reverted since (its changes may belong to the next try):
+those keep a changed worktree. The node approves modified, deleted, added and
+untracked paths that match, a rename only when both of its paths match, and
+never an unmerged path or a changed submodule. **The approved changes are lost
+with the worktree: only their names are kept.** A `removed` row carries them in
+`changed` (relative paths, sorted, at most 200) with `changed_total` (all of
+them), both only when the node named any. A worktree that holds any other change
+stays `skipped | dirty`; its row then carries `files`, at most 20 of the paths
+that kept it, and `files_total`. A node that predates `expendable` refuses the
+argument: the removal is sent once more without it, with the disposable list,
+and, if that node refuses `disposable` too, without both, so a changed worktree
+stays `skipped | dirty` there as before.
+
 A checkout whose only extra file is a disposable entry stays `skipped | dirty`
 until the node accepts `reap.disposable` (see the `disposable` key above). The
 row's `source` is `worktree-list` for a candidate only the listing reached.
+
+A worker row that names other `files` or `changed` paths than the worktree's
+last row counts as changed, though its result and reason are the same.
 
 Because `reap.jsonl` holds only changed rows, every pass that is not a dry run,
 a shadow one included, also keeps `worker-worktrees-seen.json` in the
@@ -2608,7 +2633,7 @@ For `example/project`, state resides beneath
 | Path | Meaning |
 | --- | --- |
 | `decisions.jsonl` | Append-only observations/intent and completed recovery records. A planned action is not proof it completed. |
-| `reap.jsonl` | Append-only reap receipts: worktree removals, branch deletions, reviewer-reap and reviewer-cleanup rows, skips and `would-*` plans, each with repo, PR, host and worktree; `archive-job` rows record job-dir archives; `check-pr` rows stamp refetch attempts, one with a `branch` records that the fetched PR is on a `wk/` branch, and `files` names refusing ignored paths. A worktree row that skipped or was kept on an inspection, status, guard or git error (such as `worktree-inspect-error`, `status-check-failed`, `guard-error` or `git-failed`) carries that error in `error`: one line, redacted, at most 300 bytes, with a failed git command's stderr tail included. Reviewer `pane-scan-failed` rows carry no `error`. Old `close-pane` and `job-done` rows from before panewire's node took over pane closes still load but no new ones are written. |
+| `reap.jsonl` | Append-only reap receipts: worktree removals, branch deletions, reviewer-reap and reviewer-cleanup rows, skips and `would-*` plans, each with repo, PR, host and worktree; `archive-job` rows record job-dir archives; `check-pr` rows stamp refetch attempts, one with a `branch` records that the fetched PR is on a `wk/` branch, and `files` names refusing ignored paths, or what kept a dirty worker worktree (`files_total` counts them; `changed` and `changed_total` name the changes a removal deleted, see Worker worktrees). A worktree row that skipped or was kept on an inspection, status, guard or git error (such as `worktree-inspect-error`, `status-check-failed`, `guard-error` or `git-failed`) carries that error in `error`: one line, redacted, at most 300 bytes, with a failed git command's stderr tail included. Reviewer `pane-scan-failed` rows carry no `error`. Old `close-pane` and `job-done` rows from before panewire's node took over pane closes still load but no new ones are written. |
 | `../archive-jobs.jsonl` | `<state_dir>/archive-jobs.jsonl`, host-wide: one `archive-job` row per job dir `archive-jobs` looked at — archived (with the Drive directory, hk ids and excluded names), planned or skipped with its reason. |
 | `../archive-jobs-next-host` | `<state_dir>/archive-jobs-next-host`, host-wide: the host name a full `archive-jobs` run starts at after a run stopped on its budget. A `--dry-run` run reads it to order its preview and never writes it. Absent means config order. |
 | `last-green` | Last observed green main SHA; validated again during diagnosis. |

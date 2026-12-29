@@ -135,9 +135,16 @@ type Worktree struct {
 
 // WorktreeRemoveResult is the node's worktree.remove verdict.
 type WorktreeRemoveResult struct {
-	Outcome     string
-	Files       []string
-	RetryAfterS int
+	Outcome string
+	// Files are the paths a refusal names, and FilesTotal how many there are
+	// when the node counts them (a dirty answer to `expendable`).
+	Files      []string
+	FilesTotal int
+	// Changed are the changed paths an `expendable` removal deleted with the
+	// worktree, at most as many as the node lists, and ChangedTotal all of them.
+	Changed      []string
+	ChangedTotal int
+	RetryAfterS  int
 	// Detail is the node's one-line reason for a refusal or failure, when its
 	// answer carries one; an answer without it leaves Detail empty.
 	Detail string

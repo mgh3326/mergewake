@@ -422,13 +422,13 @@ func (o timedHubOps) WorktreeRemove(ctx context.Context, cwd, head, base string,
 	o.measure("worktree-remove", st)
 	return v, e
 }
-func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, base string, regenerable, disposable []string, detached bool) (reap.WorktreeRemoveResult, error) {
+func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, base string, regenerable, disposable, expendable []string, detached bool) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
 	mutationCtx, cancel := reap.MutationContext(ctx)
 	defer cancel()
 	v, e := o.Ops.(interface {
-		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
-	}).WorktreeRemoveDisposable(mutationCtx, cwd, head, base, regenerable, disposable, detached)
+		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
+	}).WorktreeRemoveDisposable(mutationCtx, cwd, head, base, regenerable, disposable, expendable, detached)
 	o.measure("worktree-remove", st)
 	return v, e
 }

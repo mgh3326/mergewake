@@ -280,12 +280,18 @@ type RepoReleaseWake struct {
 	Lane          string   `yaml:"lane"`
 }
 
-// RepoReap configures a repository's reap allowlist. Empty, the default
-// for every repository, means the global reap.regenerable list.
+// RepoReap configures a repository's reap allowlists. Empty, the default
+// for every repository, means the global reap.regenerable list and no
+// expendable changes.
 type RepoReap struct {
 	// Regenerable lists gitignored path globs expendable for this repo
 	// only, on top of the global list. Directory forms end in `/`.
 	Regenerable []string `yaml:"regenerable"`
+	// ExpendableChanges lists changed or untracked paths that a merged PR's
+	// worker worktree may lose when it is removed: files a tool rewrites in
+	// every checkout it opens. Empty, the default, is off. A glob ending in
+	// `/` approves the changed files below a directory of that name.
+	ExpendableChanges []string `yaml:"expendable_changes"`
 }
 
 // TaskEventsOn reports whether hk_task_events is unset or true.
@@ -1324,6 +1330,27 @@ func validateReap(c *Config) error {
 	return nil
 }
 
+// maxExpendableChanges is the most globs one worktree.remove takes.
+const maxExpendableChanges = 32
+
+// validExpendableChanges checks a repos[].reap.expendable_changes list: the
+// node's limit on its length, and on each entry the reap.regenerable rule with
+// no `..` anywhere.
+func validExpendableChanges(globs []string) error {
+	if len(globs) > maxExpendableChanges {
+		return fmt.Errorf("holds %d globs, at most %d", len(globs), maxExpendableChanges)
+	}
+	for _, g := range globs {
+		if strings.Contains(g, "..") {
+			return fmt.Errorf("glob %q must not contain ..", g)
+		}
+		if err := reap.ValidRegenerableGlob(g); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validDisposable checks one reap.disposable entry: a relative path inside the
 // worktree, compared literally, so it can never name an absolute path or walk
 // out of the checkout it authorizes.
@@ -1552,6 +1579,9 @@ func validateRepos(c *Config) error {
 			if e := reap.ValidRegenerableGlob(g); e != nil {
 				return fmt.Errorf("repos[%s].reap.regenerable: %w", r.Name, e)
 			}
+		}
+		if err := validExpendableChanges(r.Reap.ExpendableChanges); err != nil {
+			return fmt.Errorf("repos[%s].reap.expendable_changes: %w", r.Name, err)
 		}
 	}
 	return nil

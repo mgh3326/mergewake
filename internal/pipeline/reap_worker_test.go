@@ -643,7 +643,7 @@ func (f *guardFake) AllPanes(context.Context) ([]reap.Pane, error) { return nil,
 func (f *guardFake) Inspect(_ context.Context, path string) (*reap.Worktree, error) {
 	return &reap.Worktree{Path: path, Common: workerCommon, Branch: "wk/job", Head: f.head, Repo: "example/project"}, nil
 }
-func (f *guardFake) WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, bool) (reap.WorktreeRemoveResult, error) {
+func (f *guardFake) WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, []string, bool) (reap.WorktreeRemoveResult, error) {
 	f.removes++
 	return reap.WorktreeRemoveResult{Outcome: "removed"}, nil
 }

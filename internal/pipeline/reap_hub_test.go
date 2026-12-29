@@ -42,6 +42,10 @@ type fakeReapHub struct {
 	removeOutcome string
 	removeDetail  string
 	removeErr     string
+	// removeExtra adds fields to worktree.remove's answer, and removeUnknown
+	// names arguments the node predates: a request holding one is refused.
+	removeExtra   map[string]any
+	removeUnknown []string
 	// removeNodeErr makes worktree.remove answer a node error code on that
 	// machine only, so one host's removal fails while the others answer.
 	removeNodeErr map[string]string
@@ -368,6 +372,12 @@ func (h *fakeReapHub) handler(t *testing.T) http.Handler {
 				return
 			}
 			args := body["args"].(map[string]any)
+			for _, name := range h.removeUnknown {
+				if _, ok := args[name]; ok {
+					h.answerError(w, "worktree.remove", "invalid_args")
+					return
+				}
+			}
 			wantDetached, _ := args["detached"].(bool)
 			outcome := h.removeOutcome
 			switch isDetached := h.detached[args["cwd"].(string)]; {
@@ -400,6 +410,7 @@ func (h *fakeReapHub) handler(t *testing.T) http.Handler {
 			if h.removeDetail != "" {
 				answer["detail"] = h.removeDetail
 			}
+			maps.Copy(answer, h.removeExtra)
 			result = answer
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": "cmd-1", "machine": machine, "op": body["op"], "result": result})
