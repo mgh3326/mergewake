@@ -157,6 +157,7 @@ func TestOrphanDetachedRemovalNotAsked(t *testing.T) {
 		change        func(*orphanHubNode)
 		config        func(*config.OrphanWorktrees)
 		sweep         detachedSweep
+		gh            GitHub
 		wantError     bool
 	}
 	would := "would-remove||" + orphanHead
@@ -171,6 +172,10 @@ func TestOrphanDetachedRemovalNotAsked(t *testing.T) {
 		{name: "upstream head matches", verdict: "kept|commits-not-proven-pushed|", change: func(n *orphanHubNode) {
 			n.evidence["merged"], n.evidence["upstream"], n.evidence["upstream_head"] = false, "refs/remotes/origin/feat/x", orphanHead
 		}},
+		{name: "GitHub lists no merged PR", verdict: "kept|commits-not-proven-pushed|", gh: &orphanPushedGH{},
+			change: func(n *orphanHubNode) { n.evidence["merged"] = false }},
+		{name: "GitHub cannot be read", verdict: "kept|pushed-check-unread|", gh: &orphanPushedGH{err: errors.New("GitHub 502")},
+			change: func(n *orphanHubNode) { n.evidence["merged"] = false }, wantError: true},
 	}
 	for _, v := range orphanHubVerdicts() {
 		// The cases with no reason pass every guard, and a detached checkout
@@ -189,6 +194,9 @@ func TestOrphanDetachedRemovalNotAsked(t *testing.T) {
 			f, n := detachedFixture(t, change...)
 			if tc.config != nil {
 				tc.config(&f.s.Config.Reap.OrphanWorktrees)
+			}
+			if tc.gh != nil {
+				f.s.GH = tc.gh
 			}
 			rows, errs := tc.sweep.run(context.Background(), f)
 			assertVerdicts(t, rows, tc.verdict)
@@ -434,11 +442,13 @@ func TestOrphanDetachedRemovalOutlastsStage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				useInProcessHub(t)
+				stage := orphanShare(t, time.Second)
 				f, _ := detachedFixture(t, func(n *orphanHubNode) {
 					n.removeError = tc.nodeError
-					n.beforeRemove = func(*http.Request) { time.Sleep(2 * time.Second) }
+					// The node answers only once the stage share has ended.
+					n.beforeRemove = func(*http.Request) { <-stage.Done() }
 				})
-				ctx := reap.WithMutationParent(orphanShare(t, time.Second), context.Background())
+				ctx := reap.WithMutationParent(stage, context.Background())
 				rows, errs := detachedSweep{}.run(ctx, f)
 				assertVerdicts(t, rows, tc.verdicts...)
 				if tc.nodeError != "" && (len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget)) {

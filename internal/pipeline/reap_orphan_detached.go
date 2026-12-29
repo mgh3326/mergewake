@@ -102,24 +102,24 @@ func orphanRemoveVerdict(v reap.WorktreeRemoveResult) (result, reason string) {
 
 // orphanJobReason keeps a checkout whose directory names a job that is not
 // finished. Every name is read fresh from hk. A name hk does not know is no
-// obstacle. A failed read, or no job reader, keeps the checkout; err is that
+// obstacle. A failed read, or no job reader, keeps the checkout; unread is that
 // read's error.
-func orphanJobReason(ctx context.Context, records *passJobRecords, repo, path string) (reason string, err error) {
+func orphanJobReason(ctx context.Context, records *passJobRecords, repo, path string) (reason string, unread error) {
 	if records == nil {
 		return "job-unreadable", nil
 	}
 	for _, name := range orphanJobNames(repo, path) {
-		job, e := records.fresh(ctx, name)
+		job, err := records.fresh(ctx, name)
 		switch {
-		case errors.Is(e, integrations.ErrJobNotFound):
-		case e != nil:
-			err = e
+		case errors.Is(err, integrations.ErrJobNotFound):
+		case err != nil:
+			unread = err
 		case !terminalJobState(job.State):
 			return jobActiveReason(job.State), nil
 		}
 	}
-	if err != nil {
-		return "job-unreadable", err
+	if unread != nil {
+		return "job-unreadable", unread
 	}
 	return "", nil
 }
