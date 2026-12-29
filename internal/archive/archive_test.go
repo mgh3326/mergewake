@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -3091,5 +3092,83 @@ func TestArchiveHoldSample(t *testing.T) {
 	}
 	if len(e.hk.Requests()) != 0 {
 		t.Fatal("held plan reached hk")
+	}
+}
+
+func TestHoldAbandonedPatch(t *testing.T) {
+	const patch = "abandoned-worktree.patch"
+	const header = "# panewire abandoned worktree <dir> of job <job> (<reason>)\n# git status --porcelain\n\n# git diff HEAD, then each untracked file as a new file\n\n"
+	for _, tc := range []struct {
+		name, file, body string
+		size             int
+		read, held       bool
+	}{
+		{"headers", patch, header, len(header), true, false},
+		{"modified", patch, header + " M file\n", len(header) + 8, true, true},
+		{"untracked", patch, header + "?? file\n", len(header) + 8, true, true},
+		{"diff", patch, header + "diff --git a/file b/file\n", len(header) + 25, true, true},
+		{"failed", patch, header, len(header), true, true},
+		{"short", patch, header, len(header) + 1, true, true},
+		{"zero", patch, "", 0, false, true},
+		{"limit", patch, strings.Repeat("#", 4096), 4096, true, false},
+		{"large", patch, strings.Repeat("#", 4097), 4097, false, true},
+		{"nested", "sub/" + patch, header, len(header), false, true},
+		{"other", "other.patch", header, len(header), false, true},
+		{"model", patch, header, len(header), true, false},
+		{"except", patch, header, len(header), false, false},
+		{"unmatched", patch, header, len(header), false, false},
+		{"planned", patch, header, len(header), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := &fakeRunner{}
+			a := Archiver{Runner: r, HoldFiles: []string{"*.patch", "*.blend"}, HoldFilesExcept: []string{"except"}}
+			if tc.name == "unmatched" {
+				a.HoldFiles = []string{"*.blend"}
+			}
+			if tc.name != "failed" {
+				write(t, filepath.Join(dir, tc.file), tc.body)
+			}
+			files := []File{{Path: tc.file, kind: 'f', Size: int64(tc.size)}}
+			if tc.name == "model" {
+				files = append(files, File{Path: "a.blend", kind: 'f'})
+			}
+			var planned []string
+			if tc.name == "planned" {
+				planned = []string{patch}
+			}
+			got := a.hold(context.Background(), reap.Host{}, tc.name, dir, files, nil, planned)
+			if tc.name == "model" {
+				if got == nil || got.Total != 1 || strings.Join(got.Paths, ",") != "a.blend" {
+					t.Errorf("hold = %+v", got)
+				}
+			} else if (got != nil) != tc.held {
+				t.Errorf("hold = %+v, want held=%v", got, tc.held)
+			}
+			if (r.calls == 1) != tc.read || r.calls > 1 {
+				t.Errorf("calls=%d, want read=%v", r.calls, tc.read)
+			}
+		})
+	}
+}
+
+func TestHoldMarkerMetadata(t *testing.T) {
+	e := setup(t)
+	a := archiver(e, "")
+	a.HoldFiles = []string{"*.blend", "*.lock", "*.count"}
+	dir := job(t, e.jobs, "metadata")
+	for _, name := range []string{"KEEP-WHOLE", "a.blend", "._a.blend", ".tool.lock", ".tool.count"} {
+		body := ""
+		if strings.HasSuffix(name, ".blend") {
+			body = "model"
+		}
+		write(t, filepath.Join(dir, name), body)
+	}
+	p, err := a.Plan(context.Background(), reap.Host{Jobs: e.jobs}, "metadata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.EmptyLockFiles != 2 || len(p.AppleDouble) != 1 || !slices.Contains(p.Move, "a.blend") {
+		t.Fatalf("plan=%+v", p)
 	}
 }

@@ -203,12 +203,22 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 			continue
 		}
 		k := jobRef{rec.Host, rec.Job}
-		if prev, ok := last[k]; !ok || rec.Time.After(prev.Time) {
+		// A retry can append a confirmation at the original check time.
+		if prev, ok := last[k]; !ok || rec.Time.After(prev.Time) || rec.Time.Equal(prev.Time) && rec.Hold != nil && rec.Hold.Notified {
 			last[k] = rec
 		}
 	}
 	var errs []error
 	var holds []heldJob
+	var newHolds, retries []reapReceipt
+	// Batch delivery sets Notified on the same Hold pointers. Record new
+	// outcomes even when a scan stops early or delivery fails.
+	defer func() {
+		for _, rec := range newHolds {
+			resight(rec)
+			note(rec)
+		}
+	}()
 	names := make([]string, 0, len(hosts))
 	for name := range hosts {
 		names = append(names, name)
@@ -281,7 +291,8 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 			if tried && strings.HasPrefix(prior.Reason, "held:") && now.Sub(prior.Time) < 24*time.Hour {
 				// The daily limit is for filesystem checks. Unsent jobs (including
 				// shadow sightings and overflow) still need the shared receipt lookup.
-				if acting && prior.Hold != nil && newest <= prior.Time.Unix() && skipReason == "" && !liveName(hs, job) && !hs.paneInUse(filepath.Join(root, job)) {
+				if acting && prior.Hold != nil && !prior.Hold.Notified && newest <= prior.Time.Unix() && skipReason == "" && !liveName(hs, job) && !hs.paneInUse(filepath.Join(root, job)) {
+					retries = append(retries, prior)
 					holds = append(holds, heldJob{h.Name, job, prior.Hold})
 				}
 				continue
@@ -362,7 +373,11 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 			}
 			if rec.Hold != nil {
 				holds = append(holds, heldJob{h.Name, job, rec.Hold})
-				resight(rec)
+				// Delivery may finish after another job has reused this name.
+				// Keep the sighting time for the mtime and min_age checks.
+				rec.Time = s.now().UTC()
+				newHolds = append(newHolds, rec)
+				continue
 			}
 			if reset && (rec.Result == "skipped" && rec.Reason == "awaiting-min-age" || !acting && rec.Result == "would-archive") {
 				// The reset starts a new clock with a fresh row even though
@@ -376,6 +391,14 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 	}
 	if acting {
 		errs = append(errs, s.notifyArchiveHolds(ctx, holds)...)
+		// Confirm a pending row without restarting its 24-hour wait.
+		for _, prior := range retries {
+			if prior.Hold.Notified {
+				if err := s.appendReapReceipt(prior); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
 	}
 	return errs
 }
@@ -465,6 +488,7 @@ func (s *Service) ArchiveJobs(ctx context.Context, host string, olderThan time.D
 	var errs []error
 	counts := map[string]int{}
 	var holds []heldJob
+	var heldRows []archiveRow
 	archivedThisRun, eligibleLeft := 0, 0
 	// omittedFiles and omittedBytes add up the media left on the job hosts by the
 	// archived jobs of this run, or by the planned ones without --apply.
@@ -821,11 +845,13 @@ hosts:
 			if row.Result == "error" {
 				errs = append(errs, fmt.Errorf("%s job %s: %s", h.Name, job, row.Reason))
 			}
+			counts[row.Result]++
 			if row.Hold != nil {
 				holds = append(holds, heldJob{h.Name, job, row.Hold})
 			}
-			counts[row.Result]++
-			if e := s.archiveNote(row, o.DryRun); e != nil {
+			if acting && row.Hold != nil {
+				heldRows = append(heldRows, row)
+			} else if e := s.archiveNote(row, o.DryRun); e != nil {
 				errs = append(errs, e)
 			}
 			if stoppedOnBudget || errors.Is(ctx.Err(), context.Canceled) && unscannedStart >= 0 {
@@ -835,6 +861,11 @@ hosts:
 	}
 	if acting {
 		errs = append(errs, s.notifyArchiveHolds(ctx, holds)...)
+		for _, row := range heldRows {
+			if e := s.archiveNote(row, o.DryRun); e != nil {
+				errs = append(errs, e)
+			}
+		}
 	}
 	var unscanned []string
 	if stoppedOnBudget || ctx.Err() != nil && unscannedStart >= 0 {
