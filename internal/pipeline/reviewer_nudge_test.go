@@ -80,13 +80,17 @@ func jobDirOf(s *Service, label string) string {
 // emit to the reviewer's lane names both output paths, the nudge time is
 // saved, and the pass waits without a close or a second spawn.
 func TestReviewerNudgedOnceWhenPaneFinishedWithoutResult(t *testing.T) {
-	s, _, r, runner, _, old, _, n := nudgeSetup(t, "done")
+	s, _, r, runner, c, old, _, n := nudgeSetup(t, "done")
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
 	events := nudgeEvents(n)
 	if len(events) != 1 || events[0].Lane != old.Label || events[0].ID != old.Label+"-nudge" {
 		t.Fatalf("nudge events=%+v", events)
 	}
-	for _, want := range []string{"J=" + shellQuote(jobDirOf(s, old.Label)), "$J/findings.json", "$J/report.md", "panewire done \"${ARBITER_JOB:-" + old.Label + "}\" --result \"$J/findings.json\" --report \"$J/report.md\"", "foreground", "`OK job=`", "run the same command again"} {
+	if strings.ContainsAny(events[0].Text, "\r\n") || strings.Contains(events[0].Text, "Do not start new reading") {
+		t.Fatalf("unexpected nudge text %q", events[0].Text)
+	}
+	for _, want := range []string{"finish it from your brief", "Never submit an empty findings list for a review you did not perform", "J=" + shellQuote(jobDirOf(s, old.Label)), "$J/findings.json", "$J/report.md", "panewire done \"${ARBITER_JOB:-" + old.Label + "}\" --result \"$J/findings.json\" --report \"$J/report.md\"", "foreground", "`OK job=`", "run the same command again"} {
 		if !strings.Contains(events[0].Text, want) {
 			t.Fatalf("nudge text %q lacks %q", events[0].Text, want)
 		}
@@ -107,6 +111,7 @@ func TestReviewerNudgedOnceWhenPaneFinishedWithoutResult(t *testing.T) {
 // it is collected with no replacement, and the outcome is result_found.
 func TestReviewerNudgedResultFoundIsCollected(t *testing.T) {
 	s, g, r, runner, c, _, hub, _ := nudgeSetup(t, "done")
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
 	hub.mu.Lock()
 	hub.jobResult = json.RawMessage(`{"found":true,"findings":{"findings":[]}}`)
@@ -133,6 +138,7 @@ func TestReviewerNudgedResultFoundIsCollected(t *testing.T) {
 // keeps waiting until nudgeWait is over, and is then lost and replaced.
 func TestReviewerNudgedLocalFileOnlyIsLost(t *testing.T) {
 	s, g, r, runner, c, old, _, _ := nudgeSetup(t, "done")
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
 	if err := os.WriteFile(filepath.Join(jobDirOf(s, old.Label), "findings.json"), []byte(legacyBody), 0600); err != nil {
 		t.Fatal(err)
@@ -161,6 +167,7 @@ func TestReviewerNudgedLocalFileOnlyIsLost(t *testing.T) {
 // lost.
 func TestReviewerNudgedNoResultAfterWaitIsLost(t *testing.T) {
 	s, g, r, runner, c, old, _, n := nudgeSetup(t, "done")
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	resumeAfter(g, c, nudgeWait+time.Second)
@@ -186,6 +193,7 @@ func TestReviewerNudgedNoResultAfterWaitIsLost(t *testing.T) {
 // second nudge for the same record.
 func TestReviewerNudgedWaitsWithoutSecondNudge(t *testing.T) {
 	s, g, r, runner, c, _, _, n := nudgeSetup(t, "done")
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
 	resumeAfter(g, c, time.Minute)
 	reviewWaits(t, s, r)
@@ -202,8 +210,12 @@ func TestReviewerNudgedWaitsWithoutSecondNudge(t *testing.T) {
 func TestReviewerNudgeSkippedWhenBudgetShort(t *testing.T) {
 	s, g, r, runner, c, old, _, n := nudgeSetup(t, "done")
 	s.Config.Review.Timeout = "5m"
-	pastFinishGrace(t, s, r, c)
-	c.t = old.Recorded.Add(3*time.Minute + 30*time.Second)
+	c.t = old.budgetStart().Add(2 * time.Minute)
+	reviewWaits(t, s, r)
+	if len(nudgeEvents(n)) != 0 || len(auditRows(t, s, r, "reviewer-nudge")) != 0 {
+		t.Fatal("nudge budget checked before grace expired")
+	}
+	c.t = c.t.Add(finishGrace)
 	g.leaseTimes[claimRef(7, shaA, 1)] = time.Now().Add(-time.Hour)
 	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
@@ -287,7 +299,7 @@ func TestReviewerNotNudgedWhenOverdueOrGone(t *testing.T) {
 // (h) A record written before nudged_at existed loads as not nudged and is
 // nudged once.
 func TestReviewerRecordWithoutNudgedAtIsNudgedOnce(t *testing.T) {
-	s, _, r, _, _, _, _, n := nudgeSetup(t, "done")
+	s, g, r, runner, c, old, _, n := nudgeSetup(t, "done")
 	raw, err := os.ReadFile(s.reviewerJobPath(r.Name, 7, 1))
 	if err != nil {
 		t.Fatal(err)
@@ -295,9 +307,16 @@ func TestReviewerRecordWithoutNudgedAtIsNudgedOnce(t *testing.T) {
 	if strings.Contains(string(raw), "nudged_at") {
 		t.Fatalf("a record never nudged carries nudged_at: %s", raw)
 	}
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
-	if len(nudgeEvents(n)) != 1 {
-		t.Fatalf("nudge events=%d, want one", len(nudgeEvents(n)))
+	runner.sink.missing = &integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`)}
+	resumeAfter(g, c, nudgeWait)
+	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
+		t.Fatal(err)
+	}
+	closedOnce(t, runner, old.Label)
+	if len(nudgeEvents(n)) != 1 || len(runner.spawns) != 2 {
+		t.Fatalf("nudge events=%d spawns=%d", len(nudgeEvents(n)), len(runner.spawns))
 	}
 }
 
@@ -307,6 +326,7 @@ func TestReviewerRecordWithoutNudgedAtIsNudgedOnce(t *testing.T) {
 // replaced once, with no second nudge.
 func TestReviewerNudgedRecordCompletedWithoutResultIsReplaced(t *testing.T) {
 	s, g, r, runner, c, old, hub, n := nudgeSetup(t, "done")
+	pastFinishGrace(t, s, r, c)
 	reviewWaits(t, s, r)
 	before := len(hub.ops("job.result"))
 	hub.mu.Lock()

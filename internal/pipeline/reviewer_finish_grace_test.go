@@ -84,8 +84,8 @@ func checkFinishGraceHandover(t *testing.T, gone bool) {
 	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(seen) {
 		t.Fatalf("finished_seen_at=%v, want %s", got.FinishedSeenAt, seen)
 	}
-	if rows := auditRows(t, f.s, f.r, "reviewer-nudge"); !gone && (len(rows) != 1 || rows[0]["reason"] != "budget" || rows[0]["status"] != "skipped") {
-		t.Fatalf("nudge audits=%v, want budget skip", rows)
+	if rows := auditRows(t, f.s, f.r, "reviewer-nudge"); len(rows) != 0 {
+		t.Fatalf("nudge audits during grace=%v", rows)
 	}
 	until := seen.Add(finishGrace)
 	f.c.t = seen.Add(time.Second)
@@ -122,11 +122,30 @@ func (f finishGraceFixture) quotaHandover(t *testing.T) string {
 	return next
 }
 
+func TestReviewerFinishGraceIdleQuotaHandover(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.c.t = f.old.budgetStart().Add(time.Second)
+	f.pendingGrace(t, f.ctx)
+	f.c.t = f.c.t.Add(finishGrace)
+	next := f.quotaHandover(t)
+	if got := readReviewerJob(t, f.s, f.r, 1); got.Label != next || got.NudgedAt != nil {
+		t.Fatalf("label=%s nudged_at=%v", got.Label, got.NudgedAt)
+	}
+	if events := nudgeEvents(f.s.Notifier.(*fakeNotifier)); len(events) != 0 {
+		t.Fatalf("nudges before handover=%d", len(events))
+	}
+}
+
 func TestReviewerFinishGraceExpiresOverBudget(t *testing.T) {
 	f := setupFinishGrace(t, true)
 	f.c.t = f.old.budgetStart().Add(26 * time.Minute)
 	f.pendingGrace(t, f.ctx)
 	f.c.t = f.c.t.Add(finishGrace)
+	f.checkGraceReplacement(t)
+}
+
+func (f finishGraceFixture) checkGraceReplacement(t *testing.T) {
+	t.Helper()
 	f.runner.sink.missing = &integrations.JobRecord{State: "claimed", Host: "node-a", PaneID: "p2"}
 	if err := f.evaluate(t, f.ctx); !errors.Is(err, errPassPending) {
 		t.Fatalf("replacement err=%v, want errPassPending", err)
@@ -141,20 +160,71 @@ func TestReviewerFinishGraceExpiresOverBudget(t *testing.T) {
 	}
 }
 
-func TestReviewerFinishGraceNudgeKeepsItsWait(t *testing.T) {
-	f := setupFinishGrace(t, false)
+func (f finishGraceFixture) waitForNudge(t *testing.T) {
+	t.Helper()
 	f.c.t = f.old.budgetStart().Add(time.Second)
+	seen := f.c.t
 	f.v.got = nil
 	f.pendingGrace(t, f.ctx)
+	n := f.s.Notifier.(*fakeNotifier)
 	got := readReviewerJob(t, f.s, f.r, 1)
-	if len(nudgeEvents(f.s.Notifier.(*fakeNotifier))) != 1 || got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(f.c.t) || got.NudgedAt == nil {
-		t.Fatalf("nudged_at=%v finished_seen_at=%v", got.NudgedAt, got.FinishedSeenAt)
+	if len(nudgeEvents(n)) != 0 || got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(seen) || got.NudgedAt != nil {
+		t.Fatalf("events=%d nudged_at=%v finished_seen_at=%v", len(nudgeEvents(n)), got.NudgedAt, got.FinishedSeenAt)
 	}
-	if rows := auditRows(t, f.s, f.r, "reviewer-finish-grace"); len(rows) != 0 {
-		t.Fatalf("unexpected grace audits=%v", rows)
+	if rows := auditRows(t, f.s, f.r, "reviewer-finish-grace"); len(rows) != 1 {
+		t.Fatalf("finish grace audits=%v", rows)
 	}
-	if len(f.v.got) != 1 || !f.v.got[0].at.Equal(f.c.t.Add(nudgeWait+revisitMargin)) {
-		t.Fatalf("revisits=%v, want the original nudge wait", f.v.got)
+	checkFinishGraceRevisit(t, f, seen.Add(finishGrace))
+
+	f.c.t = seen.Add(finishGrace - time.Second)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceRevisit(t, f, seen.Add(finishGrace))
+	if len(nudgeEvents(n)) != 0 || len(auditRows(t, f.s, f.r, "reviewer-finish-grace")) != 1 {
+		t.Fatal("early revisit nudged or repeated the grace audit")
+	}
+
+	f.c.t = seen.Add(finishGrace)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	got = readReviewerJob(t, f.s, f.r, 1)
+	if len(nudgeEvents(n)) != 1 || got.NudgedAt == nil || !got.NudgedAt.Equal(f.c.t) || got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(seen) {
+		t.Fatalf("events=%d nudged_at=%v finished_seen_at=%v", len(nudgeEvents(n)), got.NudgedAt, got.FinishedSeenAt)
+	}
+	checkFinishGraceRevisit(t, f, f.c.t.Add(nudgeWait))
+}
+
+func TestReviewerFinishGraceNudgeKeepsItsWait(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	f.waitForNudge(t)
+	due := f.c.t.Add(nudgeWait)
+	f.c.t = due.Add(-time.Second)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceRevisit(t, f, due)
+	f.c.t = due
+	f.checkGraceReplacement(t)
+	if len(nudgeEvents(f.s.Notifier.(*fakeNotifier))) != 1 {
+		t.Fatalf("nudges=%d", len(nudgeEvents(f.s.Notifier.(*fakeNotifier))))
+	}
+}
+
+func TestReviewerFinishGraceLegacyNudgeOnly(t *testing.T) {
+	f := setupFinishGrace(t, false)
+	nudged := f.old.budgetStart().Add(time.Second)
+	f.old.NudgedAt = &nudged
+	x := &panewireExecutor{s: f.s, repo: f.r, pr: f.g.pull}
+	if err := x.saveReviewerJob(f.old); err != nil {
+		t.Fatal(err)
+	}
+	f.c.t = nudged.Add(nudgeWait - time.Second)
+	f.v.got = nil
+	f.pendingGrace(t, f.ctx)
+	checkFinishGraceRevisit(t, f, nudged.Add(nudgeWait))
+	f.c.t = nudged.Add(nudgeWait)
+	f.checkGraceReplacement(t)
+	if len(nudgeEvents(f.s.Notifier.(*fakeNotifier))) != 0 {
+		t.Fatalf("nudges=%d", len(nudgeEvents(f.s.Notifier.(*fakeNotifier))))
 	}
 }
 
@@ -210,18 +280,21 @@ func TestReviewerFinishGraceResetsAfterRunningAgain(t *testing.T) {
 	if f.old.FinishedSeenAt != nil {
 		t.Fatalf("fixture already has finished_seen_at=%v", f.old.FinishedSeenAt)
 	}
+	f.c.t = f.old.budgetStart().Add(time.Second)
 	f.pendingGrace(t, f.ctx)
 	firstSeen := f.c.t
 	if rows := auditRows(t, f.s, f.r, "reviewer-finish-grace"); len(rows) != 1 {
 		t.Fatalf("initial finish grace audits=%v", rows)
 	}
 
+	f.c.t = firstSeen.Add(time.Second)
 	setFinishGraceAgentStatus(t, f, "working")
 	f.pendingGrace(t, f.ctx)
 	clearedWhileRunning := readReviewerJob(t, f.s, f.r, 1).FinishedSeenAt == nil
 
 	f.c.t = firstSeen.Add(finishGrace + time.Second)
 	setFinishGraceAgentStatus(t, f, "idle")
+	f.v.got = nil
 	f.pendingGrace(t, f.ctx)
 	if got := readReviewerJob(t, f.s, f.r, 1); got.FinishedSeenAt == nil || !got.FinishedSeenAt.Equal(f.c.t) {
 		t.Fatalf("finished_seen_at=%v, want fresh stamp %s", got.FinishedSeenAt, f.c.t)
@@ -234,6 +307,16 @@ func TestReviewerFinishGraceResetsAfterRunningAgain(t *testing.T) {
 	}
 	if len(f.runner.spawns) != 1 || len(f.runner.closes) != 0 || len(auditRows(t, f.s, f.r, "review-result-lost")) != 0 {
 		t.Fatalf("spawns=%d closes=%v lost=%v", len(f.runner.spawns), f.runner.closes, auditRows(t, f.s, f.r, "review-result-lost"))
+	}
+	checkFinishGraceRevisit(t, f, f.c.t.Add(finishGrace))
+	n := f.s.Notifier.(*fakeNotifier)
+	if len(nudgeEvents(n)) != 0 {
+		t.Fatal("nudged before the second grace expired")
+	}
+	f.c.t = f.c.t.Add(finishGrace)
+	f.pendingGrace(t, f.ctx)
+	if len(nudgeEvents(n)) != 1 {
+		t.Fatalf("nudges=%d, want one after the second grace", len(nudgeEvents(n)))
 	}
 }
 
@@ -290,8 +373,7 @@ func setFinishGraceAgentStatus(t *testing.T, f finishGraceFixture, status string
 
 func TestReviewerFinishGraceGoneAfterNudgeFollowsHandover(t *testing.T) {
 	f := setupFinishGrace(t, false)
-	f.c.t = f.old.budgetStart().Add(time.Second)
-	f.pendingGrace(t, f.ctx)
+	f.waitForNudge(t)
 	nudged := readReviewerJob(t, f.s, f.r, 1).NudgedAt
 	if nudged == nil {
 		t.Fatal("idle reviewer was not nudged")
@@ -324,8 +406,7 @@ func hideFinishGracePane(f finishGraceFixture) {
 
 func TestReviewerFinishGraceGoneDuringNudge(t *testing.T) {
 	f := setupFinishGrace(t, false)
-	f.c.t = f.old.budgetStart().Add(time.Second)
-	f.pendingGrace(t, f.ctx)
+	f.waitForNudge(t)
 	f.c.t = f.c.t.Add(time.Minute)
 	goneAt := f.c.t
 	hideFinishGracePane(f)
@@ -340,7 +421,7 @@ func TestReviewerFinishGraceGoneDuringNudge(t *testing.T) {
 	checkFinishGraceGoneStamp(t, f, &goneAt)
 	checkFinishGraceRevisit(t, f, goneAt.Add(finishGrace))
 	rows := auditRows(t, f.s, f.r, "reviewer-finish-grace")
-	if len(rows) != 1 || rows[0]["pane_gone"] != true || rows[0]["until"] != goneAt.Add(finishGrace).Format(time.RFC3339Nano) {
+	if len(rows) != 2 || rows[0]["pane_gone"] != nil || rows[1]["pane_gone"] != true || rows[1]["until"] != goneAt.Add(finishGrace).Format(time.RFC3339Nano) {
 		t.Fatalf("finish grace audits=%v, want one extension audit", rows)
 	}
 }

@@ -1081,15 +1081,18 @@ func (run *passRun) replaceUnanswered(ctx context.Context, timeout time.Duration
 			}
 		}
 	}
-	// A reviewer whose pane is idle or done may only have
-	// its output left to write. Give an already nudged
-	// reviewer its full wait even if its pane vanished.
-	if finished && (!gone || run.rj.NudgedAt != nil) {
+	// Only a new nudge waits for finish grace. An existing nudge keeps
+	// its own deadline even if the pane vanished or the record predates
+	// FinishedSeenAt.
+	inGrace := finished && now.Before(until)
+	if finished && (run.rj.NudgedAt != nil || (!gone && !inGrace)) {
 		if err := run.x.nudgeIdleReviewer(ctx, run.plan, run.rj, timeout, goneGraceUntil, run.revisit); err != nil {
 			return endPass(run.out, err)
 		}
 	}
-	if finished && run.s.now().Before(until) {
+	// A legacy nudge without a finish stamp must not start a new wait
+	// when its deadline expires. A missing pane still gets its own grace.
+	if inGrace && (run.rj.NudgedAt == nil || run.rj.GoneSeenAt != nil) {
 		if !firstGone {
 			if err := run.x.saveReviewerJob(run.rj); err != nil {
 				return endPass(run.out, err)
@@ -2543,8 +2546,7 @@ const nudgeWait = 2 * time.Minute
 const finishGrace = 90 * time.Second
 
 // nudgeIdleReviewer answers a finished pane with no result before its pass is
-// lost. The first answer is one nudge to the reviewer, which may only have its
-// two output files left to write; the second is to wait nudgeWait for them.
+// lost. After finish grace it sends one nudge and waits nudgeWait for output.
 // It returns an error that holds the pass while the reviewer may still write,
 // and nil when there is no nudge wait left: the budget cannot hold a nudge, the
 // nudge was refused, or the nudged reviewer had its nudgeWait and wrote nothing.
@@ -2590,7 +2592,7 @@ func (x *panewireExecutor) nudgeIdleReviewer(ctx context.Context, plan *passPlan
 // no result. It sets $J as the brief does and names the same done command, so
 // the nudged reviewer's shell resolves the same job and files.
 func idleNudgeText(repo string, number, pass int, label, jobDir string) string {
-	return fmt.Sprintf("mergewake: your review of %s#%d pass %d has no result yet. Write the two files now from the work you have already done: set the job directory with `%s; mkdir -p \"$J\"`, then findings.json at $J/findings.json and report.md at $J/report.md. Then run `%s` in the foreground and wait for it to finish. `OK job=` means success; on a non-zero exit, fix what the error names in findings.json or report.md and run the same command again. Do not start new reading.", repo, number, pass, jobDirAssign(jobDir, label), doneCommand(label))
+	return fmt.Sprintf("mergewake: your review of %s#%d pass %d has no result yet. If your review is unfinished, finish it from your brief first. Never submit an empty findings list for a review you did not perform. Once the review is complete, write both files: set the job directory with `%s; mkdir -p \"$J\"`, then findings.json at $J/findings.json and report.md at $J/report.md. Then run `%s` in the foreground and wait for it to finish. `OK job=` means success; on a non-zero exit, fix what the error names in findings.json or report.md and run the same command again.", repo, number, pass, jobDirAssign(jobDir, label), doneCommand(label))
 }
 
 // awaitNudge holds the pass for a nudged reviewer that may still write its
