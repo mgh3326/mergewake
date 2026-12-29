@@ -446,18 +446,35 @@ func TestOrphanWorktreeDiscoveryDoesNotSpendBudgetOnMarkerChecks(t *testing.T) {
 	}
 }
 
+// orphanPassSafetyLimit bounds a pass in real time only so that a hang fails
+// the test. No test relies on it to end a pass: the slow listing does that.
+const orphanPassSafetyLimit = 30 * time.Second
+
+// slowOrphanListRunner holds a host's worktree listing until its pass ends.
+// The listing reports that it was reached by ending the pass (reached), so
+// the pass's end is an event in the test, not a clock.
 type slowOrphanListRunner struct {
 	integrations.Exec
-	calls int
+	calls   int
+	reached context.CancelFunc
 }
 
 func (r *slowOrphanListRunner) Run(ctx context.Context, command string, args []string, input, dir string) ([]byte, error) {
 	if command == "git" && len(args) >= 4 && args[len(args)-3] == "worktree" && args[len(args)-2] == "list" {
 		r.calls++
+		r.reached()
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
 	return r.Exec.Run(ctx, command, args, input, dir)
+}
+
+// orphanPassContext is one pass's context. The pass ends when slow's listing is
+// reached; the returned cancel ends it earlier.
+func orphanPassContext(slow *slowOrphanListRunner) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), orphanPassSafetyLimit)
+	slow.reached = cancel
+	return context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(orphanPassSafetyLimit), passDeadline: time.Now().Add(orphanPassSafetyLimit)}), cancel
 }
 
 func TestOrphanWorktreeInspectsBeforeSlowLaterHostListing(t *testing.T) {
@@ -469,8 +486,7 @@ func TestOrphanWorktreeInspectsBeforeSlowLaterHostListing(t *testing.T) {
 	slow := &slowOrphanListRunner{}
 	b.hs.exec.Runner = slow
 	for pass := 0; pass < 2; pass++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(150 * time.Millisecond), passDeadline: time.Now().Add(150 * time.Millisecond)})
+		ctx, cancel := orphanPassContext(slow)
 		var rows []reapReceipt
 		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, false, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 		cancel()
@@ -490,8 +506,7 @@ func TestOrphanWorktreeDiscoveryRotatesPastSlowFirstHost(t *testing.T) {
 	a.hs.exec.Runner = slow
 	var laterHostInspected bool
 	for pass := 0; pass < 2; pass++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(150 * time.Millisecond), passDeadline: time.Now().Add(150 * time.Millisecond)})
+		ctx, cancel := orphanPassContext(slow)
 		var rows []reapReceipt
 		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 		cancel()
