@@ -303,6 +303,11 @@ func TestReapConfig(t *testing.T) {
 		{"act", "reap:\n  enabled: true\n  act: true\n", false},
 		{"act no enable", "reap:\n  act: true\n", true},
 		{"bad after", "reap:\n  worktree_after: -1h\n", true},
+		{"worker unbound days", "reap:\n  worker_unbound_after: 3d\n", false},
+		{"worker unbound off", "reap:\n  worker_unbound_after: off\n", false},
+		{"worker unbound zero", "reap:\n  worker_unbound_after: '0'\n", false},
+		{"worker unbound bad", "reap:\n  worker_unbound_after: soon\n", true},
+		{"worker unbound negative", "reap:\n  worker_unbound_after: -1h\n", true},
 		{"bad scan", "reap:\n  scan_after: 0s\n", true},
 		{"bad repo budget", "reap:\n  repo_budget: soon\n", true},
 		{"legacy every default", "reap:\n  enabled: true\n", false},
@@ -416,6 +421,18 @@ func TestReapConfig(t *testing.T) {
 				}
 				if c.Reap.WorktreeAfter != "0" {
 					t.Fatal(c.Reap.WorktreeAfter)
+				}
+				unbound := "72h"
+				switch tt.name {
+				case "worker unbound days":
+					unbound = "3d"
+				case "worker unbound off":
+					unbound = "off"
+				case "worker unbound zero":
+					unbound = "0"
+				}
+				if c.Reap.WorkerUnboundAfter != unbound {
+					t.Fatalf("worker_unbound_after = %q, want %q", c.Reap.WorkerUnboundAfter, unbound)
 				}
 				if len(c.Reap.Disposable) != 1 || c.Reap.Disposable[0] != "report.draft.md" {
 					t.Fatalf("disposable = %v", c.Reap.Disposable)

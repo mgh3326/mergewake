@@ -483,7 +483,11 @@ type Reap struct {
 	Act           bool   `yaml:"act"`
 	RepoBudget    string `yaml:"repo_budget"`
 	WorktreeAfter string `yaml:"worktree_after"`
-	ScanAfter     string `yaml:"scan_after"`
+	// WorkerUnboundAfter is how long a wk/ worktree with no live owning job
+	// must be untouched before the unbound-worker rule may remove it. Empty
+	// means 72h; "0" or "off" disables the rule.
+	WorkerUnboundAfter string `yaml:"worker_unbound_after"`
+	ScanAfter          string `yaml:"scan_after"`
 	// LegacyEvery is how often the daemon runs the legacy sweep for a repo;
 	// "0" or "off" disables it. Empty means LegacyEveryDefault.
 	LegacyEvery string `yaml:"legacy_every"`
@@ -1231,6 +1235,12 @@ func validateReap(c *Config) error {
 	if _, e = OptionalDuration(c.Reap.WorktreeAfter); e != nil {
 		return e
 	}
+	if c.Reap.WorkerUnboundAfter == "" {
+		c.Reap.WorkerUnboundAfter = "72h"
+	}
+	if _, e = OptionalAge(c.Reap.WorkerUnboundAfter); e != nil {
+		return fmt.Errorf("reap.worker_unbound_after: %w", e)
+	}
 	if c.Reap.RepoBudget == "" {
 		c.Reap.RepoBudget = RepoBudgetDefault
 	}
@@ -1728,6 +1738,27 @@ func Duration(s string) (time.Duration, error) {
 // OptionalDuration parses a duration that may be zero: reap.worktree_after
 // uses zero for "no extra delay", which a positive-only parse would refuse.
 func OptionalDuration(s string) (time.Duration, error) {
+	d, e := time.ParseDuration(s)
+	if e != nil || d < 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return d, nil
+}
+
+// OptionalAge parses a duration that may be zero or "off" and also accepts
+// whole days ("3d"). Negative values are invalid.
+func OptionalAge(s string) (time.Duration, error) {
+	if s == "0" || strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		d, e := strconv.ParseInt(n, 10, 64)
+		// Bound the day count so the multiplication cannot wrap.
+		if e != nil || d < 0 || d > int64(math.MaxInt64/(24*time.Hour)) {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(d) * 24 * time.Hour, nil
+	}
 	d, e := time.ParseDuration(s)
 	if e != nil || d < 0 {
 		return 0, fmt.Errorf("invalid duration %q", s)
