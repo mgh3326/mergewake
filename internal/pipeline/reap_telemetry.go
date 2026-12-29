@@ -381,6 +381,12 @@ func (o timedHubOps) AllPanes(ctx context.Context) ([]reap.Pane, error) {
 	o.measure("all-panes", st)
 	return v, budgetCut(ctx, e, "host all-panes scan")
 }
+func (o timedHubOps) FreshAllPanes(ctx context.Context) ([]reap.Pane, error) {
+	st := time.Now()
+	v, err := freshAllPanes(ctx, o.Ops)
+	o.measure("all-panes", st)
+	return v, budgetCut(ctx, err, "host all-panes scan")
+}
 func (o timedHubOps) Inspect(ctx context.Context, path string) (*reap.Worktree, error) {
 	st := time.Now()
 	v, e := o.Ops.Inspect(ctx, path)

@@ -227,10 +227,19 @@ type reapHost struct {
 	rootResolved bool
 }
 
-// refreshPanes re-reads the full pane list so an in-use check runs on current
-// state, not the discovery snapshot, and inspects any newly seen cwds.
+// Local and ssh operations already read the full list on every call.
+func freshAllPanes(ctx context.Context, ops reap.Ops) ([]reap.Pane, error) {
+	if reader, ok := ops.(interface {
+		FreshAllPanes(context.Context) ([]reap.Pane, error)
+	}); ok {
+		return reader.FreshAllPanes(ctx)
+	}
+	return ops.AllPanes(ctx)
+}
+
+// refreshPanes checks the full pane list before removal and inspects new cwds.
 func (hs *reapHost) refreshPanes(ctx context.Context) error {
-	all, err := hs.ops.AllPanes(ctx)
+	all, err := freshAllPanes(ctx, hs.ops)
 	if err != nil {
 		return err
 	}
@@ -274,7 +283,7 @@ func (s *Service) hubClient(cfg config.ReapHub) (*reap.Hub, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reap.hub.token_file: %w", err)
 	}
-	hub := &reap.Hub{URL: origin, Client: client, Token: token}
+	hub := &reap.Hub{URL: origin, Client: client, Token: token, Now: s.now}
 	if cfg.CFFile != "" {
 		cf, err := reap.ReadEnvFile(cfg.CFFile)
 		if err != nil {
@@ -1542,8 +1551,8 @@ func (run *reapRun) inspectCandidate(ctx context.Context, c reapCandidate) bool 
 	case !run.matches(ctx, run.w, run.p):
 		run.rec.Result, run.rec.Reason = "skipped", "worktree-changed"
 	case c.hs.viaHub:
-		// Like the ssh path, a worktree a pane still uses waits:
-		// the pane list is re-read immediately before an acting
+		// A worktree a pane still uses waits. The hub list is
+		// checked for freshness before an acting
 		// removal, and the node re-checks once more at removal.
 		if c.hs.paneInUse(run.w.Path) {
 			run.rec.Result, run.rec.Reason = "skipped", "pane-in-use"

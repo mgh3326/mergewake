@@ -37,6 +37,7 @@ type orphanHubNode struct {
 	inspectError  string
 	panes         []reap.Pane
 	panesOK       bool
+	disconnected  bool
 	beforeInspect func(*http.Request)
 	// worktree.remove answers removeError as a node error, else removeAnswer
 	// (removed when nil); removeArgs keeps what each call sent.
@@ -63,10 +64,11 @@ func cleanOrphanHubNode(root string) *orphanHubNode {
 }
 
 type orphanHubFixture struct {
-	s     *Service
-	hosts []*reapHost
-	mu    sync.Mutex
-	calls []string
+	s           *Service
+	hosts       []*reapHost
+	mu          sync.Mutex
+	calls       []string
+	panesStatus int
 }
 
 func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanHubFixture {
@@ -85,9 +87,17 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/nodes/agents" {
 			record("panes")
+			if f.panesStatus != 0 {
+				w.WriteHeader(f.panesStatus)
+				return
+			}
 			var rows []map[string]any
 			for name, n := range nodes {
-				rows = append(rows, map[string]any{"machine_id": name, "state": "connected", "agents": []any{}, "panes": n.panes, "panes_ok": n.panesOK})
+				state := "connected"
+				if n.disconnected {
+					state = "disconnected"
+				}
+				rows = append(rows, map[string]any{"machine_id": name, "state": state, "agents": []any{}, "panes": n.panes, "panes_ok": n.panesOK})
 			}
 			write(map[string]any{"nodes": rows})
 			return
@@ -163,14 +173,72 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 		}
 	})
 	origin, client := hubTransport(t, handler)
+	hub := &reap.Hub{URL: origin, HTTP: client, Now: f.s.now}
 	for name, n := range nodes {
 		host := reap.Host{Name: name, WorkRoot: n.root}
 		f.s.Config.Hosts = append(f.s.Config.Hosts, host)
-		hub := &reap.Hub{URL: origin, HTTP: client}
 		f.hosts = append(f.hosts, &reapHost{host: host, viaHub: true, trees: map[string]*reap.Worktree{},
 			ops: timedHubOps{Ops: reap.HubHost{Hub: hub, Machine: name}}})
 	}
 	return f
+}
+
+func TestOrphanWorktreeHubRefreshBeforeRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		status       int
+	}{
+		{"new pane", "pane-in-use", 0},
+		{"failed refresh", "pane-scan-failed", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, n := detachedFixture(t)
+			ctx := context.Background()
+			ops := f.hosts[0].ops
+			if panes, err := ops.AllPanes(ctx); err != nil || len(panes) != 0 {
+				t.Fatalf("discovery: %v %v", panes, err)
+			}
+			f.s.Now = func() time.Time { return orphanHubNow.Add(time.Minute) }
+			n.panes = []reap.Pane{{ID: "p1", Cwd: orphanHubPath}}
+			f.panesStatus = tc.status
+			for range 2 {
+				rows, errs := detachedSweep{}.run(ctx, f)
+				if len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != tc.reason ||
+					(len(errs) != 0) != (tc.status != 0) || len(n.removeArgs) != 0 {
+					t.Fatalf("rows=%+v errors=%v removals=%v, want kept %s", rows, errs, n.removeArgs, tc.reason)
+				}
+			}
+			f.assertCalls(t, "panes", "node worktree.list", "node worktree.inspect", "panes", "node worktree.list", "node worktree.inspect")
+			if panes, err := ops.AllPanes(ctx); err != nil || len(panes) != 0 {
+				t.Fatalf("discovery changed: %v %v", panes, err)
+			}
+		})
+	}
+}
+
+func TestOrphanWorktreeHubRefreshDisconnectedHost(t *testing.T) {
+	a := detachOrphan(cleanOrphanHubNode("/a"))
+	b := detachOrphan(cleanOrphanHubNode("/b"))
+	f := newOrphanHubFixture(t, map[string]*orphanHubNode{"a": a, "b": b})
+	f.s.Config.Reap.OrphanWorktrees = config.OrphanWorktrees{Enabled: true, ActDetached: true}
+	ctx := context.Background()
+	for _, host := range f.hosts {
+		if _, err := host.ops.AllPanes(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.s.Now = func() time.Time { return orphanHubNow.Add(time.Minute) }
+	a.disconnected = true
+	rows, errs := detachedSweep{}.run(ctx, f)
+	if len(errs) != 1 || len(a.removeArgs) != 0 || len(b.removeArgs) != 1 {
+		t.Fatalf("rows=%+v errors=%v removals a=%v b=%v", rows, errs, a.removeArgs, b.removeArgs)
+	}
+	for _, row := range rows {
+		if row.Host == "a" && row.Result == "kept" && row.Reason == "pane-scan-failed" {
+			return
+		}
+	}
+	t.Fatalf("missing kept row for a: %+v", rows)
 }
 
 func (f *orphanHubFixture) sweep(ctx context.Context, acting, durable bool) (rows []reapReceipt, errs []error) {
@@ -536,7 +604,7 @@ type paneErrorOps struct {
 	errs *[]error
 }
 
-func (o paneErrorOps) AllPanes(context.Context) ([]reap.Pane, error) {
+func (o paneErrorOps) FreshAllPanes(context.Context) ([]reap.Pane, error) {
 	err := (*o.errs)[0]
 	*o.errs = (*o.errs)[1:]
 	return nil, err

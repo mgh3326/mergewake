@@ -132,7 +132,7 @@ func orphanJobNames(repo, path string) []string {
 	short := strings.TrimPrefix(base, repoSegment(repo)+".")
 	var names []string
 	for _, name := range []string{base, strings.TrimSuffix(base, "-checkout"), short, strings.TrimSuffix(short, "-checkout")} {
-		if reap.ValidJobName(name) && !slices.Contains(names, name) {
+		if reap.ValidJobName(name) && integrations.ValidJobRecordID(name) && !slices.Contains(names, name) {
 			names = append(names, name)
 		}
 	}

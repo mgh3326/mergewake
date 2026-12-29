@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestHubOrigin(t *testing.T) {
@@ -262,5 +264,121 @@ func TestHubWorktreeRemoveUntouched(t *testing.T) {
 		if len(*seen) != 1 || !reflect.DeepEqual((*seen)[0].body, want) {
 			t.Fatalf("%q: requests = %+v", code, *seen)
 		}
+	}
+}
+
+func connectedHubNode(machine, cwd string) map[string]any {
+	return map[string]any{
+		"machine_id": machine, "state": "connected", "agents": []any{},
+		"panes": []Pane{{ID: machine + ":p1", Cwd: cwd}}, "panes_ok": true,
+	}
+}
+
+func TestHubFreshAllPanesSharesOneAnswerWithinSixtySeconds(t *testing.T) {
+	hub, seen := fakeHub(t, func(hubRequest) (int, any) {
+		return http.StatusOK, map[string]any{"nodes": []any{
+			connectedHubNode("a", "/a"), connectedHubNode("b", "/b"),
+		}}
+	})
+	now := time.Unix(1_800_000_000, 0)
+	hub.Now = func() time.Time { return now }
+	a := HubHost{Hub: hub, Machine: "a"}
+	b := HubHost{Hub: hub, Machine: "b"}
+	ctx := t.Context()
+	if _, err := a.AllPanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(59 * time.Second)
+	for _, host := range []HubHost{a, b} {
+		if _, err := host.FreshAllPanes(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*seen) != 1 {
+		t.Fatalf("discovery and two checks made %d GETs, want 1", len(*seen))
+	}
+
+	now = now.Add(time.Second)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, host := range []HubHost{a, b} {
+		wg.Go(func() {
+			<-start
+			panes, err := host.FreshAllPanes(t.Context())
+			if err != nil || len(panes) != 1 || panes[0].Cwd != "/"+host.Machine {
+				t.Errorf("concurrent read: %+v %v", panes, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if len(*seen) != 2 {
+		t.Errorf("concurrent checks at 60 s made %d GETs, want 2 total", len(*seen))
+	}
+}
+
+func TestHubFreshAllPanesReusesFailureButNeverAsStaleSuccess(t *testing.T) {
+	status := http.StatusOK
+	hub, seen := fakeHub(t, func(hubRequest) (int, any) {
+		return status, map[string]any{"nodes": []any{connectedHubNode("a", "/a")}}
+	})
+	now := time.Unix(1_800_000_000, 0)
+	hub.Now = func() time.Time { return now }
+	host := HubHost{Hub: hub, Machine: "a"}
+	if _, err := host.AllPanes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	status = http.StatusServiceUnavailable
+	for range 2 {
+		if panes, err := host.FreshAllPanes(t.Context()); err == nil || panes != nil {
+			t.Fatalf("failed read answered stale panes: %+v %v", panes, err)
+		}
+		now = now.Add(30 * time.Second)
+	}
+	if len(*seen) != 2 {
+		t.Fatalf("failure within 60 s cost another GET, total %d", len(*seen))
+	}
+	status = http.StatusOK
+	if panes, err := host.FreshAllPanes(t.Context()); err != nil || len(panes) != 1 || len(*seen) != 3 {
+		t.Fatalf("retry after 60 s: panes=%v err=%v GETs=%d", panes, err, len(*seen))
+	}
+}
+
+func TestHubFreshAllPanesDoesNotReuseCallerCancellation(t *testing.T) {
+	for name, read := range map[string]func(HubHost, context.Context) ([]Pane, error){
+		"discovery": HubHost.AllPanes,
+		"refresh":   HubHost.FreshAllPanes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			entered := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-entered:
+					_ = json.NewEncoder(w).Encode(map[string]any{"nodes": []any{connectedHubNode("a", "/a")}})
+				default:
+					close(entered)
+					<-r.Context().Done()
+				}
+			}))
+			defer server.Close()
+			hub := &Hub{URL: server.URL, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }}
+			host := HubHost{Hub: hub, Machine: "a"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := read(host, ctx)
+				done <- err
+			}()
+			<-entered
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled read: %v", err)
+			}
+			if _, err := read(host, t.Context()); err != nil {
+				t.Fatalf("next caller inherited the cancellation: %v", err)
+			}
+		})
 	}
 }

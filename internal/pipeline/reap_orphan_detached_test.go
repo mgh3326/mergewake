@@ -79,7 +79,7 @@ func detachedFixture(t *testing.T, change ...func(*orphanHubNode)) (*orphanHubFi
 type detachedSweep struct {
 	notActing, notDurable bool
 	noReader              bool
-	jobs                  *orphanJobs
+	jobs                  reapJobs
 	recordErr             error
 }
 
@@ -262,17 +262,67 @@ func TestOrphanDetachedJobCheck(t *testing.T) {
 
 func TestOrphanJobNames(t *testing.T) {
 	for path, want := range map[string][]string{
-		"/work/mw-job":                   {"mw-job"},
-		"/work/mw-job-checkout":          {"mw-job-checkout", "mw-job"},
-		"/work/project.mw-job":           {"project.mw-job", "mw-job"},
-		"/work/project.mw-job-checkout":  {"project.mw-job-checkout", "project.mw-job", "mw-job-checkout", "mw-job"},
-		"/work/other.mw-job":             {"other.mw-job"},
-		"/work/project.-checkout":        {"project.-checkout", "project."},
-		"/work/mw-job-checkout-checkout": {"mw-job-checkout-checkout", "mw-job-checkout"},
+		"/work/mw-job":                    {"mw-job"},
+		"/work/mw-job-checkout":           {"mw-job-checkout", "mw-job"},
+		"/work/project.mw-job":            {"project.mw-job", "mw-job"},
+		"/work/project.mw-job-checkout":   {"project.mw-job-checkout", "project.mw-job", "mw-job-checkout", "mw-job"},
+		"/work/other.mw-job":              {"other.mw-job"},
+		"/work/project.-checkout":         {"project.-checkout", "project."},
+		"/work/mw-job-checkout-checkout":  {"mw-job-checkout-checkout", "mw-job-checkout"},
+		"/work/_scratch":                  nil,
+		"/work/fix+retry":                 nil,
+		"/work/project._scratch-checkout": {"project._scratch-checkout", "project._scratch"},
 	} {
 		if got := orphanJobNames(testRepo.Name, path); !slices.Equal(got, want) {
 			t.Errorf("%s: names = %q, want %q", path, got, want)
 		}
+	}
+}
+
+// handoffkeepOrphanJobs behaves like Handoffkeep.Job at the name boundary: an
+// id outside ValidJobRecordID is an error, not ErrJobNotFound.
+type handoffkeepOrphanJobs struct{ *orphanJobs }
+
+func (j handoffkeepOrphanJobs) Job(ctx context.Context, id string) (integrations.JobRecord, error) {
+	if !integrations.ValidJobRecordID(id) {
+		return integrations.JobRecord{}, errors.New("job ID invalid")
+	}
+	return j.orphanJobs.Job(ctx, id)
+}
+
+// A directory hk cannot even name is not a job record and never keeps its
+// checkout; valid names still keep it when live or unreadable.
+func TestOrphanDetachedJobNamesHKCannotHold(t *testing.T) {
+	failed := errors.New("handoffkeep HTTP 502")
+	for _, tc := range []struct {
+		name, dir string
+		jobs      *orphanJobs
+		verdict   string
+	}{
+		{name: "leading underscore", dir: "_scratch", verdict: "removed"},
+		{name: "plus", dir: "fix+retry", verdict: "removed"},
+		{name: "live job", dir: "candidate", jobs: &orphanJobs{recs: map[string]string{"candidate": "spawned"}}, verdict: "kept|job-active:spawned"},
+		{name: "valid name unreadable", dir: "candidate", jobs: &orphanJobs{errs: map[string]error{"candidate": failed}}, verdict: "kept|job-unreadable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, n := detachedFixture(t, func(n *orphanHubNode) { moveOrphan(n, tc.dir) })
+			jobs := tc.jobs
+			if jobs == nil {
+				jobs = &orphanJobs{}
+			}
+			rows, errs := detachedSweep{jobs: handoffkeepOrphanJobs{jobs}}.run(context.Background(), f)
+			if len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			if tc.verdict == "removed" {
+				assertVerdicts(t, rows, "would-remove||"+orphanHead, "removed||"+orphanHead)
+			} else {
+				assertVerdicts(t, rows, tc.verdict+"|"+orphanHead)
+				if len(n.removeArgs) != 0 {
+					t.Fatalf("removal asked: %v", n.removeArgs)
+				}
+			}
+		})
 	}
 }
 
