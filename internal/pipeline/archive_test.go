@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mgh3326/mergewake/internal/archive"
 	"github.com/mgh3326/mergewake/internal/config"
 	"github.com/mgh3326/mergewake/internal/hktest"
 	"github.com/mgh3326/mergewake/internal/integrations"
@@ -29,6 +30,7 @@ import (
 // tar, cat, rm) for real against temp dirs. hk is reached over HTTP
 // (hktest); an hk CLI call is recorded and refused.
 type archiveRunner struct {
+	failCheckoutListing bool
 	script              *scriptRunner
 	hkCLI               [][]string
 	calls               int
@@ -179,6 +181,9 @@ func (a *archiveRunner) Run(ctx context.Context, name string, args []string, inp
 	switch name {
 	case "herdr", "git":
 		return a.script.Run(ctx, name, args, input, dir)
+	}
+	if name == "sh" && a.failCheckoutListing && strings.Contains(strings.Join(args, " "), "find . -name .git") {
+		return nil, errors.New("listing failed")
 	}
 	if name == "sh" && a.vanishDuringRefresh != "" {
 		for i, arg := range args {
@@ -2359,5 +2364,372 @@ func TestReapArchiveDriveReadTimeoutRetriesAfterHour(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("job not archived after its sighting aged out: rows = %+v", f.rows(t))
+	}
+}
+
+func holdFixture(t *testing.T) archiveFixture {
+	f := newArchiveFixture(t, noAgents)
+	a := &f.s.Config.Reap.Archive
+	a.HoldFiles = []string{"*.glb", "*.patch"}
+	a.HoldCheckouts = true
+	a.HoldLane = "desk"
+	a.CachePaths = config.DefaultArchiveCachePaths
+	return f
+}
+
+func TestArchiveHoldRules(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  string
+	}{
+		{"drop", []string{"model.glb"}, "dropped"},
+		{"checkout", []string{"tree/.git", "KEEP-WHOLE"}, "held:checkout"},
+		{"listing-error", []string{"tree/.git"}, "find git metadata"},
+		{"marker", []string{"model.glb", "KEEP-WHOLE"}, "archived"},
+		{"except", []string{"model.glb"}, "archived"},
+		{"file", []string{"data/Model.GLB"}, "held:file"},
+		{"other", []string{"node_modules/tree/.git", "node_modules/data.glb", "env/pyvenv.cfg", "env/a.patch"}, "archived"},
+		{"both", []string{"tree/.git", "a.patch"}, "held:checkout,file"},
+		{"except-tree", []string{"tree/.git", "a.glb"}, "held:checkout"},
+		{"root", []string{".git"}, "held:checkout"},
+		{"defaults", []string{"tree/.git", "a.glb", "b.patch"}, "archived"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := holdFixture(t)
+			a := &f.s.Config.Reap.Archive
+			a.HoldFilesExcept = []string{"except*"}
+			a.MediaKeep = []string{"file"}
+			a.Drop = []config.ArchiveDrop{{Host: "local", Glob: "drop"}}
+			if tc.name == "defaults" {
+				a.HoldFiles = nil
+				a.HoldFilesExcept = nil
+				a.HoldLane = ""
+				a.HoldCheckouts = false
+			}
+			dir := jobDir(t, f.jobs, tc.name, 48*time.Hour)
+			for _, name := range tc.files {
+				writeFile(t, filepath.Join(dir, name), "")
+			}
+			if tc.name == "listing-error" {
+				f.run.failCheckoutListing = true
+			}
+			err := f.s.ArchiveJobs(context.Background(), "", 0, Options{})
+			if (err != nil) != (tc.name == "listing-error") || !strings.Contains(f.out.String(), tc.want) {
+				t.Fatalf("want %s, got %v %s", tc.want, err, f.out)
+			}
+			_, statErr := os.Stat(dir)
+			if tc.want == "archived" || tc.want == "dropped" {
+				if !os.IsNotExist(statErr) {
+					t.Fatal("source kept")
+				}
+				if tc.name == "defaults" {
+					if !strings.Contains(f.out.String(), `"deleted":true`) || len(f.hk.Documents()) != 1 {
+						t.Fatal(f.out)
+					}
+					for _, name := range []string{"a.glb", "b.patch"} {
+						matched := false
+						err := filepath.WalkDir(f.drive, func(p string, d os.DirEntry, err error) error {
+							if err == nil && d.Name() == name {
+								matched = true
+							}
+							return err
+						})
+						if err != nil || !matched {
+							t.Fatalf("missing %s: %v", name, err)
+						}
+					}
+				}
+			} else {
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				f.checkHeldSource(t)
+			}
+		})
+	}
+}
+
+func (f archiveFixture) checkHeldSource(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(f.drive); !os.IsNotExist(err) {
+		t.Fatalf("Drive touched: %v", err)
+	}
+	for key := range f.hk.Documents() {
+		if strings.HasPrefix(key, "archive/") {
+			t.Fatalf("published %s", key)
+		}
+	}
+}
+
+func TestArchiveHoldNotices(t *testing.T) {
+	f := holdFixture(t)
+	n := f.s.Notifier.(*fakeNotifier)
+	for _, job := range []string{"one", "two", "three"} {
+		dir := jobDir(t, f.jobs, job, 48*time.Hour)
+		writeFile(t, filepath.Join(dir, "foo.PATCH"), "diff")
+		if job != "three" {
+			writeFile(t, filepath.Join(dir, "events", "00001-job.claim.json"), `{"payload":{"owner_lane":"old"}}`)
+			writeFile(t, filepath.Join(dir, "events", "00002-job.claim.json"), `{"payload":{"owner_lane":"owner"}}`)
+		}
+	}
+	run := func(o Options) error { return f.s.ArchiveJobs(context.Background(), "", 0, o) }
+	for _, o := range []Options{{DryRun: true}, {Shadow: true}} {
+		if err := run(o); err != nil || n.count != 0 || f.hkCalls() != 0 {
+			t.Fatalf("preview: %v %+v", err, n.events)
+		}
+	}
+	n.err = errors.New("offline")
+	if err := run(Options{}); err == nil || len(f.hk.Documents()) != 0 {
+		t.Fatalf("failed delivery: %v", err)
+	}
+	n.err = nil
+	if err := run(Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n.count != 2 || n.events[0].Lane != "desk" || n.events[1].Lane != "owner" || n.events[1].Type != "order" || len(f.hk.Documents()) != 3 {
+		t.Fatalf("%+v %+v", n.events, f.hk.Documents())
+	}
+	for _, job := range []string{"one", "two"} {
+		doc := f.hk.Documents()["archive-held/local/"+job]
+		if !strings.Contains(n.events[1].Text, job) || !strings.Contains(doc.Body, n.events[1].ID) || !strings.Contains(doc.Body, "foo.PATCH") {
+			t.Fatalf("%+v %+v", doc, n.events)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := run(Options{}); err != nil || n.count != 2 {
+			t.Fatalf("duplicate: %v %+v", err, n.events)
+		}
+		f.s.Config.StateDir = t.TempDir()
+	}
+	if !strings.Contains(f.out.String(), `"held":3`) {
+		t.Fatal(f.out)
+	}
+	f.checkHeldSource(t)
+}
+
+func TestReapArchiveHoldRelease(t *testing.T) {
+	f := holdFixture(t)
+	now := time.Now().Add(48 * time.Hour)
+	f.s.Now = func() time.Time { return now }
+	for _, job := range []string{"marker", "gone", "checkout"} {
+		dir := jobDir(t, f.jobs, job, 48*time.Hour)
+		writeFile(t, filepath.Join(dir, "model.glb"), "model")
+		if job == "checkout" {
+			writeFile(t, filepath.Join(dir, "tree", ".git"), "gitdir: missing")
+		}
+		f.withJobs(t, map[string]string{job: "completed"})
+		f.seedArchive(t, job, "skipped", "awaiting-min-age", now.Add(-36*time.Hour))
+	}
+	run := func() {
+		t.Helper()
+		if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	if len(f.rows(t)) != 6 || len(f.hk.Documents()) != 3 {
+		t.Fatalf("%+v %v", f.rows(t), f.hk.Documents())
+	}
+	f.checkHeldSource(t)
+	for _, job := range []string{"marker", "checkout"} {
+		writeFile(t, filepath.Join(f.jobs, job, "KEEP-WHOLE"), "")
+	}
+	if err := os.Remove(filepath.Join(f.jobs, "gone", "model.glb")); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(23 * time.Hour)
+	run()
+	if len(f.rows(t)) != 6 {
+		t.Fatal(f.rows(t))
+	}
+	now = now.Add(time.Hour)
+	run()
+	for _, job := range []string{"marker", "gone", "checkout"} {
+		_, err := os.Stat(filepath.Join(f.jobs, job))
+		if (job == "checkout" && err != nil) || (job != "checkout" && !os.IsNotExist(err)) {
+			t.Fatalf("%s: %v %+v", job, err, f.rows(t))
+		}
+	}
+}
+
+func TestArchiveHoldResume(t *testing.T) {
+	f := holdFixture(t)
+	dir := jobDir(t, f.jobs, "resume", 48*time.Hour)
+	writeFile(t, filepath.Join(dir, "asset.glb"), "asset")
+	f.s.Config.Reap.Archive.HoldFiles = nil
+	f.s.Runner = &archiveFailDeleteRunner{base: f.run}
+	if err := f.s.ArchiveJobs(context.Background(), "", 0, Options{}); err == nil || len(f.hk.Documents()) != 1 {
+		t.Fatalf("publish: %v", err)
+	}
+	f.s.Runner = f.run
+	f.s.Config.Reap.Archive.HoldFiles = []string{"*.glb"}
+	f.out.Reset()
+	if err := f.s.ArchiveJobs(context.Background(), "", 0, Options{}); err != nil || !strings.Contains(f.out.String(), "held:file") {
+		t.Fatalf("resume: %v %s", err, f.out)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestArchiveHoldReceiptFailure(t *testing.T) {
+	for _, method := range []string{"GET", "PUT", "disabled"} {
+		t.Run(method, func(t *testing.T) {
+			f := holdFixture(t)
+			dir := jobDir(t, f.jobs, "notice", 48*time.Hour)
+			writeFile(t, filepath.Join(dir, "asset.glb"), "asset")
+			n := f.s.Notifier.(*fakeNotifier)
+			if method == "disabled" {
+				f.s.Notifier = integrations.Noop{}
+			} else {
+				f.hk.Fail(method+" /v1/documents/{key}", 500, "unavailable")
+			}
+			err := f.s.ArchiveJobs(context.Background(), "", 0, Options{})
+			if err == nil || !strings.Contains(f.out.String(), `"errors":1`) || len(f.hk.Documents()) != 0 || (n.count == 1) != (method == "PUT") {
+				t.Fatalf("%v %+v %s", err, n.events, f.out)
+			}
+			if method == "PUT" {
+				if err := f.s.ArchiveJobs(context.Background(), "", 0, Options{}); err == nil || n.count != 2 || n.events[0].ID != n.events[1].ID {
+					t.Fatalf("retry: %v %+v", err, n.events)
+				}
+			}
+		})
+	}
+}
+
+func TestArchiveHoldOverflow(t *testing.T) {
+	f := holdFixture(t)
+	n := f.s.Notifier.(*fakeNotifier)
+	var jobs []heldJob
+	for i := 0; i < 30; i++ {
+		jobs = append(jobs, heldJob{"local", fmt.Sprintf("wk-%03d-%s", i, strings.Repeat("x", 80)), &archive.Hold{Lane: "desk", Kinds: "file"}})
+	}
+	for i := 1; i <= 2; i++ {
+		if errs := f.s.notifyArchiveHolds(context.Background(), jobs); len(errs) != 0 || n.count != i || len(n.events[i-1].Text) > 2048 {
+			t.Fatalf("%v %+v", errs, n.events)
+		}
+		if i == 1 && (len(f.hk.Documents()) >= 30 || !strings.Contains(n.events[0].Text, fmt.Sprintf("%d개", 30-len(f.hk.Documents())))) {
+			t.Fatal(n.events)
+		}
+	}
+	if len(f.hk.Documents()) != 30 {
+		t.Fatalf("receipts: %d", len(f.hk.Documents()))
+	}
+	jobs[0].Started = time.Now().Add(time.Hour)
+	if errs := f.s.notifyArchiveHolds(context.Background(), jobs); len(errs) != 0 || n.count != 3 || !strings.Contains(n.events[2].Text, jobs[0].Job) {
+		t.Fatalf("reuse: %v %+v", errs, n.events)
+	}
+}
+
+func TestArchiveMarkerPreservesUncopiedMatches(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		cap        int64
+	}{
+		{"oversized", "model.glb", 128},
+		{"credential", "keys/model.glb", 0},
+		{"excluded-checkout", "tree/model.glb", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := holdFixture(t)
+			a := &f.s.Config.Reap.Archive
+			a.DriveMaxFileBytes = tc.cap
+			a.HoldCheckouts = false
+			dir := jobDir(t, f.jobs, tc.name, 48*time.Hour)
+			if tc.name == "excluded-checkout" {
+				writeFile(t, filepath.Join(dir, "tree", ".git"), "gitdir: missing")
+			}
+			file := filepath.Join(dir, tc.file)
+			writeFile(t, file, strings.Repeat("a", 129))
+			writeFile(t, filepath.Join(dir, "KEEP-WHOLE"), "")
+			if err := f.s.ArchiveJobs(context.Background(), "", 0, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(file); err != nil || !strings.Contains(f.out.String(), "held:file") {
+				t.Fatalf("source %v, rows %s", err, f.out)
+			}
+			f.checkHeldSource(t)
+			n := f.s.Notifier.(*fakeNotifier)
+			if n.count != 1 || !strings.Contains(n.events[0].Text, "제외") || !strings.Contains(n.events[0].Text, "크기") {
+				t.Fatalf("notice: %+v", n.events)
+			}
+		})
+	}
+}
+
+func TestReapArchiveHoldPending(t *testing.T) {
+	for _, mode := range []string{"offline", "shadow", "read-error", "overflow"} {
+		t.Run(mode, func(t *testing.T) {
+			f := holdFixture(t)
+			n := f.s.Notifier.(*fakeNotifier)
+			now := time.Now().Add(48 * time.Hour)
+			f.s.Now = func() time.Time { return now }
+			const job = "pending"
+			dir := jobDir(t, f.jobs, job, 48*time.Hour)
+			writeFile(t, filepath.Join(dir, "model.glb"), "model")
+			f.withJobs(t, map[string]string{job: "completed"})
+			f.seedArchive(t, job, "skipped", "awaiting-min-age", now.Add(-36*time.Hour))
+			if mode == "offline" {
+				n.err = errors.New("offline")
+			}
+			if mode == "read-error" {
+				f.hk.Fail("GET /v1/documents/{key}", 500, "unavailable")
+			}
+			if mode == "overflow" {
+				// A hold recorded on a pass whose message filled up before this job.
+				row := reapReceipt{
+					Action: "archive-job", Repo: testRepo.Name, Host: "local", Job: job,
+					Result: "skipped", Reason: "held:file",
+					Hold: &archive.Hold{Lane: "desk", Kinds: "file", Paths: []string{"model.glb"}, Total: 1},
+				}
+				if err := f.s.reapNote(row, false); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				err := f.s.Reap(context.Background(), testRepo, 0, Options{Shadow: mode == "shadow"})
+				if (err != nil) != (mode != "shadow") || len(f.hk.Documents()) != 0 || n.count != 0 {
+					t.Fatalf("first: %v %+v", err, n.events)
+				}
+			}
+			n.err = nil
+			if mode == "read-error" {
+				f.hk = hktest.New(t) // The receipt store is reachable again.
+			}
+			now = now.Add(time.Minute)
+			f.run.failCheckoutListing = true
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != 1 || len(f.hk.Documents()) != 1 {
+				t.Fatalf("retry: %v %+v %+v", err, n.events, f.rows(t))
+			}
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != 1 {
+				t.Fatalf("duplicate: %v %+v", err, n.events)
+			}
+			f.checkHeldSource(t)
+		})
+	}
+}
+
+func TestArchiveHoldReusedNameEventID(t *testing.T) {
+	f := holdFixture(t)
+	n := f.s.Notifier.(*fakeNotifier)
+	now := time.Now().UTC().Truncate(time.Second)
+	f.s.Now = func() time.Time { return now }
+	jobs := []heldJob{{"local", "same", &archive.Hold{Lane: "desk", Kinds: "file", Started: now.Add(-time.Hour)}}}
+	send := func() {
+		t.Helper()
+		if errs := f.s.notifyArchiveHolds(context.Background(), jobs); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+	}
+	send()
+	jobs[0].Started = now.Add(time.Second)
+	now = now.Add(time.Minute)
+	send()
+	if n.count != 2 || n.events[0].ID == n.events[1].ID {
+		t.Fatalf("reused ID: %+v", n.events)
+	}
+	send()
+	if n.count != 2 {
+		t.Fatalf("duplicate: %+v", n.events)
 	}
 }

@@ -54,6 +54,7 @@ type reapReceipt struct {
 	// repository error, when the hub cannot serve the row's host. Never persisted.
 	hostSkip error `json:"-"`
 
+	Hold    *archive.Hold   `json:"hold,omitempty"`
 	Archive *archive.Result `json:"archive,omitempty"` // Drive dir, hk ids and excluded files of an archive
 
 	// RetryAfter is the deadline of a kept not-closable row's backoff. A later
@@ -1035,6 +1036,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		Removed  int    `json:"removed"`
 		Deleted  int    `json:"branches_deleted"`
 		Archived int    `json:"jobs_archived"`
+		Held     int    `json:"held"`
 		Skipped  int    `json:"skipped"`
 		ErrCount int    `json:"errors"`
 		// JobRecords is what the third discovery source reached: the job
@@ -1044,7 +1046,7 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		// ShareCut names the stage whose budget share ended before its work
 		// did while the pass still had budget; the pass itself completed.
 		ShareCut string `json:"share_cut,omitempty"`
-	}{"reap", r.Name, !run.acting, run.scanned, run.planned, run.removed, run.deleted, run.archived, run.skipped, len(run.errs), run.reach, passState.shareCut()}
+	}{"reap", r.Name, !run.acting, run.scanned, run.planned, run.removed, run.deleted, run.archived, run.held, run.skipped, len(run.errs), run.reach, passState.shareCut()}
 	return errors.Join(append(run.errs, s.audit(r.Name, auditReap, result, o.DryRun))...)
 }
 
@@ -1150,6 +1152,9 @@ func (run *reapRun) scanHosts(ctx context.Context) *stepEnd {
 // it appends every "error" row itself, so no row-level failure can be missing
 // from the summary.
 func (run *reapRun) noteErr(v reapReceipt) error {
+	if v.Hold != nil {
+		run.held++
+	}
 	switch v.Result {
 	case "would-remove", "would-delete", "would-archive", "would-abandon":
 		run.planned++
@@ -1764,8 +1769,8 @@ type reapRun struct {
 	ancestry       map[ancestryKey]bool
 	ancestryFailed map[int]bool
 
-	errs                                                  []error
-	scanned, planned, removed, deleted, skipped, archived int
+	errs                                                        []error
+	scanned, planned, removed, deleted, skipped, archived, held int
 
 	// The merged PR being swept, its worktrees, and the one being removed.
 	p     github.Pull
