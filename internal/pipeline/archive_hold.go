@@ -35,7 +35,7 @@ func (j heldJob) told(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	var prior holdNotice
-	if json.Unmarshal([]byte(body), &prior) != nil || prior.Time.IsZero() {
+	if json.Unmarshal([]byte(body), &prior) != nil || prior.Hold == nil || prior.Time.IsZero() {
 		return false, errors.New("invalid archive hold receipt")
 	}
 	return prior.Started.Equal(j.Started), nil
