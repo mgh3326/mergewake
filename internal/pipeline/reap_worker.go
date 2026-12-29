@@ -1121,9 +1121,10 @@ func terminalJobState(state string) bool {
 
 // remove is the one removal path: re-read the pane list, revalidate the whole
 // candidate identity through the node, then ask the node's guarded removal
-// with the disposable list and the candidate's expendable globs. A refusal is a row with its reason; nothing is
-// deleted here, so a refused removal leaves the checkout, draft included. A
-// budget cut in either read returns nil, as in evaluate.
+// with the disposable list and the candidate's expendable globs. A refusal is
+// a row with its reason; nothing is deleted here, so a refused removal leaves
+// the checkout, draft included. A budget cut in either read returns nil, as in
+// evaluate.
 func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
 	keep := func(reason string) *reapReceipt {
 		rec.Result, rec.Reason = "skipped", reason
