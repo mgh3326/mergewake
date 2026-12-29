@@ -25,7 +25,9 @@ import (
 // node mapping or no guarded removal keeps its checkouts and records why.
 // A merged PR's worktree goes when the watch verdict for its merge commit is
 // healthy, or when a revert's own follow-up is green; an unmerged one goes when
-// its PR is closed (or absent) and the hk job on its branch is terminal.
+// its PR is closed (or absent) and the hk job on its branch is terminal, or,
+// with no job that could own it live, once it has been untouched for
+// reap.worker_unbound_after.
 
 // workerBranchPrefix marks a worker's own worktree branch. The job name after
 // the slash binds the checkout to its hk job record.
@@ -675,7 +677,8 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	if reason := paneUse(hs, c.path); reason != "" {
 		return keep(reason)
 	}
-	unboundWhy := ""
+	// unbound is the no-owning-job verdict the unbound-worker rule took over.
+	unbound := ""
 	switch {
 	case open[c.branch]:
 		return keep("open-pr")
@@ -690,24 +693,15 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	default:
 		// A closed-unmerged PR or none at all: the job has to be over.
 		reason, cut := w.unmerged(ctx, hs, c, p, errs)
+		if !cut && w.unboundAfter > 0 && workerUnboundReason(reason) {
+			unbound = reason
+			reason, cut = w.unboundLiveness(ctx, c, p, errs)
+		}
 		if cut {
 			return nil
 		}
 		if reason != "" {
-			if w.unboundAfter == 0 || !workerUnboundReason(reason) {
-				return keep(reason)
-			}
-			unboundWhy = reason
-			reason, notLive, cut := w.unboundLiveness(ctx, c, p, errs)
-			if cut {
-				return nil
-			}
-			if reason != "" {
-				return keep(reason)
-			}
-			if !notLive {
-				return keep(unboundWhy)
-			}
+			return keep(reason)
 		}
 	}
 	reason, cut := w.openSince(ctx, c.branch, errs)
@@ -717,17 +711,24 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	if reason != "" {
 		return keep(reason)
 	}
-	if unboundWhy != "" {
-		reason, cut = w.unboundEvidence(ctx, hs, c, unboundWhy, errs)
-		if cut {
-			return nil
-		}
-		if reason != "" {
-			return keep(reason)
-		}
-		return w.removeWithReason(ctx, hs, c, &rec, errs, "unbound:"+unboundWhy)
+	if unbound == "" {
+		return w.remove(ctx, hs, c, &rec, errs)
 	}
-	return w.remove(ctx, hs, c, &rec, errs)
+	// Read last: it is the dearest check, and a pass that does not act reads it
+	// too, so a would-remove row is true to the rule.
+	reason, cut = w.unboundEvidence(ctx, hs, c, unbound, errs)
+	if cut {
+		return nil
+	}
+	if reason != "" {
+		return keep(reason)
+	}
+	out := w.remove(ctx, hs, c, &rec, errs)
+	// A refusal keeps the guard's own reason.
+	if out != nil && (out.Result == "removed" || out.Result == "would-remove") {
+		out.Reason = "unbound:" + unbound
+	}
+	return out
 }
 
 // headPullLister asks GitHub for one branch's open PRs.
@@ -958,18 +959,6 @@ func workerUnboundReason(reason string) bool {
 	return false
 }
 
-// workerUnboundJob is one hk job lookup for the unbound rule: missing is hk's
-// own not-found answer, and unreadable is any other failed read.
-type workerUnboundJob struct {
-	state      string
-	missing    bool
-	unreadable bool
-}
-
-func (j workerUnboundJob) live() bool {
-	return !j.missing && !j.unreadable && !terminalJobState(j.state)
-}
-
 func jobActiveReason(state string) string {
 	if state == "" {
 		return "job-active:unknown"
@@ -977,80 +966,55 @@ func jobActiveReason(state string) string {
 	return "job-active:" + state
 }
 
-// unboundJob reads one job record for unboundLiveness. A budget cut is a cut
-// of the candidate's whole judgment, as in unmerged.
-func (w *workerPass) unboundJob(ctx context.Context, job string, errs *[]error) (workerUnboundJob, bool) {
-	if job == "" {
-		return workerUnboundJob{missing: true}, false
-	}
-	if w.records == nil {
-		return workerUnboundJob{unreadable: true}, false
-	}
-	rec, err := w.records.job(ctx, job)
-	switch {
-	case errors.Is(err, integrations.ErrJobNotFound):
-		return workerUnboundJob{missing: true}, false
-	case cutRead(ctx, err, "job "+job, "hk job lookup", errs):
-		return workerUnboundJob{}, true
-	case err != nil:
-		return workerUnboundJob{unreadable: true}, false
-	}
-	return workerUnboundJob{state: rec.State}, false
-}
-
-// unboundLiveness is the job part of the unbound-worker decision table. The
-// PR's bound job is considered first, then the job the branch names; a live
-// either one keeps the checkout. A missing job, and a branch whose slug is no
-// valid job, simply is not live. notLive reports that neither job can own the
-// checkout now, so the inexpensive GitHub and node evidence checks may run.
-func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, errs *[]error) (reason string, notLive, cut bool) {
-	boundJob := ""
-	bindingUnread := false
+// unboundLiveness is the job part of the unbound-worker rule: the PR's bound
+// job, then the job the branch names, each on any host. It returns a keep
+// reason, or "" when neither is live: hk does not have it, or its state is
+// terminal. It returns as merged does.
+func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
+	var bound reapBinding
+	var bindErr error
 	if p != nil {
-		bound, err := w.s.reapBind(ctx, w.r, *p)
-		if cutRead(ctx, err, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
-			return "", false, true
-		}
-		if err != nil {
-			bindingUnread = true
-		} else {
-			boundJob = bound.Job
+		bound, bindErr = w.s.reapBind(ctx, w.r, *p)
+		if cutRead(ctx, bindErr, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
+			return "", true
 		}
 	}
-	var bound, branch workerUnboundJob
-	if boundJob != "" {
-		var jobCut bool
-		bound, jobCut = w.unboundJob(ctx, boundJob, errs)
-		if jobCut {
-			return "", false, true
+	branchJob := c.job
+	if !reap.ValidJobName(branchJob) {
+		branchJob = ""
+	}
+	unread := false
+	for _, job := range []string{bound.Job, branchJob} {
+		switch {
+		case job == "":
+			continue
+		case w.records == nil:
+			unread = true
+			continue
 		}
-		if bound.live() {
-			return jobActiveReason(bound.state), false, false
+		rec, err := w.records.job(ctx, job)
+		switch {
+		case errors.Is(err, integrations.ErrJobNotFound):
+		case cutRead(ctx, err, "job "+job, "hk job lookup", errs):
+			return "", true
+		case err != nil:
+			unread = true
+		case !terminalJobState(rec.State):
+			return jobActiveReason(rec.State), false
 		}
 	}
-	if c.job != "" && reap.ValidJobName(c.job) {
-		var jobCut bool
-		branch, jobCut = w.unboundJob(ctx, c.job, errs)
-		if jobCut {
-			return "", false, true
-		}
-		if branch.live() {
-			return jobActiveReason(branch.state), false, false
-		}
+	switch {
+	case unread:
+		return "job-unreadable", false
+	case bindErr != nil:
+		return "job-binding-error", false
 	}
-	if bound.unreadable || branch.unreadable {
-		return "job-unreadable", false, false
-	}
-	if bindingUnread {
-		return "job-binding-error", false, false
-	}
-	return "", true, false
+	return "", false
 }
 
-// unboundEvidence is the node-evidence part of the unbound-worker decision
-// table. It runs only after job liveness and the fresh open-PR check, and its
-// keep reasons carry the original verdict before the first colon as the kept
-// count requires.
+// unboundEvidence is the node-evidence part of the unbound-worker rule. Its
+// keep reasons carry why, the verdict the rule took over, before the first ':',
+// which is what the kept count reads. It returns as merged does.
 func (w *workerPass) unboundEvidence(ctx context.Context, hs *reapHost, c workerCand, why string, errs *[]error) (reason string, cut bool) {
 	inspector, ok := hs.ops.(reap.WorktreeEvidenceInspector)
 	if !ok {
@@ -1080,15 +1044,9 @@ func (w *workerPass) unboundEvidence(ctx context.Context, hs *reapHost, c worker
 		return why + ":process-scan-unavailable", false
 	case *evidence.ProcessInUse:
 		return why + ":process-in-use", false
-	}
-	if evidence.TouchedAt == 0 {
+	case evidence.TouchedAt == 0 || time.Unix(evidence.TouchedAt, 0).After(w.now):
 		return why + ":age-unknown", false
-	}
-	touched := time.Unix(evidence.TouchedAt, 0)
-	if touched.After(w.now) {
-		return why + ":age-unknown", false
-	}
-	if w.now.Sub(touched) < w.unboundAfter {
+	case w.now.Sub(time.Unix(evidence.TouchedAt, 0)) < w.unboundAfter:
 		return why + ":too-young", false
 	}
 	return "", false
@@ -1121,12 +1079,6 @@ func terminalJobState(state string) bool {
 // deleted here, so a refused removal leaves the checkout, draft included. A
 // budget cut in either read returns nil, as in evaluate.
 func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
-	return w.removeWithReason(ctx, hs, c, rec, errs, "")
-}
-
-// removeWithReason is remove with successReason recorded only on a removal or
-// plan. A refusal keeps the precise reason the guard or revalidation returned.
-func (w *workerPass) removeWithReason(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error, successReason string) *reapReceipt {
 	keep := func(reason string) *reapReceipt {
 		rec.Result, rec.Reason = "skipped", reason
 		return rec
@@ -1138,7 +1090,7 @@ func (w *workerPass) removeWithReason(ctx context.Context, hs *reapHost, c worke
 		return keep("hub-guard-unavailable")
 	}
 	if !w.acting {
-		rec.Result, rec.Reason = "would-remove", successReason
+		rec.Result, rec.Reason = "would-remove", ""
 		return rec
 	}
 	// The pane list is a stale snapshot by now; a worker spawned into the
@@ -1184,7 +1136,7 @@ func (w *workerPass) removeWithReason(ctx context.Context, hs *reapHost, c worke
 	rec.Files = result.Files
 	switch result.Outcome {
 	case "removed":
-		rec.Result, rec.Reason = "removed", successReason
+		rec.Result = "removed"
 	case "dirty":
 		rec.Result, rec.Reason = "skipped", "dirty"
 	case "unmerged-or-unpushed", "unpushed":

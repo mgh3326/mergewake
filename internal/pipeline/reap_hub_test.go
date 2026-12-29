@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,7 +60,11 @@ type fakeReapHub struct {
 	closeFails    int
 	// evidence maps a cwd to the evidence object worktree.inspect returns for
 	// an evidence read; a cwd it does not name has no evidence object.
-	evidence map[string]map[string]any
+	// evidenceErr makes that read of a cwd answer a node error code, and
+	// evidenceWorktree replaces fields of the worktree the read reports.
+	evidence         map[string]map[string]any
+	evidenceErr      map[string]string
+	evidenceWorktree map[string]map[string]any
 	// commons maps a cwd to the common git dir worktree.inspect reports for it
 	// (/repo/.git when absent); lists holds each common's worktree.list rows,
 	// served listPage rows at a time (all at once when zero) behind an offset
@@ -258,7 +263,15 @@ func (h *fakeReapHub) handler(t *testing.T) http.Handler {
 				result = map[string]any{"worktree": map[string]any{"path": top, "branch": branch, "head": head, "origin_url": origin, "common": common}}
 			}
 			if _, asked := body["args"].(map[string]any)["evidence"]; asked {
-				if evidence := h.evidence[body["args"].(map[string]any)["cwd"].(string)]; evidence != nil {
+				cwd := body["args"].(map[string]any)["cwd"].(string)
+				if code := h.evidenceErr[cwd]; code != "" {
+					h.answerError(w, "worktree.inspect", code)
+					return
+				}
+				if wt, _ := result.(map[string]any)["worktree"].(map[string]any); wt != nil {
+					maps.Copy(wt, h.evidenceWorktree[cwd])
+				}
+				if evidence := h.evidence[cwd]; evidence != nil {
 					result.(map[string]any)["evidence"] = evidence
 				}
 			}

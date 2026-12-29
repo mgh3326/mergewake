@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -478,9 +479,9 @@ const LegacyEveryDefault = "24h"
 // RepoBudgetDefault limits one repository's reap work in each daemon pass.
 const RepoBudgetDefault = "3m"
 
-// DefaultWorkerUnboundAfter is how long an unbound worker worktree must be
-// untouched when reap.worker_unbound_after is unset.
-const DefaultWorkerUnboundAfter = 72 * time.Hour
+// WorkerUnboundAfterDefault is how long a worker worktree with no live owning
+// job must be untouched when reap.worker_unbound_after is unset.
+const WorkerUnboundAfterDefault = "72h"
 
 type Reap struct {
 	Enabled       bool   `yaml:"enabled"`
@@ -1240,7 +1241,7 @@ func validateReap(c *Config) error {
 		return e
 	}
 	if c.Reap.WorkerUnboundAfter == "" {
-		c.Reap.WorkerUnboundAfter = "72h"
+		c.Reap.WorkerUnboundAfter = WorkerUnboundAfterDefault
 	}
 	if _, e = c.Reap.WorkerUnboundAfterOrDefault(); e != nil {
 		return fmt.Errorf("reap.worker_unbound_after: %w", e)
@@ -1750,33 +1751,17 @@ func OptionalDuration(s string) (time.Duration, error) {
 }
 
 // WorkerUnboundAfterOrDefault parses reap.worker_unbound_after, applying its
-// 72h default to an unset value. Zero and "off" disable the rule.
+// default to an unset value and accepting whole days ("3d"). Zero, which "0"
+// and "off" spell, turns the rule off; a negative value is invalid.
 func (r Reap) WorkerUnboundAfterOrDefault() (time.Duration, error) {
-	if r.WorkerUnboundAfter == "" {
-		return DefaultWorkerUnboundAfter, nil
-	}
-	return OptionalAge(r.WorkerUnboundAfter)
-}
-
-// OptionalAge parses a duration that may be zero or "off" and also accepts
-// whole days ("3d"). Negative values are invalid.
-func OptionalAge(s string) (time.Duration, error) {
-	if s == "0" || strings.EqualFold(s, "off") {
+	v := cmp.Or(r.WorkerUnboundAfter, WorkerUnboundAfterDefault)
+	switch {
+	case v == "0" || strings.EqualFold(v, "off"):
 		return 0, nil
+	case strings.HasSuffix(v, "d"):
+		return Age(v)
 	}
-	if n, ok := strings.CutSuffix(s, "d"); ok {
-		d, e := strconv.ParseInt(n, 10, 64)
-		// Bound the day count so the multiplication cannot wrap.
-		if e != nil || d < 0 || d > int64(math.MaxInt64/(24*time.Hour)) {
-			return 0, fmt.Errorf("invalid duration %q", s)
-		}
-		return time.Duration(d) * 24 * time.Hour, nil
-	}
-	d, e := time.ParseDuration(s)
-	if e != nil || d < 0 {
-		return 0, fmt.Errorf("invalid duration %q", s)
-	}
-	return d, nil
+	return OptionalDuration(v)
 }
 
 // Age parses a positive duration that also accepts whole days ("14d").
