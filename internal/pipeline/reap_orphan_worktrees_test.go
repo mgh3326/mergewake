@@ -215,7 +215,7 @@ func runOrphanFixture(f orphanFixture, act bool) ([]reapReceipt, string, []error
 	var errs []error
 	var output bytes.Buffer
 	f.s.Out = &output
-	errs = append(errs, f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, act, true, func(r reapReceipt) {
+	errs = append(errs, f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, act, true, orphanDetached{}, func(r reapReceipt) {
 		rows = append(rows, r)
 		if err := f.s.reapNote(r, false); err != nil {
 			errs = append(errs, err)
@@ -276,7 +276,7 @@ func TestOrphanWorktreeKeepsWhenAnySafetyConditionFails(t *testing.T) {
 func TestOrphanWorktreeDisabledDoesNoListing(t *testing.T) {
 	f := newOrphanFixture(t, "", false)
 	f.s.Config.Reap.OrphanWorktrees.Enabled = false
-	if err := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, true, true, func(reapReceipt) {}); len(err) != 0 {
+	if err := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, true, true, orphanDetached{}, func(reapReceipt) {}); len(err) != 0 {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(f.s.Config.StateDir, testRepo.Name, "orphan-worktree-cursor.json")); !os.IsNotExist(err) {
@@ -329,7 +329,7 @@ func TestOrphanWorktreePerHostCursorDoesNotStarveCandidate(t *testing.T) {
 	gitRunAt(t, a.main, "worktree", "add", "--detach", second, "origin/main")
 	var seen []string
 	for pass := 0; pass < 2; pass++ {
-		if errs := a.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{a.hs, b.hs}, false, true, func(r reapReceipt) { seen = append(seen, filepath.Base(r.Worktree)) }); len(errs) != 0 {
+		if errs := a.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{a.hs, b.hs}, false, true, orphanDetached{}, func(r reapReceipt) { seen = append(seen, filepath.Base(r.Worktree)) }); len(errs) != 0 {
 			t.Fatal(errs)
 		}
 	}
@@ -357,7 +357,7 @@ func TestOrphanWorktreePerHostRotationReachesTail(t *testing.T) {
 	var reachedTail bool
 	for pass := 0; pass < 3; pass++ {
 		var rows []reapReceipt
-		if errs := a.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{a.hs, b.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) }); len(errs) != 0 {
+		if errs := a.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{a.hs, b.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) }); len(errs) != 0 {
 			t.Fatal(errs)
 		}
 		if pass == 2 {
@@ -408,7 +408,7 @@ func TestOrphanWorktreeCorruptCursorContinues(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rows []reapReceipt
-	errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if len(errs) != 0 || len(rows) != 2 || rows[0].Result != "error" || filepath.Base(rows[1].Worktree) != filepath.Base(f.path) {
 		t.Fatalf("corrupt cursor prevented scan: rows=%+v errors=%v", rows, errs)
 	}
@@ -423,7 +423,7 @@ func TestOrphanWorktreeKeptOwnedAndLockedDoNotUseVisitSlots(t *testing.T) {
 	gitRunAt(t, f.main, "worktree", "add", "--detach", regular, "origin/main")
 	f.s.Config.Reap.OrphanWorktrees.PerHost = 1
 	var rows []reapReceipt
-	errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	seen := map[string]bool{}
 	for _, row := range rows {
 		seen[filepath.Base(row.Worktree)] = true
@@ -438,7 +438,7 @@ func TestOrphanWorktreeDiscoveryDoesNotSpendBudgetOnMarkerChecks(t *testing.T) {
 	runner := &orphanDiscoveryRunner{}
 	f.hs.exec.Runner = runner
 	var rows []reapReceipt
-	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) }); len(errs) != 0 {
+	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) }); len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	if runner.testFileChecks != 0 || len(rows) != 1 {
@@ -472,7 +472,7 @@ func TestOrphanWorktreeInspectsBeforeSlowLaterHostListing(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(150 * time.Millisecond), passDeadline: time.Now().Add(150 * time.Millisecond)})
 		var rows []reapReceipt
-		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, false, func(r reapReceipt) { rows = append(rows, r) })
+		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, false, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 		cancel()
 		if slow.calls != pass+1 || len(rows) != 1 || rows[0].Host != "a" {
 			t.Fatalf("pass %d: later listing calls=%d, inspected rows=%+v", pass+1, slow.calls, rows)
@@ -493,7 +493,7 @@ func TestOrphanWorktreeDiscoveryRotatesPastSlowFirstHost(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		ctx = context.WithValue(ctx, reapBudgetKey{}, reapBudget{deadline: time.Now().Add(150 * time.Millisecond), passDeadline: time.Now().Add(150 * time.Millisecond)})
 		var rows []reapReceipt
-		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+		_ = a.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{a.hs, b.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 		cancel()
 		if pass == 0 && len(rows) != 0 {
 			t.Fatalf("pass one unexpectedly inspected rows: %+v", rows)
@@ -517,7 +517,7 @@ func TestOrphanWorktreeDryRunDoesNotWriteCursor(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, false, func(reapReceipt) {})
+	errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, false, orphanDetached{}, func(reapReceipt) {})
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
@@ -543,7 +543,7 @@ func TestOrphanWorktreeBudgetBeforeVisitDoesNotAdvanceCursor(t *testing.T) {
 	f := newOrphanFixture(t, "", false)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, func(reapReceipt) {}); len(errs) == 0 {
+	if errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(reapReceipt) {}); len(errs) == 0 {
 		t.Fatal("expected budget stop")
 	}
 	if _, err := os.Stat(f.s.orphanWorktreeCursorPath(testRepo.Name)); !os.IsNotExist(err) {
@@ -577,7 +577,7 @@ func TestOrphanWorktreeReadBudgetCutsRestoreCursorAndRetry(t *testing.T) {
 				f.hs.exec.Runner = &cutOrphanReadRunner{cancel: cancel, read: read}
 			}
 			var rows []reapReceipt
-			errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, read == "process", true, func(r reapReceipt) { rows = append(rows, r) })
+			errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, read == "process", true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 			if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
 				t.Fatalf("cut %s: rows=%+v errors=%v, want no row and one budget error", read, rows, errs)
 			}
@@ -591,7 +591,7 @@ func TestOrphanWorktreeReadBudgetCutsRestoreCursorAndRetry(t *testing.T) {
 			}
 			f.hs.exec.Runner = integrations.Exec{}
 			var retried []reapReceipt
-			if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
+			if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
 				t.Fatal(errs)
 			}
 			if len(retried) == 0 || filepath.Base(retried[0].Worktree) != filepath.Base(f.path) {
@@ -624,7 +624,7 @@ func TestOrphanWorktreeReadFailuresWithBudgetRemainKeepRows(t *testing.T) {
 				f.hs.exec.Runner = failedOrphanReadRunner{read: read}
 			}
 			var rows []reapReceipt
-			errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, read == "process", true, func(r reapReceipt) { rows = append(rows, r) })
+			errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, read == "process", true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 			if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != want {
 				t.Fatalf("failed %s read: rows=%+v errors=%v, want kept %q", read, rows, errs, want)
 			}
@@ -642,7 +642,7 @@ func TestOrphanWorktreeModifiedEvidenceWinsOverBudgetEndingAfterStatus(t *testin
 	f.hs.exec.Runner = modifiedThenBudgetRunner{}
 	ctx = context.WithValue(ctx, orphanTestCancelKey{}, context.CancelCauseFunc(cancel))
 	var rows []reapReceipt
-	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if len(errs) != 0 || len(rows) != 1 || rows[0].Result != "kept" || rows[0].Reason != "modified-file" {
 		t.Fatalf("rows=%+v errors=%v, want modified-file evidence row", rows, errs)
 	}
@@ -663,7 +663,7 @@ func TestOrphanWorktreeActingRepeatedStatusCutLeavesCheckoutAndCursor(t *testing
 	mergedProcessEvidence = func(context.Context, *Service) (procEvidence, error) { return procEvidence{}, nil }
 	defer func() { mergedProcessEvidence = previous }()
 	var rows []reapReceipt
-	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, true, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
 		t.Fatalf("rows=%+v errors=%v, want one budget error and no row", rows, errs)
 	}
@@ -695,7 +695,7 @@ func TestOrphanWorktreeLateCleanScanCutsShadowCandidate(t *testing.T) {
 	}
 	t.Cleanup(func() { mergedProcessEvidence = previous })
 	var rows []reapReceipt
-	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if len(rows) != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrReapRepoBudget) {
 		t.Fatalf("rows=%+v errors=%v, want no row and one budget error", rows, errs)
 	}
@@ -706,7 +706,7 @@ func TestOrphanWorktreeLateCleanScanCutsShadowCandidate(t *testing.T) {
 
 	mergedProcessEvidence = previous
 	var retried []reapReceipt
-	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
+	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, false, true, orphanDetached{}, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	if len(retried) != 1 || retried[0].Result != "would-remove" || filepath.Base(retried[0].Worktree) != filepath.Base(f.path) {
@@ -739,7 +739,7 @@ func TestOrphanWorktreeLateCleanRecheckCutsBeforeRemoval(t *testing.T) {
 	var rows []reapReceipt
 	// As in the daemon, the removal runs under the mutation parent, which the
 	// stage budget does not cancel; only the stage's own reads stop.
-	errs := f.s.reapOrphanWorktrees(reap.WithMutationParent(ctx, context.Background()), testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(reap.WithMutationParent(ctx, context.Background()), testRepo, []*reapHost{f.hs}, true, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if scans != 2 {
 		t.Fatalf("process scans=%d, want the recheck to run", scans)
 	}
@@ -756,7 +756,7 @@ func TestOrphanWorktreeLateCleanRecheckCutsBeforeRemoval(t *testing.T) {
 
 	mergedProcessEvidence = previous
 	var retried []reapReceipt
-	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
+	if errs := f.s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{f.hs}, true, true, orphanDetached{}, func(r reapReceipt) { retried = append(retried, r) }); len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	if len(retried) != 1 || retried[0].Result != "removed" {
@@ -781,7 +781,7 @@ func TestOrphanWorktreeLateHolderScanKeepsRow(t *testing.T) {
 	}
 	t.Cleanup(func() { mergedProcessEvidence = previous })
 	var rows []reapReceipt
-	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, true, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := f.s.reapOrphanWorktrees(ctx, testRepo, []*reapHost{f.hs}, true, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if len(errs) != 0 {
 		t.Fatalf("errors=%v, want none: the holder row is the stage's result", errs)
 	}
@@ -941,7 +941,7 @@ func TestOrphanWorktreesMissingCloneIsAbsence(t *testing.T) {
 	s := &Service{Config: cfg, Runner: integrations.Exec{}, Out: &bytes.Buffer{}}
 	hs := &reapHost{host: host, ops: orphanTestOps{Exec: ex}, exec: ex, trees: map[string]*reap.Worktree{}}
 	var rows []reapReceipt
-	errs := s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{hs}, false, true, func(r reapReceipt) { rows = append(rows, r) })
+	errs := s.reapOrphanWorktrees(context.Background(), testRepo, []*reapHost{hs}, false, true, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	if len(errs) != 0 || len(rows) != 0 {
 		t.Fatalf("missing clone: rows=%#v errors=%v", rows, errs)
 	}

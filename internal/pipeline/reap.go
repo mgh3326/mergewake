@@ -46,9 +46,14 @@ type reapReceipt struct {
 	Task     string    `json:"task,omitempty"`      // Mergewake-Task of a job-bound row
 	Open     []string  `json:"open,omitempty"`      // open PRs (owner/name#N) keeping a job's pane
 	Label    string    `json:"label,omitempty"`     // reviewer label of a reviewer-reap or reviewer-cleanup row
-	Head     string    `json:"head,omitempty"`      // checked-out commit of a legacy-sweep row
+	Head     string    `json:"head,omitempty"`      // checked-out commit of a legacy-sweep or orphan-worktree row
 	Source   string    `json:"source,omitempty"`    // what named a merged-PR worktree: pane, receipt or job-record
 	Kind     string    `json:"kind,omitempty"`      // orphan-worktree classification
+
+	// beforeRemoval marks the row that records a commit ahead of its checkout's
+	// removal. It is always appended, and the row after the removal is the one
+	// the pass counts. Never persisted.
+	beforeRemoval bool
 
 	// hostSkip is the typed host skip an error row reports instead of a
 	// repository error, when the hub cannot serve the row's host. Never persisted.
@@ -1172,7 +1177,9 @@ func (run *reapRun) noteErr(v reapReceipt) error {
 	}
 	switch v.Result {
 	case "would-remove", "would-delete", "would-archive", "would-abandon":
-		run.planned++
+		if !v.beforeRemoval {
+			run.planned++
+		}
 	case "archived":
 		run.archived++
 	case "removed":
@@ -1206,7 +1213,8 @@ func (run *reapRun) noteErr(v reapReceipt) error {
 	// day (hk 4792). A clone's stale-only skip is the same kind of day
 	// row (hk 7123). An acting prune row always appends too: a path that
 	// is registered, deleted and pruned again is a new prune (reap_prune.go).
-	repeat := run.h.lastRow[reapRowKey(v)] == reapRowSig(v) && !dailyScanRow(v) && !inconclusiveCloneRow(v) && !pruneActingRow(v) && !(v.Action == "archive-job" && (v.Result == "error" || v.Result == "archived" || v.Result == "archived-retained"))
+	// The row before a removal always appends: it must be in the file.
+	repeat := run.h.lastRow[reapRowKey(v)] == reapRowSig(v) && !v.beforeRemoval && !dailyScanRow(v) && !inconclusiveCloneRow(v) && !pruneActingRow(v) && !(v.Action == "archive-job" && (v.Result == "error" || v.Result == "archived" || v.Result == "archived-retained"))
 	run.h.lastRow[reapRowKey(v)] = reapRowSig(v)
 	return run.s.reapNote(v, run.o.DryRun || repeat)
 }
@@ -1751,7 +1759,8 @@ func (run *reapRun) sweepRest(ctx context.Context, receipts []reapReceipt) *step
 			return endStep(errors.Join(append(run.errs, e)...))
 		}
 		orphanCtx, cancelOrphan := reapStageShare(ctx, 1, 4)
-		stageErrs := run.s.reapOrphanWorktrees(orphanCtx, run.r, run.hosts, run.acting && run.s.Config.Reap.OrphanWorktrees.Act, !run.o.DryRun, run.note)
+		det := orphanDetached{passActing: run.acting, records: run.records, record: run.noteErr}
+		stageErrs := run.s.reapOrphanWorktrees(orphanCtx, run.r, run.hosts, run.acting && run.s.Config.Reap.OrphanWorktrees.Act, !run.o.DryRun, det, run.note)
 		run.errs = append(run.errs, stageErrs...)
 		cancelOrphan()
 	}

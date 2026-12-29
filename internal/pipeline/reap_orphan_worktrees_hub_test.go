@@ -149,7 +149,7 @@ func newOrphanHubFixture(t *testing.T, nodes map[string]*orphanHubNode) *orphanH
 }
 
 func (f *orphanHubFixture) sweep(ctx context.Context, acting, durable bool) (rows []reapReceipt, errs []error) {
-	errs = f.s.reapOrphanWorktrees(ctx, testRepo, f.hosts, acting && f.s.Config.Reap.Act && f.s.Config.Reap.OrphanWorktrees.Act, durable, func(r reapReceipt) { rows = append(rows, r) })
+	errs = f.s.reapOrphanWorktrees(ctx, testRepo, f.hosts, acting && f.s.Config.Reap.Act && f.s.Config.Reap.OrphanWorktrees.Act, durable, orphanDetached{}, func(r reapReceipt) { rows = append(rows, r) })
 	return rows, errs
 }
 

@@ -594,6 +594,22 @@ func (h HubHost) WorktreeRemoveDisposable(ctx context.Context, cwd, expectHead, 
 	return v, nil
 }
 
+// WorktreeRemoveUntouched asks the node to remove a detached worktree of any
+// name that nothing has touched for untouchedS seconds (panewire
+// docs/node-commands.md, untouched_s). The node does not check that expectHead
+// is on a remote: the caller proves that. A node or hub that refuses an argument
+// is returned as it is (see UnsupportedArg), and the request is never sent again
+// without untouched_s: the node would then judge it by the reviewer-checkout
+// name rule, with no age.
+func (h HubHost) WorktreeRemoveUntouched(ctx context.Context, cwd, expectHead, base string, regenerable []string, untouchedS int64) (WorktreeRemoveResult, error) {
+	// The node refuses a null list, as in WorktreeRemoveDisposable.
+	if regenerable == nil {
+		regenerable = []string{}
+	}
+	return h.removeCommand(ctx, map[string]any{"cwd": cwd, "expect_head": expectHead, "base": base,
+		"regenerable": regenerable, "detached": true, "untouched_s": untouchedS})
+}
+
 func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (WorktreeRemoveResult, error) {
 	var v struct {
 		Outcome      string   `json:"outcome"`
