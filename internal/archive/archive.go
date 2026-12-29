@@ -970,7 +970,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 	if err != nil {
 		return nil, err
 	}
-	if hold := a.hold(ctx, h, job, dir, files, checkouts); hold != nil {
+	if hold := a.hold(ctx, h, job, dir, files, checkouts, nil); hold != nil {
 		return nil, hold
 	}
 	// A .git entry at the job root makes the whole job dir a checkout. There
@@ -995,7 +995,11 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		return nil, err
 	}
 	sort.Slice(p.ExcludedEntries, func(i, j int) bool { return p.ExcludedEntries[i].Path < p.ExcludedEntries[j].Path })
+	var marked bool
 	for _, f := range files {
+		if f.kind == 'f' && f.Path == keepWholeMarker {
+			marked = true
+		}
 		if f.Mtime > p.Newest {
 			p.Newest = f.Mtime
 		}
@@ -1128,6 +1132,13 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			p.Move = append(p.Move, d.file.Path)
 			p.Files++
 			p.Bytes += d.file.Size
+		}
+	}
+	// KEEP-WHOLE only releases matches selected for copying. The final
+	// list reflects all exclusions, including results of the text inspection.
+	if marked && len(a.HoldFiles) > 0 {
+		if hold := a.hold(ctx, h, job, dir, files, checkouts, p.Move); hold != nil {
+			return nil, hold
 		}
 	}
 	if len(p.Oversized) > 0 {

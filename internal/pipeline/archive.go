@@ -279,6 +279,11 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 				}
 			}
 			if tried && strings.HasPrefix(prior.Reason, "held:") && now.Sub(prior.Time) < 24*time.Hour {
+				// The daily limit is for filesystem checks. Unsent jobs (including
+				// shadow sightings and overflow) still need the shared receipt lookup.
+				if acting && prior.Hold != nil && newest <= prior.Time.Unix() && skipReason == "" && !liveName(hs, job) && !hs.paneInUse(filepath.Join(root, job)) {
+					holds = append(holds, heldJob{h.Name, job, prior.Hold})
+				}
 				continue
 			}
 			if tried && newest > prior.Time.Unix() {

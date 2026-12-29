@@ -870,7 +870,7 @@ A single PR's fetch failure never aborts the pass.
 | `max_drops_per_run` | `2000` | Maximum matching job dirs dropped in one archive-jobs run. |
 | `cache_paths` | Built-in Go, Node, Python, and tool cache directories | Directory paths matched by complete path segments inside the job folder. Matching files are excluded from Drive and listed once per matched cache root with reason `cache` and a file count. An explicit empty list disables cache exclusions and the rebuildable-tree rules below; entries must be relative directory paths ending in `/` (maximum 64, each at most 4096 bytes). |
 | `omit_media` | `false` | When `true`, a job folder's images and video are not copied to Drive. They stay on the job host and are deleted with the folder; the record names only the count and bytes. The rule and its exceptions are in step 1 below. Off, the archive copies media as before. |
-| `media_keep` | `[]` | Shell globs matched against job names, as `exclude` is. A job whose name matches is copied whole, media included, even with `omit_media` on. Invalid globs are configuration errors. |
+| `media_keep` | `[]` | Shell globs matched against job names, as `exclude` is. 일치하는 작업은 `omit_media`가 켜져 있어도 복사 가능한 미디어를 포함합니다. Invalid globs are configuration errors. |
 | `hold_files` | `[]` | 일반 파일 이름에 적용할 대소문자 구분 없는 셸 glob 목록. 디렉터리 부분은 제외합니다. |
 | `hold_checkouts` | `false` | 작업 폴더 자체 또는 하위에 Git 작업 사본이 있으면 보류합니다. |
 | `hold_files_except` | `[]` | `exclude`처럼 작업 이름에 적용하는 glob 목록. 일치하면 파일 규칙만 해제합니다. |
@@ -885,7 +885,7 @@ A single PR's fetch failure never aborts the pass.
 | 1 | `drop` 대상 | 기존 삭제 규칙을 적용합니다. |
 | 2 | `hold_checkouts`가 켜져 있고 캐시와 자동 감지 디렉터리 밖에 Git 작업 사본이 있음 | `held:checkout`으로 보류합니다. |
 | 3 | Git 작업 사본 목록 조회 실패 | 오류를 기록하고 폴더를 남깁니다. |
-| 4 | 루트에 일반 파일 `KEEP-WHOLE`이 있음 | 파일 보류를 해제하고 전체 복사를 요청합니다. |
+| 4 | 루트에 일반 파일 `KEEP-WHOLE`이 있음 | 미디어 생략을 해제하고 파일 보류 대상 전부가 Drive 복사 목록에 들어갈 때만 파일 보류를 해제합니다. |
 | 5 | 작업 이름이 `hold_files_except`와 일치 | 파일 보류를 해제합니다. |
 | 6 | 캐시와 자동 감지 디렉터리 밖의 일반 파일 이름이 `hold_files`와 일치 | `held:file` 또는 `held:checkout,file`로 보류합니다. |
 | 7 | 해당 사항 없음 | 기존 보관 절차를 따릅니다. |
@@ -895,12 +895,17 @@ A single PR's fetch failure never aborts the pass.
 reap은 하루에 한 번까지 다시 판정합니다. 실제 실행에서 호스트별로 최신
 `job.claim`의 `payload.owner_lane` 또는 `hold_lane`에 `order` 알림을 한 번 보냅니다.
 호스트와 폴더별 사유를 한 메시지에 담고, 길이 제한을 넘는 폴더는 개수만
-표시한 뒤 다음 실행에서 알립니다. 전송에 성공하면 두 장비가
+표시한 뒤 다음 실행에서 알립니다. 보류 재판정 사이에도 전송을 마치지 못한
+폴더는 다음 실제 실행에서 저장된 보류 기록을 사용해 알립니다. 전송에 성공하면 두 장비가
 `archive-held/<host>/<job>` 문서를 공유해 같은 폴더의 중복 알림을 막습니다.
 
-담당 레인은 직접 폴더를 삭제하거나 루트에 빈 `KEEP-WHOLE` 파일을 두어
-다음 보관 때 전체를 복사한 뒤 삭제하게 할 수 있습니다. Git 작업 사본 보류는
-해당 작업 사본을 옮기거나 제거해야 풀립니다.
+필요한 자료를 먼저 백업하세요. 담당 레인은 폴더를 직접 삭제하거나 루트에
+빈 `KEEP-WHOLE` 파일을 두어 다음 보관 때 파일 보류 해제를 요청할 수 있습니다.
+`drive_max_file_bytes`를 넘거나 자격 증명 경로, 비밀 정보 의심 내용, Git 작업 사본
+등의 제외 규칙으로 보류 대상 파일이 하나라도 복사 목록에서 빠지면 폴더를 남깁니다.
+Git 작업 사본 보류는 해당 작업 사본을 옮기거나 제거해야 풀립니다.
+보관이 성공하면 보류 규칙 밖의 제외 항목은 복사 없이 원본 폴더와 함께 삭제됩니다.
+캐시와 자동 감지 디렉터리도 여기에 포함됩니다.
 
 The built-in `cache_paths` are `pkg/mod/`, `go-build/`, `.gocache/`,
 `gocache/`, `node_modules/`, `.npm/`, `.pnpm-store/`, `.yarn/cache/`,
@@ -923,7 +928,7 @@ a file, the shorter one owns it and a tie goes to the cache root, so a cache
 directory inside a detected one counts for that one. An explicit empty
 `cache_paths: []` turns off the cache names and both rules; a non-empty list
 replaces only the names. The rules hold for every job folder, including one
-copied whole by `media_keep` or `KEEP-WHOLE`.
+marked with `media_keep` or `KEEP-WHOLE`.
 
 A panewire job dir (`<jobs>/<job>` on a `hosts[]` entry) is archived as one
 unit. Directories containing a `.git` file or directory are named as
@@ -973,8 +978,8 @@ Archiving runs these steps in order:
    It is deleted with the job dir. With `omit_media` on, a regular file whose
    extension is a media type (`png jpg jpeg gif webp bmp tif tiff heic heif
    avif tga exr hdr psd`, `mp4 mov m4v webm mkv avi`, in any case; `svg` is text
-   and always copied) is omitted instead of copied, unless the folder is copied
-   whole. A folder is copied whole when it has no entry under `events/` (not
+   and always copied) is omitted unless the job bypasses this rule.
+   A job bypasses it when it has no entry under `events/` (not
    made by a panewire job), when its name matches `media_keep`, or when it has
    a regular file named `KEEP-WHOLE` at its root. The media rule comes after the
    checkout, cache, detected-directory, credential, non-regular, AppleDouble

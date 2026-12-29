@@ -2621,3 +2621,115 @@ func TestArchiveHoldOverflow(t *testing.T) {
 		t.Fatalf("reuse: %v %+v", errs, n.events)
 	}
 }
+
+func TestArchiveMarkerPreservesUncopiedMatches(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		cap        int64
+	}{
+		{"oversized", "model.glb", 128},
+		{"credential", "keys/model.glb", 0},
+		{"excluded-checkout", "tree/model.glb", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := holdFixture(t)
+			a := &f.s.Config.Reap.Archive
+			a.DriveMaxFileBytes = tc.cap
+			a.HoldCheckouts = false
+			dir := jobDir(t, f.jobs, tc.name, 48*time.Hour)
+			if tc.name == "excluded-checkout" {
+				writeFile(t, filepath.Join(dir, "tree", ".git"), "gitdir: missing")
+			}
+			file := filepath.Join(dir, tc.file)
+			writeFile(t, file, strings.Repeat("a", 129))
+			writeFile(t, filepath.Join(dir, "KEEP-WHOLE"), "")
+			if err := f.s.ArchiveJobs(context.Background(), "", 0, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(file); err != nil || !strings.Contains(f.out.String(), "held:file") {
+				t.Fatalf("source %v, rows %s", err, f.out)
+			}
+			f.checkHeldSource(t)
+			n := f.s.Notifier.(*fakeNotifier)
+			if n.count != 1 || !strings.Contains(n.events[0].Text, "제외") || !strings.Contains(n.events[0].Text, "크기") {
+				t.Fatalf("notice: %+v", n.events)
+			}
+		})
+	}
+}
+
+func TestReapArchiveHoldPending(t *testing.T) {
+	for _, mode := range []string{"offline", "shadow", "read-error", "overflow"} {
+		t.Run(mode, func(t *testing.T) {
+			f := holdFixture(t)
+			n := f.s.Notifier.(*fakeNotifier)
+			now := time.Now().Add(48 * time.Hour)
+			f.s.Now = func() time.Time { return now }
+			const job = "pending"
+			dir := jobDir(t, f.jobs, job, 48*time.Hour)
+			writeFile(t, filepath.Join(dir, "model.glb"), "model")
+			f.withJobs(t, map[string]string{job: "completed"})
+			f.seedArchive(t, job, "skipped", "awaiting-min-age", now.Add(-36*time.Hour))
+			if mode == "offline" {
+				n.err = errors.New("offline")
+			}
+			if mode == "read-error" {
+				f.hk.Fail("GET /v1/documents/{key}", 500, "unavailable")
+			}
+			if mode == "overflow" {
+				// A hold recorded on a pass whose message filled up before this job.
+				row := reapReceipt{
+					Action: "archive-job", Repo: testRepo.Name, Host: "local", Job: job,
+					Result: "skipped", Reason: "held:file",
+					Hold: &archive.Hold{Lane: "desk", Kinds: "file", Paths: []string{"model.glb"}, Total: 1},
+				}
+				if err := f.s.reapNote(row, false); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				err := f.s.Reap(context.Background(), testRepo, 0, Options{Shadow: mode == "shadow"})
+				if (err != nil) != (mode != "shadow") || len(f.hk.Documents()) != 0 || n.count != 0 {
+					t.Fatalf("first: %v %+v", err, n.events)
+				}
+			}
+			n.err = nil
+			if mode == "read-error" {
+				f.hk = hktest.New(t) // The receipt store is reachable again.
+			}
+			now = now.Add(time.Minute)
+			f.run.failCheckoutListing = true
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != 1 || len(f.hk.Documents()) != 1 {
+				t.Fatalf("retry: %v %+v %+v", err, n.events, f.rows(t))
+			}
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != 1 {
+				t.Fatalf("duplicate: %v %+v", err, n.events)
+			}
+			f.checkHeldSource(t)
+		})
+	}
+}
+
+func TestArchiveHoldReusedNameEventID(t *testing.T) {
+	f := holdFixture(t)
+	n := f.s.Notifier.(*fakeNotifier)
+	now := time.Now().UTC().Truncate(time.Second)
+	f.s.Now = func() time.Time { return now }
+	jobs := []heldJob{{"local", "same", &archive.Hold{Lane: "desk", Kinds: "file", Started: now.Add(-time.Hour)}}}
+	send := func() {
+		t.Helper()
+		if errs := f.s.notifyArchiveHolds(context.Background(), jobs); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+	}
+	send()
+	jobs[0].Started = now.Add(time.Second)
+	now = now.Add(time.Minute)
+	send()
+	if n.count != 2 || n.events[0].ID == n.events[1].ID {
+		t.Fatalf("reused ID: %+v", n.events)
+	}
+	send()
+	if n.count != 2 {
+		t.Fatalf("duplicate: %+v", n.events)
+	}
+}

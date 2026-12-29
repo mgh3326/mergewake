@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/archive"
@@ -82,29 +81,35 @@ func (s *Service) notifyArchiveHolds(ctx context.Context, holds []heldJob) []err
 
 func (s *Service) sendArchiveHolds(ctx context.Context, jobs []heldJob) []error {
 	first := jobs[0]
-	msg := fmt.Sprintf("%s에서 다음 작업 폴더의 보관과 삭제를 보류했습니다. 폴더를 직접 삭제하거나 루트에 빈 KEEP-WHOLE 파일을 두면 전체를 복사한 뒤 삭제합니다. Git 작업 사본이 있으면 KEEP-WHOLE로 해제할 수 없습니다.", first.Host)
-	var names []string
+	msg := fmt.Sprintf("%s에서 다음 작업 폴더의 보관과 삭제를 보류했습니다. 필요한 자료를 백업한 뒤 폴더를 직접 삭제하거나 루트에 빈 KEEP-WHOLE 파일을 두세요. "+
+		"보류 대상 파일이 모두 복사되어야 원본을 삭제합니다. 크기 제한과 제외 규칙은 계속 적용되며 다른 제외 항목은 복사 없이 삭제됩니다. Git 작업 사본 보류는 유지됩니다.", first.Host)
+	// A reused name needs a distinct event even when the lane and batch
+	// are unchanged. Never include the send time: receipt retries must dedupe.
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%s\x00%s", first.Host, first.Lane)
+	count := 0
 	for _, j := range jobs {
 		line := fmt.Sprintf(" %s (%s)", j.Job, j.Kinds)
 		if len(msg)+len(line)+64 > 2048 {
 			break
 		}
 		msg += line
-		names = append(names, j.Job)
+		fmt.Fprintf(hash, "\x00%s\x00%d", j.Job, j.Started.Unix())
+		count++
 	}
-	if len(names) == 0 {
+	if count == 0 {
 		return []error{fmt.Errorf("%s: archive hold message too long", first.key())}
 	}
-	if left := len(jobs) - len(names); left > 0 {
+	if left := len(jobs) - count; left > 0 {
 		msg += fmt.Sprintf(" 외 %d개는 다음 실행에서 알립니다.", left)
 	}
-	id := fmt.Sprintf("archive-held-%x", sha256.Sum256([]byte(first.Host+"\x00"+first.Lane+"\x00"+strings.Join(names, "\x00"))))
+	id := fmt.Sprintf("archive-held-%x", hash.Sum(nil))
 	if err := s.Notifier.Notify(ctx, integrations.Event{ID: id, Lane: first.Lane, Type: "order", Text: msg}); err != nil {
 		return []error{fmt.Errorf("archive hold %s/%s: %w", first.Host, first.Lane, err)}
 	}
 	var errs []error
 	now := s.now().UTC()
-	for _, j := range jobs[:len(names)] {
+	for _, j := range jobs[:count] {
 		body, err := json.Marshal(holdNotice{j, id, now})
 		if err == nil {
 			err = (integrations.Handoffkeep{}).Record(ctx, j.key(), body)

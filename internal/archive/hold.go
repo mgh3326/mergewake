@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -24,7 +25,9 @@ type Hold struct {
 func (h *Hold) Error() string { return "held:" + h.Kinds }
 func (h *Hold) Unwrap() error { return &Skip{h.Error()} }
 
-func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files []File, checkouts map[string]bool) *Hold {
+// A nil planned list is the initial check. A marked folder defers file
+// holds until the planner supplies its (possibly empty) Drive list.
+func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files []File, checkouts map[string]bool, planned []string) *Hold {
 	checkFiles := len(a.HoldFiles) > 0 && !ExcludedName(a.HoldFilesExcept, job)
 	if !checkFiles && (!a.HoldCheckouts || len(checkouts) == 0) {
 		return nil
@@ -35,7 +38,7 @@ func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files
 		if f.kind != 'f' {
 			continue
 		}
-		if f.Path == keepWholeMarker {
+		if planned == nil && f.Path == keepWholeMarker {
 			checkFiles = false
 		}
 		if path.Dir(f.Path) != "events" || !strings.HasSuffix(f.Path, ".json") {
@@ -50,7 +53,7 @@ func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files
 	}
 	rules := a.rebuildableRules(files, checkouts, nil)
 	hold := &Hold{Lane: a.HoldLane}
-	if a.HoldCheckouts {
+	if a.HoldCheckouts && planned == nil {
 		for root := range checkouts {
 			if !rules.covers(a, root+"/.git") {
 				hold.Paths = append(hold.Paths, root)
@@ -62,6 +65,10 @@ func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files
 	if checkFiles {
 		for _, f := range files {
 			if f.kind != 'f' || rules.covers(a, f.Path) {
+				continue
+			}
+			// The Drive list preserves the sorted listing order.
+			if _, selected := slices.BinarySearch(planned, f.Path); selected {
 				continue
 			}
 			for _, pattern := range a.HoldFiles {
