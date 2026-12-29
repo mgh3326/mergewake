@@ -483,7 +483,7 @@ is the verdict the rule took over, and the first line that matches decides:
 | --- | --- |
 | The job the PR's task is bound to, or the job the branch names (asked in that order), has a record on any host that is not terminal | `job-active:<state>` |
 | Either record cannot be read | `job-unreadable` |
-| The PR names a task whose job cannot be read, by a failed read or a sink that reads none | `job-binding-error` |
+| The PR's task, or that task's job, cannot be read, a sink that reads no jobs included | `job-binding-error` |
 | An open PR from the branch, or that read fails | `open-pr`, `open-pr-unread` |
 | The node refuses the evidence read, answers no evidence, or reports an error in it | `<why>:evidence-unavailable`, `<why>:evidence-<error>` |
 | The evidence's worktree differs from the candidate in path, branch, head, common dir or repository | `worktree-changed` |
