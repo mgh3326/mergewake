@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -238,6 +239,28 @@ func TestWorktreeRemoveSendsListAsConfigured(t *testing.T) {
 	for i := range want {
 		if sent[i] != want[i] {
 			t.Fatalf("worktree.remove regenerable = %v, want %v", sent, want)
+		}
+	}
+}
+
+// The removal of an untouched detached worktree sends untouched_s with
+// detached, and a refused argument comes back after that one request.
+func TestHubWorktreeRemoveUntouched(t *testing.T) {
+	for _, code := range []string{"", "invalid_args", "invalid_request"} {
+		hub, seen := fakeHub(t, func(hubRequest) (int, any) {
+			if code != "" {
+				return http.StatusOK, map[string]any{"error": code}
+			}
+			return http.StatusOK, map[string]any{"result": map[string]any{"outcome": "too-recent"}}
+		})
+		v, err := (HubHost{Hub: hub, Machine: "node-a"}).WorktreeRemoveUntouched(context.Background(), "/w/x", "abc", "main", nil, 86400)
+		if code == "" && (err != nil || v.Outcome != "too-recent") || code != "" && !UnsupportedArg(err) {
+			t.Fatalf("%q: %+v %v", code, v, err)
+		}
+		want := map[string]any{"op": "worktree.remove", "args": map[string]any{"cwd": "/w/x", "expect_head": "abc", "base": "main",
+			"regenerable": []any{}, "detached": true, "untouched_s": float64(86400)}}
+		if len(*seen) != 1 || !reflect.DeepEqual((*seen)[0].body, want) {
+			t.Fatalf("%q: requests = %+v", code, *seen)
 		}
 	}
 }

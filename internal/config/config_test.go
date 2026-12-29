@@ -69,6 +69,43 @@ func TestOrphanWorktreeConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestOrphanWorktreeActDetachedValidation(t *testing.T) {
+	const on = "enabled: true\norphan_worktrees:\n  enabled: true\n  act_detached: true\n"
+	for _, tc := range []struct {
+		name, reap, wantErr string
+		want                bool
+	}{
+		{name: "default", reap: "enabled: true\norphan_worktrees:\n  enabled: true\n  act: true\n"},
+		{name: "on", reap: on, want: true},
+		{name: "needs the stage", reap: "enabled: true\norphan_worktrees:\n  act_detached: true\n", wantErr: "act_detached requires reap.orphan_worktrees.enabled"},
+		{name: "needs reap", reap: "orphan_worktrees:\n  enabled: true\n  act_detached: true\n", wantErr: "act_detached requires reap.enabled"},
+		{name: "one day", reap: on + "  min_age: 1d\n", want: true},
+		{name: "under one day", reap: on + "  min_age: 23h59m\n", wantErr: "1d to 365d"},
+		{name: "a year", reap: on + "  min_age: 365d\n", want: true},
+		{name: "over a year", reap: on + "  min_age: 366d\n", wantErr: "1d to 365d"},
+		{name: "short age with it off", reap: "orphan_worktrees:\n  min_age: 1h\n"},
+		{name: "long age with it off", reap: "orphan_worktrees:\n  min_age: 400d\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			body := "version: 1\nhost: host-a\nreap:\n  " + strings.ReplaceAll(tc.reap, "\n", "\n  ")
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Load(p)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || c.Reap.OrphanWorktrees.ActDetached != tc.want {
+				t.Fatalf("Load = %+v, %v", c.Reap.OrphanWorktrees, err)
+			}
+		})
+	}
+}
+
 func TestNotifierPanewireLaneValidation(t *testing.T) {
 	tests := []struct {
 		name, notifier, wantError string
