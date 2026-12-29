@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -478,12 +479,20 @@ const LegacyEveryDefault = "24h"
 // RepoBudgetDefault limits one repository's reap work in each daemon pass.
 const RepoBudgetDefault = "3m"
 
+// WorkerUnboundAfterDefault is how long a worker worktree with no live owning
+// job must be untouched when reap.worker_unbound_after is unset.
+const WorkerUnboundAfterDefault = "72h"
+
 type Reap struct {
 	Enabled       bool   `yaml:"enabled"`
 	Act           bool   `yaml:"act"`
 	RepoBudget    string `yaml:"repo_budget"`
 	WorktreeAfter string `yaml:"worktree_after"`
-	ScanAfter     string `yaml:"scan_after"`
+	// WorkerUnboundAfter is how long a wk/ worktree with no live owning job
+	// must be untouched before the unbound-worker rule may remove it. Empty
+	// means 72h; "0" or "off" disables the rule.
+	WorkerUnboundAfter string `yaml:"worker_unbound_after"`
+	ScanAfter          string `yaml:"scan_after"`
 	// LegacyEvery is how often the daemon runs the legacy sweep for a repo;
 	// "0" or "off" disables it. Empty means LegacyEveryDefault.
 	LegacyEvery string `yaml:"legacy_every"`
@@ -1235,6 +1244,12 @@ func validateReap(c *Config) error {
 	if _, e = OptionalDuration(c.Reap.WorktreeAfter); e != nil {
 		return e
 	}
+	if c.Reap.WorkerUnboundAfter == "" {
+		c.Reap.WorkerUnboundAfter = WorkerUnboundAfterDefault
+	}
+	if _, e = c.Reap.WorkerUnboundAfterOrDefault(); e != nil {
+		return fmt.Errorf("reap.worker_unbound_after: %w", e)
+	}
 	if c.Reap.RepoBudget == "" {
 		c.Reap.RepoBudget = RepoBudgetDefault
 	}
@@ -1737,6 +1752,20 @@ func OptionalDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid duration %q", s)
 	}
 	return d, nil
+}
+
+// WorkerUnboundAfterOrDefault parses reap.worker_unbound_after, applying its
+// default to an unset value and accepting whole days ("3d"). Zero, which "0"
+// and "off" spell, turns the rule off; a negative value is invalid.
+func (r Reap) WorkerUnboundAfterOrDefault() (time.Duration, error) {
+	v := cmp.Or(r.WorkerUnboundAfter, WorkerUnboundAfterDefault)
+	switch {
+	case v == "0" || strings.EqualFold(v, "off"):
+		return 0, nil
+	case strings.HasSuffix(v, "d"):
+		return Age(v)
+	}
+	return OptionalDuration(v)
 }
 
 // Age parses a positive duration that also accepts whole days ("14d").
