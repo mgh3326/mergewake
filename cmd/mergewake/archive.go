@@ -45,6 +45,10 @@ func runArchiveJobs(ctx context.Context, args []string, out, stderr io.Writer) e
 	if e != nil {
 		return e
 	}
-	s := pipeline.Service{Config: c, Runner: integrations.Exec{}, Out: out}
+	// The notifier is the daemon's: hold notices reach the lane the config
+	// names, so a held folder is reported in the run that held it.
+	exec := integrations.Exec{}
+	_, notifier := integrations.New(c, exec, out)
+	s := pipeline.Service{Config: c, Runner: exec, Notifier: notifier, Out: out}
 	return s.ArchiveJobs(ctx, *host, d, pipeline.Options{DryRun: *dry, Shadow: !*apply})
 }
