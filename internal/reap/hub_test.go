@@ -346,32 +346,39 @@ func TestHubFreshAllPanesReusesFailureButNeverAsStaleSuccess(t *testing.T) {
 }
 
 func TestHubFreshAllPanesDoesNotReuseCallerCancellation(t *testing.T) {
-	entered := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-entered:
-			_ = json.NewEncoder(w).Encode(map[string]any{"nodes": []any{connectedHubNode("a", "/a")}})
-		default:
-			close(entered)
-			<-r.Context().Done()
-		}
-	}))
-	defer server.Close()
-	hub := &Hub{URL: server.URL, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }}
-	host := HubHost{Hub: hub, Machine: "a"}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := host.FreshAllPanes(ctx)
-		done <- err
-	}()
-	<-entered
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled read: %v", err)
-	}
-	if _, err := host.FreshAllPanes(t.Context()); err != nil {
-		t.Fatalf("next caller inherited the cancellation: %v", err)
+	for name, read := range map[string]func(HubHost, context.Context) ([]Pane, error){
+		"discovery": HubHost.AllPanes,
+		"refresh":   HubHost.FreshAllPanes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			entered := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-entered:
+					_ = json.NewEncoder(w).Encode(map[string]any{"nodes": []any{connectedHubNode("a", "/a")}})
+				default:
+					close(entered)
+					<-r.Context().Done()
+				}
+			}))
+			defer server.Close()
+			hub := &Hub{URL: server.URL, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }}
+			host := HubHost{Hub: hub, Machine: "a"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := read(host, ctx)
+				done <- err
+			}()
+			<-entered
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled read: %v", err)
+			}
+			if _, err := read(host, t.Context()); err != nil {
+				t.Fatalf("next caller inherited the cancellation: %v", err)
+			}
+		})
 	}
 }

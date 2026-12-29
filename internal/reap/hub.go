@@ -366,6 +366,9 @@ func (h *Hub) inventory(ctx context.Context, discovery bool) *hubInventory {
 		defer func() { <-h.gate }()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return &hubInventory{err: err}
+	}
 	if discovery && h.discovery != nil {
 		return h.discovery
 	}
@@ -373,9 +376,10 @@ func (h *Hub) inventory(ctx context.Context, discovery bool) *hubInventory {
 	if v == nil || h.now().Sub(v.at) >= time.Minute {
 		v = h.readInventory(ctx)
 		// Cache hub failures too, but a caller's budget belongs only to it.
-		if v.err == nil || ctx.Err() == nil {
-			h.latest = v
+		if v.err != nil && ctx.Err() != nil {
+			return v
 		}
+		h.latest = v
 	}
 	if discovery {
 		h.discovery = v
