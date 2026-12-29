@@ -54,6 +54,13 @@ type reapReceipt struct {
 	// repository error, when the hub cannot serve the row's host. Never persisted.
 	hostSkip error `json:"-"`
 
+	// FilesTotal counts the paths that kept a dirty worktree, of which Files
+	// holds the first. Changed are the changed paths a removal deleted with the
+	// worktree, as the node listed them, and ChangedTotal all of them.
+	FilesTotal   int      `json:"files_total,omitempty"`
+	Changed      []string `json:"changed,omitempty"`
+	ChangedTotal int      `json:"changed_total,omitempty"`
+
 	Hold    *archive.Hold   `json:"hold,omitempty"`
 	Archive *archive.Result `json:"archive,omitempty"` // Drive dir, hk ids and excluded files of an archive
 
