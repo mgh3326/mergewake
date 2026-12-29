@@ -867,7 +867,11 @@ type Archive struct {
 	// go with the folder when it is deleted, and the record names only counts.
 	OmitMedia bool `yaml:"omit_media"`
 	// MediaKeep lists shell globs on the job name whose folders are copied whole.
-	MediaKeep []string `yaml:"media_keep"`
+	MediaKeep       []string `yaml:"media_keep"`
+	HoldFiles       []string `yaml:"hold_files"`
+	HoldCheckouts   bool     `yaml:"hold_checkouts"`
+	HoldFilesExcept []string `yaml:"hold_files_except"`
+	HoldLane        string   `yaml:"hold_lane"`
 }
 
 type ArchiveDrop struct {
@@ -1828,6 +1832,16 @@ func validateArchive(a *Archive) error {
 		if _, err := path.Match(pattern, ""); err != nil {
 			return fmt.Errorf("reap.archive.exclude: invalid glob %q: %w", pattern, err)
 		}
+	}
+	for key, patterns := range map[string][]string{"hold_files": a.HoldFiles, "hold_files_except": a.HoldFilesExcept} {
+		for _, pattern := range patterns {
+			if _, err := path.Match(pattern, ""); err != nil {
+				return fmt.Errorf("reap.archive.%s: invalid glob %q: %w", key, pattern, err)
+			}
+		}
+	}
+	if a.HoldLane != "" && !PanewireLane(a.HoldLane) || a.HoldLane == "" && (a.HoldCheckouts || len(a.HoldFiles) > 0) {
+		return errors.New("reap.archive.hold_lane must be a valid lane when holds are enabled")
 	}
 	for _, pattern := range a.MediaKeep {
 		if _, err := path.Match(pattern, ""); err != nil {

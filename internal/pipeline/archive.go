@@ -24,7 +24,8 @@ func (s *Service) archiver() *archive.Archiver {
 	a := s.Config.Reap.Archive
 	driveRead, _ := config.OptionalDuration(a.DriveReadTimeout)
 	return &archive.Archiver{Runner: s.Runner, DriveDir: a.DriveDir, SSH: a.ArchiveHost, Exclude: a.Exclude, CachePaths: a.CachePaths, TextMax: a.TextMaxBytes, DriveMaxFileBytes: a.DriveMaxFileBytes, DriveReadTimeout: driveRead,
-		OmitMedia: a.OmitMedia, MediaKeep: a.MediaKeep}
+		OmitMedia: a.OmitMedia, MediaKeep: a.MediaKeep,
+		HoldFiles: a.HoldFiles, HoldFilesExcept: a.HoldFilesExcept, HoldCheckouts: a.HoldCheckouts, HoldLane: a.HoldLane}
 }
 
 func (hs *reapHost) refreshArchiveUsage(ctx context.Context) error {
@@ -91,14 +92,14 @@ type jobRef struct{ host, job string }
 
 // archiveTerminal reports whether a job's newest archive row ends its work.
 // Only a live or unscannable pane, an active, unfinished or unknown job, a
-// fresh sighting (awaiting-min-age), a job-gone race or a stalled Drive read
+// fresh sighting (awaiting-min-age), a job-gone race a hold or a stalled Drive read
 // (drive-read-timeout) is worth retrying; every other skip waits for a person.
 func archiveTerminal(v reapReceipt) bool {
 	switch v.Result {
 	case "archived":
 		return true
 	case "skipped":
-		return v.Reason != "pane-live" && v.Reason != "pane-scan-failed" && v.Reason != "awaiting-min-age" && v.Reason != "job-active" && v.Reason != "not-finished" && v.Reason != "job-gone" && v.Reason != "job-unknown" && v.Reason != "drive-read-timeout"
+		return !strings.HasPrefix(v.Reason, "held:") && v.Reason != "pane-live" && v.Reason != "pane-scan-failed" && v.Reason != "awaiting-min-age" && v.Reason != "job-active" && v.Reason != "not-finished" && v.Reason != "job-gone" && v.Reason != "job-unknown" && v.Reason != "drive-read-timeout"
 	}
 	return false
 }
@@ -127,6 +128,7 @@ func (s *Service) archiveRechecked(ctx context.Context, hs *reapHost, root, job 
 	p, e := a.Plan(ctx, hs.host, job)
 	if e != nil {
 		rec.Result, rec.Reason = archive.Reason(e)
+		errors.As(e, &rec.Hold)
 		return
 	}
 	if e := s.Print(p); e != nil {
@@ -180,7 +182,7 @@ func retentionReason(retained []archive.Retention) string {
 // job whose name is a live pane again is skipped as pane-live. Each outcome is
 // an archive-job row in reap.jsonl; archived and every refusal other than a
 // live pane, a missing pane scan, an active or unfinished job, a job-gone
-// race, or a fresh sighting are final, and a failed attempt is retried at
+// race, a hold or a fresh sighting are final, and a failed attempt is retried at
 // most once an hour. Old close-pane rows still load but no longer feed this
 // stage. The --pr run scopes to one PR's cleanup and skips this host-wide
 // stage.
@@ -206,6 +208,7 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 		}
 	}
 	var errs []error
+	var holds []heldJob
 	names := make([]string, 0, len(hosts))
 	for name := range hosts {
 		names = append(names, name)
@@ -275,6 +278,14 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 					_ = files
 				}
 			}
+			if tried && strings.HasPrefix(prior.Reason, "held:") && now.Sub(prior.Time) < 24*time.Hour {
+				// The daily limit is for filesystem checks. Unsent jobs (including
+				// shadow sightings and overflow) still need the shared receipt lookup.
+				if acting && prior.Hold != nil && newest <= prior.Time.Unix() && skipReason == "" && !liveName(hs, job) && !hs.paneInUse(filepath.Join(root, job)) {
+					holds = append(holds, heldJob{h.Name, job, prior.Hold})
+				}
+				continue
+			}
 			if tried && newest > prior.Time.Unix() {
 				// A new job under a reused name restarts every clock: its
 				// files are newer than the earlier job's row, terminal or
@@ -328,6 +339,8 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 					rec.Result, rec.Reason = "skipped", hkSkip
 				case skipReason == "not-finished":
 					rec.Result, rec.Reason = "skipped", "not-finished"
+				case tried && strings.HasPrefix(prior.Reason, "held:"):
+					s.archiveRechecked(ctx, hs, root, job, acting, &rec)
 				case !tried || prior.Result != "skipped" || prior.Reason != "awaiting-min-age":
 					// A job-record lookup or listing-refresh error never attempted
 					// an archive, so both fall through to a fresh sighting; only
@@ -347,6 +360,10 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 					s.archiveRechecked(ctx, hs, root, job, acting, &rec)
 				}
 			}
+			if rec.Hold != nil {
+				holds = append(holds, heldJob{h.Name, job, rec.Hold})
+				resight(rec)
+			}
 			if reset && (rec.Result == "skipped" && rec.Reason == "awaiting-min-age" || !acting && rec.Result == "would-archive") {
 				// The reset starts a new clock with a fresh row even though
 				// an identical outcome is already logged: the dedupe in note
@@ -356,6 +373,9 @@ func (s *Service) reapArchive(ctx context.Context, r config.Repo, prNum int, rec
 			}
 			note(rec)
 		}
+	}
+	if acting {
+		errs = append(errs, s.notifyArchiveHolds(ctx, holds)...)
 	}
 	return errs
 }
@@ -370,6 +390,7 @@ type archiveRow struct {
 	Reason  string          `json:"reason,omitempty"`
 	Files   int             `json:"files,omitempty"`
 	Bytes   int64           `json:"bytes,omitempty"`
+	Hold    *archive.Hold   `json:"hold,omitempty"`
 	Archive *archive.Result `json:"archive,omitempty"`
 }
 
@@ -443,6 +464,7 @@ func (s *Service) ArchiveJobs(ctx context.Context, host string, olderThan time.D
 	}
 	var errs []error
 	counts := map[string]int{}
+	var holds []heldJob
 	archivedThisRun, eligibleLeft := 0, 0
 	// omittedFiles and omittedBytes add up the media left on the job hosts by the
 	// archived jobs of this run, or by the planned ones without --apply.
@@ -715,6 +737,7 @@ hosts:
 							countPendingEligible(jobIndex)
 						} else {
 							row.Result, row.Reason = archiveJobsReason(planErr)
+							errors.As(planErr, &row.Hold)
 						}
 					} else if budgetSpent() {
 						stoppedOnBudget = true
@@ -798,6 +821,9 @@ hosts:
 			if row.Result == "error" {
 				errs = append(errs, fmt.Errorf("%s job %s: %s", h.Name, job, row.Reason))
 			}
+			if row.Hold != nil {
+				holds = append(holds, heldJob{h.Name, job, row.Hold})
+			}
 			counts[row.Result]++
 			if e := s.archiveNote(row, o.DryRun); e != nil {
 				errs = append(errs, e)
@@ -806,6 +832,9 @@ hosts:
 				break hosts
 			}
 		}
+	}
+	if acting {
+		errs = append(errs, s.notifyArchiveHolds(ctx, holds)...)
 	}
 	var unscanned []string
 	if stoppedOnBudget || ctx.Err() != nil && unscannedStart >= 0 {
@@ -843,6 +872,7 @@ hosts:
 		Planned          int               `json:"planned"`
 		Dropped          int               `json:"dropped"`
 		WouldDrop        int               `json:"would_drop"`
+		Held             int               `json:"held"`
 		Skipped          int               `json:"skipped"`
 		ErrCount         int               `json:"errors"`
 		EligibleLeft     int               `json:"eligible_left"`
@@ -852,7 +882,7 @@ hosts:
 		UnscannedReasons map[string]string `json:"unscanned_host_reasons,omitempty"`
 		OmittedFiles     int               `json:"omitted_media_files,omitempty"`
 		OmittedBytes     int64             `json:"omitted_media_bytes,omitempty"`
-	}{"archive-jobs", !acting, olderThan.String(), counts["archived"], counts["archived-retained"], counts["would-archive"], counts["dropped"], counts["would-drop"], counts["skipped"], len(errs), eligibleLeft, archiveEligibleScope, stoppedOnBudget, unscanned, unscannedReasons, omittedFiles, omittedBytes}
+	}{"archive-jobs", !acting, olderThan.String(), counts["archived"], counts["archived-retained"], counts["would-archive"], counts["dropped"], counts["would-drop"], len(holds), counts["skipped"], len(errs), eligibleLeft, archiveEligibleScope, stoppedOnBudget, unscanned, unscannedReasons, omittedFiles, omittedBytes}
 	if e := s.Print(summary); e != nil {
 		errs = append(errs, e)
 	}

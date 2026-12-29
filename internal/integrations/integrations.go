@@ -369,6 +369,16 @@ func (h Handoffkeep) PutAttachment(ctx context.Context, path string) (string, er
 
 var attachmentID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// ReadDocument distinguishes an absent note from an unavailable store.
+func (Handoffkeep) ReadDocument(ctx context.Context, key string) (string, bool, error) {
+	c, err := hkClient()
+	if err != nil {
+		return "", false, err
+	}
+	doc, found, err := c.GetDocument(ctx, key)
+	return doc.Body, found, err
+}
+
 // Record stores data as the hk note document key.
 func (h Handoffkeep) Record(ctx context.Context, key string, data []byte) error {
 	c, e := hkClient()

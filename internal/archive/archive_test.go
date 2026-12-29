@@ -3071,3 +3071,25 @@ func TestResumeDeleteClearsLegacyRetainedEntries(t *testing.T) {
 		t.Fatalf("deleted resume still reports retention: %+v", res.Retained)
 	}
 }
+
+func TestArchiveHoldSample(t *testing.T) {
+	e := setup(t)
+	a := archiver(e, "")
+	a.HoldFiles = []string{"*.glb", "*.GLB"}
+	a.HoldLane = "desk"
+	dir := job(t, e.jobs, "sample")
+	for i := 0; i < 25; i++ {
+		write(t, filepath.Join(dir, fmt.Sprintf("%02d.glb", i)), "model")
+	}
+	if err := os.Symlink("00.glb", filepath.Join(dir, "link.glb")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Plan(context.Background(), reap.Host{Jobs: e.jobs}, "sample")
+	var h *Hold
+	if !errors.As(err, &h) || len(h.Paths) != 20 || h.Total != 25 || h.Lane != "desk" || h.Paths[0] != "00.glb" || h.Paths[19] != "19.glb" {
+		t.Fatalf("hold: %+v (%v)", h, err)
+	}
+	if len(e.hk.Requests()) != 0 {
+		t.Fatal("held plan reached hk")
+	}
+}
