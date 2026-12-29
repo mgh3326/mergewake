@@ -66,6 +66,18 @@ func (c *passJobRecords) job(ctx context.Context, id string) (integrations.JobRe
 	return rec, nil
 }
 
+// fresh is job for a decision that a job is not live: a miss or a record the
+// pass already holds is read again, since a job can spawn, or start again, after
+// the pass read it. The answer replaces the held one. A held read error stays:
+// it is never read as "not live".
+func (c *passJobRecords) fresh(ctx context.Context, id string) (integrations.JobRecord, error) {
+	delete(c.recs, id)
+	if errors.Is(c.errs[id], integrations.ErrJobNotFound) {
+		delete(c.errs, id)
+	}
+	return c.job(ctx, id)
+}
+
 // jobCand is one worktree a merged PR's job record named: a configured host and
 // the directory of an attempt that worked the PR.
 type jobCand struct{ host, path string }

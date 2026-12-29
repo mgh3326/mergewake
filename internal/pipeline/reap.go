@@ -376,14 +376,15 @@ func withReceiptError(sig, errText string) string {
 }
 
 // terminalWorktreeSig reports whether a worktree's latest row is a terminal
-// outcome: removed, or proven gone (every writer records a gone worktree as
-// skipped with reason worktree-gone). Such a worktree is never offered or
-// inspected again. Its error text, if any, does not change that outcome.
+// outcome: removed, whatever reconstruction note the reason carries, or proven
+// gone (every writer records a gone worktree as skipped with reason
+// worktree-gone). Such a worktree is never offered or inspected again. Its
+// error text, if any, does not change that outcome.
 func terminalWorktreeSig(sig string) bool {
 	if i := strings.Index(sig, reapSigError); i >= 0 {
 		sig = sig[:i]
 	}
-	return sig == "removed|" || sig == "skipped|worktree-gone"
+	return strings.HasPrefix(sig, "removed|") || sig == "skipped|worktree-gone"
 }
 
 // newReapHistory takes every stored row. Legacy sweep rows stay out of the
