@@ -478,6 +478,10 @@ const LegacyEveryDefault = "24h"
 // RepoBudgetDefault limits one repository's reap work in each daemon pass.
 const RepoBudgetDefault = "3m"
 
+// DefaultWorkerUnboundAfter is how long an unbound worker worktree must be
+// untouched when reap.worker_unbound_after is unset.
+const DefaultWorkerUnboundAfter = 72 * time.Hour
+
 type Reap struct {
 	Enabled       bool   `yaml:"enabled"`
 	Act           bool   `yaml:"act"`
@@ -1238,7 +1242,7 @@ func validateReap(c *Config) error {
 	if c.Reap.WorkerUnboundAfter == "" {
 		c.Reap.WorkerUnboundAfter = "72h"
 	}
-	if _, e = OptionalAge(c.Reap.WorkerUnboundAfter); e != nil {
+	if _, e = c.Reap.WorkerUnboundAfterOrDefault(); e != nil {
 		return fmt.Errorf("reap.worker_unbound_after: %w", e)
 	}
 	if c.Reap.RepoBudget == "" {
@@ -1743,6 +1747,15 @@ func OptionalDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid duration %q", s)
 	}
 	return d, nil
+}
+
+// WorkerUnboundAfterOrDefault parses reap.worker_unbound_after, applying its
+// 72h default to an unset value. Zero and "off" disable the rule.
+func (r Reap) WorkerUnboundAfterOrDefault() (time.Duration, error) {
+	if r.WorkerUnboundAfter == "" {
+		return DefaultWorkerUnboundAfter, nil
+	}
+	return OptionalAge(r.WorkerUnboundAfter)
 }
 
 // OptionalAge parses a duration that may be zero or "off" and also accepts

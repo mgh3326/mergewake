@@ -124,7 +124,7 @@ func repoConfig(dir string) config.Config {
 		StateDir: dir,
 		Daemon:   config.Daemon{Act: true},
 		Hosts:    []reap.Host{{Name: "local", Jobs: "/jobs"}},
-		Reap:     config.Reap{Enabled: true, Act: true, WorktreeAfter: "0", ScanAfter: "720h", Regenerable: config.DefaultReapRegenerable, Disposable: config.DefaultReapDisposable},
+		Reap:     config.Reap{Enabled: true, Act: true, WorktreeAfter: "0", WorkerUnboundAfter: "0", ScanAfter: "720h", Regenerable: config.DefaultReapRegenerable, Disposable: config.DefaultReapDisposable},
 		Repos:    []config.Repo{{Name: "example/project", Branch: "main"}},
 	}
 }

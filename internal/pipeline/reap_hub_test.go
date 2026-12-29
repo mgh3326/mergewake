@@ -57,6 +57,9 @@ type fakeReapHub struct {
 	// closeFails makes the next pane.close calls answer a node error.
 	closeOutcomes []string
 	closeFails    int
+	// evidence maps a cwd to the evidence object worktree.inspect returns for
+	// an evidence read; a cwd it does not name has no evidence object.
+	evidence map[string]map[string]any
 	// commons maps a cwd to the common git dir worktree.inspect reports for it
 	// (/repo/.git when absent); lists holds each common's worktree.list rows,
 	// served listPage rows at a time (all at once when zero) behind an offset
@@ -253,6 +256,11 @@ func (h *fakeReapHub) handler(t *testing.T) http.Handler {
 					common = c
 				}
 				result = map[string]any{"worktree": map[string]any{"path": top, "branch": branch, "head": head, "origin_url": origin, "common": common}}
+			}
+			if _, asked := body["args"].(map[string]any)["evidence"]; asked {
+				if evidence := h.evidence[body["args"].(map[string]any)["cwd"].(string)]; evidence != nil {
+					result.(map[string]any)["evidence"] = evidence
+				}
 			}
 		case "worktree.list":
 			args := body["args"].(map[string]any)
