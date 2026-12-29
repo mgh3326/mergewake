@@ -348,6 +348,22 @@ func list[T any](ctx context.Context, c *Client, route string) ([]T, error) {
 	return nil, errors.New("GitHub pagination limit reached; refusing partial data")
 }
 
+// HandoverRefs lists the live panewire snapshot refs and their targets.
+func (c *Client) HandoverRefs(ctx context.Context, repo string) ([]Ref, error) {
+	rows, err := list[struct {
+		Ref    string `json:"ref"`
+		Object Ref    `json:"object"`
+	}](Uncached(ctx), c, base(repo)+"/git/matching-refs/panewire/handover/")
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]Ref, 0, len(rows))
+	for _, row := range rows {
+		refs = append(refs, Ref{Ref: row.Ref, SHA: row.Object.SHA})
+	}
+	return refs, nil
+}
+
 type Ref struct {
 	SHA  string `json:"sha"`
 	Ref  string `json:"ref"`

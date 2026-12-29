@@ -71,6 +71,8 @@ type Service struct {
 	// patches caches each PR head's patch id (see patchIDOf), guarded by
 	// patchMu.
 	patches map[string]string
+	// Hand-over commit metadata is immutable, even after the ref goes away.
+	handoverCommits map[[2]string]handoverParent
 	// baseDrops caches successful base-drop verdicts by base/head and
 	// merge-base/head, guarded by its keyed path lock.
 	baseDrops map[string]baseDropResult

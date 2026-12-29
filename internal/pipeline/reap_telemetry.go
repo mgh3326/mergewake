@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
@@ -435,6 +436,31 @@ func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, ba
 	v, e := o.Ops.(interface {
 		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
 	}).WorktreeRemoveDisposable(mutationCtx, cwd, head, base, regenerable, disposable, expendable, detached)
+	o.measure("worktree-remove", st)
+	return v, e
+}
+
+func (o timedHubOps) SnapshotPanes(ctx context.Context) ([]reap.Pane, error) {
+	st := time.Now()
+	defer o.measure("panes", st)
+	reader, ok := o.Ops.(interface {
+		SnapshotPanes(context.Context) ([]reap.Pane, error)
+	})
+	if !ok {
+		return o.Ops.AllPanes(ctx)
+	}
+	return reader.SnapshotPanes(ctx)
+}
+
+func (o timedHubOps) WorktreeRemoveSnapshot(ctx context.Context, cwd, head, base string, regenerable []string, snapshot reap.Snapshot) (reap.WorktreeRemoveResult, error) {
+	st := time.Now()
+	mutationCtx, cancel := reap.MutationContext(ctx)
+	defer cancel()
+	remover, ok := o.Ops.(reap.SnapshotRemover)
+	if !ok {
+		return reap.WorktreeRemoveResult{}, fmt.Errorf("snapshot removal unavailable")
+	}
+	v, e := remover.WorktreeRemoveSnapshot(mutationCtx, cwd, head, base, regenerable, snapshot)
 	o.measure("worktree-remove", st)
 	return v, e
 }

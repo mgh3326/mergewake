@@ -50,6 +50,10 @@ type reapReceipt struct {
 	Source   string    `json:"source,omitempty"`    // what named a merged-PR worktree: pane, receipt or job-record
 	Kind     string    `json:"kind,omitempty"`      // orphan-worktree classification
 
+	Snapshot    string           `json:"snapshot,omitempty"`
+	SnapshotRef string           `json:"snapshot_ref,omitempty"`
+	SavedFiles  []reap.SavedFile `json:"saved_files,omitempty"`
+
 	// beforeRemoval marks the row that records a commit ahead of its checkout's
 	// removal. It is always appended, and the row after the removal is the one
 	// the pass counts. Never persisted.
@@ -239,7 +243,11 @@ func freshAllPanes(ctx context.Context, ops reap.Ops) ([]reap.Pane, error) {
 
 // refreshPanes checks the full pane list before removal and inspects new cwds.
 func (hs *reapHost) refreshPanes(ctx context.Context) error {
-	all, err := freshAllPanes(ctx, hs.ops)
+	return hs.readPanes(ctx, freshAllPanes)
+}
+
+func (hs *reapHost) readPanes(ctx context.Context, list func(context.Context, reap.Ops) ([]reap.Pane, error)) error {
+	all, err := list(ctx, hs.ops)
 	if err != nil {
 		return err
 	}

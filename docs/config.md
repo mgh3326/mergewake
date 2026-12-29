@@ -87,6 +87,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | --- | --- | --- |
 | `enabled` | `false` | Gates the `reap` command and daemon role. |
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
+| `handover_checkouts` | `false` | Allow the panewire hub to remove a merged worker checkout against a verified hand-over snapshot. See Worker worktrees. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
 | `worker_unbound_after` | `72h` | How long a `wk/` worktree with no live owning job must be untouched before it may be removed (see Worker worktrees). Takes whole days too (`3d`). `0` or `off` turns the rule off; a negative value is refused at load. |
 | `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts takes up what it left on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
@@ -517,8 +518,8 @@ Unity's `Library/`, `bin/` and `obj/` count as expendable when listed there, as
 the defaults do); the branch must be released — its origin head equal to the
 checkout, or, when the remote ref is gone as delete-branch-on-merge leaves it,
 the checkout's commit in the base the node proves — and no live pane (agent or
-plain shell) may use it. The one exception to the modified and untracked rule is
-`expendable_changes`, below. Immediately before the call the pass revalidates the
+plain shell) may use it. Exceptions for changed files are described under
+`handover_checkouts` and `expendable_changes` below. Immediately before the call the pass revalidates the
 whole candidate through the node — same origin, common dir, path, branch and
 head — and keeps a checkout that changed. The pass deletes nothing itself, so a
 refused removal leaves the checkout and its report draft as they were. Anything
@@ -535,6 +536,26 @@ host's cursor stays at that candidate.
 The pass reads the PR inventories once, so right before a removal it asks GitHub
 again, past the caches, for open PRs from that branch. One found keeps the
 checkout with `open-pr`; a read that fails keeps it with `open-pr-unread`.
+
+With `reap.handover_checkouts: true` (default false), an acting hub pass can
+retry a merged worker's `dirty` or `unpushed` checkout against a hand-over
+snapshot. A locally unpushed HEAD needs this proof before any removal request.
+The PR must stand, main must be healthy and no open PR or pane may use the
+checkout. The snapshot's only parent must be HEAD. Reap checks the hand-over
+refs, then the merged PR's snapshot messages if the ref was released. A fresh
+hk record must name this host and directory, a terminal job and the PR's task.
+Missing or foreign records leave the original refusal. An active job gives
+`snapshot-job-active:<state>`, a missing or different task gives
+`snapshot-task-mismatch`, and a failed read gives `snapshot-unread`.
+
+The node must match tracked content and save untracked files. Snapshot requests
+omit both disposable and expendable lists. Ignored files outside
+`reap.regenerable` still block removal. Only `snapshot-mismatch` tries another
+snapshot (newest first, three attempts total). An older node's `invalid_args`
+keeps the original reason. Other refusals such as `snapshot-unavailable` and
+`untracked-unsaved` keep their reason and files. Check `reap.jsonl` for the
+commit and ref before each request and `saved_files` on success. A lost reply
+produces an error row.
 
 `repos[].reap.expendable_changes` (default empty, off) lets a merged PR's
 worktree go although files in it changed. It is for tools that rewrite files in

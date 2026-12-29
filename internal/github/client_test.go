@@ -745,3 +745,16 @@ func TestClearRecoveryTreatsMissingRefsAsDeleted(t *testing.T) {
 		})
 	}
 }
+
+func TestHandoverRefs(t *testing.T) {
+	c := api(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/org/project/git/matching-refs/panewire/handover/" {
+			t.Errorf("route %s", r.URL)
+		}
+		reply(w, []any{map[string]any{"ref": "refs/panewire/handover/j/abc", "object": map[string]string{"sha": "abc"}}})
+	})
+	refs, err := c.HandoverRefs(context.Background(), "org/project")
+	if err != nil || len(refs) != 1 || refs[0].Ref != "refs/panewire/handover/j/abc" || refs[0].SHA != "abc" {
+		t.Fatalf("%v %v", refs, err)
+	}
+}
