@@ -26,7 +26,7 @@ func (h *Hold) Error() string { return "held:" + h.Kinds }
 func (h *Hold) Unwrap() error { return &Skip{h.Error()} }
 
 // A nil planned list is the initial check. A marked folder defers file
-// holds until the planner supplies its (possibly empty) Drive list.
+// holds until the planner supplies its (possibly empty) list of copied files and omitted metadata.
 func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files []File, checkouts map[string]bool, planned []string) *Hold {
 	checkFiles := len(a.HoldFiles) > 0 && !ExcludedName(a.HoldFilesExcept, job)
 	if !checkFiles && (!a.HoldCheckouts || len(checkouts) == 0) {
@@ -67,12 +67,15 @@ func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files
 			if f.kind != 'f' || rules.covers(a, f.Path) {
 				continue
 			}
-			// The Drive list preserves the sorted listing order.
+			// The planner supplies sorted paths.
 			if _, selected := slices.BinarySearch(planned, f.Path); selected {
 				continue
 			}
 			for _, pattern := range a.HoldFiles {
 				if match, _ := path.Match(strings.ToLower(pattern), strings.ToLower(path.Base(f.Path))); match {
+					if f.Path == "abandoned-worktree.patch" && f.Size >= 1 && f.Size <= 4096 && a.headerOnlyPatch(ctx, h, dir, f) {
+						break
+					}
 					hold.Paths = append(hold.Paths, f.Path)
 					break
 				}
@@ -109,4 +112,19 @@ func (a *Archiver) hold(ctx context.Context, h reap.Host, job, dir string, files
 		hold.Started = time.Unix(oldest, 0).UTC()
 	}
 	return hold
+}
+
+// A clean sweep still writes a patch. Only trust a complete read of the
+// listed file, and keep leading whitespace significant for status lines.
+func (a *Archiver) headerOnlyPatch(ctx context.Context, h reap.Host, dir string, f File) bool {
+	body, err := a.on(ctx, h.SSH, "", "cat", path.Join(dir, f.Path))
+	if err != nil || int64(len(body)) != f.Size {
+		return false
+	}
+	for line := range strings.Lines(string(body)) {
+		if !strings.HasPrefix(line, "#") && strings.TrimSpace(line) != "" {
+			return false
+		}
+	}
+	return true
 }

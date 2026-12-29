@@ -1053,6 +1053,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		move        bool   // copied to Drive
 		text        bool   // content read and inspected
 	}
+	var metadata []string
 	var decisions []decision
 	var candidates []File
 	for _, f := range files {
@@ -1080,6 +1081,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			d.reason, d.appleDouble = "appledouble", true
 		case rules.lockRule && emptyLockFile(f):
 			// A lock or count file with no bytes carries no state worth a copy.
+			metadata = append(metadata, f.Path)
 			p.EmptyLockFiles++
 			continue
 		case omit && isMedia(f) && !manifestCopies(prior, f.Path):
@@ -1113,6 +1115,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			p.ExcludedEntries = append(p.ExcludedEntries, Exclusion{Path: d.file.Path, Reason: "non-regular"})
 		case d.reason != "":
 			if d.appleDouble {
+				metadata = append(metadata, d.file.Path)
 				p.AppleDouble = append(p.AppleDouble, d.file.Path)
 			}
 			p.ExcludedEntries = append(p.ExcludedEntries, Exclusion{Path: d.file.Path, Reason: d.reason})
@@ -1134,10 +1137,15 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 			p.Bytes += d.file.Size
 		}
 	}
-	// KEEP-WHOLE only releases matches selected for copying. The final
-	// list reflects all exclusions, including results of the text inspection.
+	// KEEP-WHOLE releases copied matches and metadata omitted by the
+	// planner. Other exclusions, including text inspection failures, still hold.
 	if marked && len(a.HoldFiles) > 0 {
-		if hold := a.hold(ctx, h, job, dir, files, checkouts, p.Move); hold != nil {
+		planned := p.Move
+		if len(metadata) > 0 {
+			planned = append(metadata, p.Move...)
+			sort.Strings(planned)
+		}
+		if hold := a.hold(ctx, h, job, dir, files, checkouts, planned); hold != nil {
 			return nil, hold
 		}
 	}
