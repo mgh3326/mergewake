@@ -2758,6 +2758,30 @@ func TestArchiveHoldReusedNameEventID(t *testing.T) {
 	}
 }
 
+func TestArchiveHoldMissingHoldReceiptDoesNotStopOtherFolders(t *testing.T) {
+	f := holdFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	started := now.Add(-time.Hour)
+	jobs := []heldJob{
+		{Host: "local", Job: "a-missing-hold", Hold: &archive.Hold{Lane: "desk", Kinds: "file", Started: started}},
+		{Host: "local", Job: "b-valid", Hold: &archive.Hold{Lane: "desk", Kinds: "file", Started: started}},
+	}
+	f.hk.SetDocument(jobs[0].key(), `{"time":"2026-12-30T00:00:00Z"}`)
+	body, err := json.Marshal(holdNotice{heldJob: jobs[1], EventID: "already-sent", Time: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.hk.SetDocument(jobs[1].key(), string(body))
+
+	errs := f.s.notifyArchiveHolds(context.Background(), jobs)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "invalid archive hold receipt") {
+		t.Fatalf("invalid receipt error: %v", errs)
+	}
+	if !jobs[1].Notified || f.s.Notifier.(*fakeNotifier).count != 0 {
+		t.Fatalf("valid receipt was not honored after malformed one: notified=%v events=%+v", jobs[1].Notified, f.s.Notifier.(*fakeNotifier).events)
+	}
+}
+
 func TestReapArchiveHoldConfirmed(t *testing.T) {
 	f := holdFixture(t)
 	f.s.GH = &multiRepoGH{}
