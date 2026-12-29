@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/config"
@@ -35,6 +36,9 @@ const workerBranchPrefix = "wk/"
 
 // workerSource is the receipt Source of a row this pass wrote.
 const workerSource = "worktree-list"
+
+// workerDirtyFiles is the most paths a dirty row names.
+const workerDirtyFiles = 20
 
 // workerRows counts one host's work in a pass.
 type workerRows struct {
@@ -440,6 +444,9 @@ type workerCand struct {
 	head   string
 	job    string
 	common string // the clone's git common dir
+	// expendable are the changed-path globs this judgment lets the removal
+	// delete, empty unless the merged rule passed it (evaluate).
+	expendable []string
 }
 
 // workerListing is what discovery read of one host.
@@ -677,25 +684,39 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	if reason := paneUse(hs, c.path); reason != "" {
 		return keep(reason)
 	}
+	// bound reads the job hk binds p's task to when a rule first asks, and the
+	// closed-unmerged and unbound rules share that read.
+	bound := sync.OnceValues(func() (string, error) {
+		if p == nil {
+			return "", nil
+		}
+		return w.s.prJobNow(ctx, w.r, *p)
+	})
 	// unbound is the no-owning-job verdict the unbound-worker rule took over.
 	unbound := ""
 	switch {
 	case open[c.branch]:
 		return keep("open-pr")
 	case p != nil && (p.Merged || p.MergedAt != nil):
-		reason, cut := w.merged(ctx, hs, c, p, errs)
+		asMerged := false
+		reason, cut := w.merged(ctx, hs, c, p, &asMerged, errs)
 		if cut {
 			return nil
 		}
 		if reason != "" {
 			return keep(reason)
 		}
+		// Changed files go only with the merged work: after a revert, or in a
+		// checkout that moved past the PR, they may belong to the next try.
+		if asMerged {
+			c.expendable = w.r.Reap.ExpendableChanges
+		}
 	default:
 		// A closed-unmerged PR or none at all: the job has to be over.
-		reason, cut := w.unmerged(ctx, hs, c, p, errs)
+		reason, cut := w.unmerged(ctx, hs, c, p, bound, errs)
 		if !cut && w.unboundAfter > 0 && workerUnboundReason(reason) {
 			unbound = reason
-			reason, cut = w.unboundLiveness(ctx, c, p, errs)
+			reason, cut = w.unboundLiveness(ctx, c, p, bound, errs)
 		}
 		if cut {
 			return nil
@@ -777,8 +798,10 @@ func paneUse(hs *reapHost, path string) string {
 // merged is the merged-PR rule: the merge is followed by a watch verdict that
 // is healthy, or by a revert whose own follow-up is green. It returns a keep
 // reason, or "" when the checkout may go; cut reports that the budget cut a
-// read, so there is no reason to give.
-func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
+// read, so there is no reason to give. asMerged is set when the merged PR's
+// head contains the checkout's commit and the revert watch answers no merged
+// revert of the PR.
+func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, asMerged *bool, errs *[]error) (reason string, cut bool) {
 	var mergedAt *time.Time
 	if p.MergedAt != nil {
 		mergedAt = parsedTime(*p.MergedAt)
@@ -797,8 +820,10 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	// A head that the merged PR and the base do not contain, and that is not
 	// its branch's head either, is local work GitHub never got; it must never be
 	// removed, and the reason says so.
+	inPR := p.Head.SHA != "" && c.head == p.Head.SHA
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
 		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
+		inPR = ok
 		// The base is asked only once the PR head has answered no. A failed or
 		// cut read is not made good by the other comparison, cached or not.
 		if e == nil && !ok {
@@ -842,6 +867,7 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
 		return "revert-check-failed", false
 	}
+	*asMerged = inPR && (recovery == nil || recovery.MergedAt == nil)
 	if recovery != nil {
 		if recovery.MergedAt != nil {
 			at := parsedTime(*recovery.MergedAt)
@@ -910,20 +936,22 @@ func unreadAnswer(e error, reason string) (string, bool) {
 // wk/<job> on this host must be terminal. A PR binding another job refuses the
 // checkout instead of standing in for the branch's own job. It returns as
 // merged does.
-func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
+func (w *workerPass) unmerged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, bound func() (string, error), errs *[]error) (reason string, cut bool) {
 	job := c.job
 	if job == "" || !reap.ValidJobName(job) {
 		return "job-unknown", false
 	}
 	if p != nil {
-		b, e := w.s.reapBind(ctx, w.r, *p)
+		boundJob, e := bound()
 		if cutRead(ctx, e, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
 			return "", true
 		}
 		switch {
-		case e != nil:
+		// A sink that reads no task's job binds none; the job read below
+		// refuses the checkout.
+		case e != nil && !errors.Is(e, errNoTaskJobs):
 			return "job-binding-error", false
-		case b.Job != "" && b.Job != job:
+		case boundJob != "" && boundJob != job:
 			return "job-conflict", false
 		}
 	}
@@ -966,10 +994,14 @@ func jobActiveReason(state string) string {
 	return "job-active:" + state
 }
 
+// errNoTaskJobs is prJobNow's answer for a sink that reads no task's job.
+var errNoTaskJobs = errors.New("the sink reads no task's job")
+
 // prJobNow is the job hk binds p's task to at this read. reapBind keeps a
 // binding for the life of the process and a task can be bound again, so the
-// unbound-worker rule does not ask it. A PR naming a task whose job the sink
-// cannot be asked about is an error, never a task with no job.
+// closed-unmerged and unbound-worker rules do not ask it. A PR naming a task
+// whose job the sink cannot be asked about is an error, never a task with no
+// job.
 func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (string, error) {
 	task, err := s.prTask(ctx, r, p)
 	if err != nil || task == "" {
@@ -977,7 +1009,7 @@ func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (s
 	}
 	jobs, ok := s.Sink.(reapJobs)
 	if !ok {
-		return "", errors.New("the sink reads no task's job")
+		return "", errNoTaskJobs
 	}
 	job, _, err := jobs.TaskJob(ctx, task)
 	return job, err
@@ -987,11 +1019,11 @@ func (s *Service) prJobNow(ctx context.Context, r config.Repo, p github.Pull) (s
 // job, then the job the branch names, each on any host. It returns a keep
 // reason, or "" when neither is live: hk does not have it, or its state is
 // terminal. It returns as merged does.
-func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, errs *[]error) (reason string, cut bool) {
-	var bound string
+func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *github.Pull, bound func() (string, error), errs *[]error) (reason string, cut bool) {
+	var boundJob string
 	var bindErr error
 	if p != nil {
-		bound, bindErr = w.s.prJobNow(ctx, w.r, *p)
+		boundJob, bindErr = bound()
 		if cutRead(ctx, bindErr, fmt.Sprintf("PR %d job binding", p.Number), "job binding", errs) {
 			return "", true
 		}
@@ -1001,7 +1033,7 @@ func (w *workerPass) unboundLiveness(ctx context.Context, c workerCand, p *githu
 		branchJob = ""
 	}
 	unread := false
-	for _, job := range []string{bound, branchJob} {
+	for _, job := range []string{boundJob, branchJob} {
 		switch {
 		case job == "":
 			continue
@@ -1092,16 +1124,17 @@ func terminalJobState(state string) bool {
 
 // remove is the one removal path: re-read the pane list, revalidate the whole
 // candidate identity through the node, then ask the node's guarded removal
-// with the disposable list. A refusal is a row with its reason; nothing is
-// deleted here, so a refused removal leaves the checkout, draft included. A
-// budget cut in either read returns nil, as in evaluate.
+// with the disposable list and the candidate's expendable globs. A refusal is
+// a row with its reason; nothing is deleted here, so a refused removal leaves
+// the checkout, draft included. A budget cut in either read returns nil, as in
+// evaluate.
 func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
 	keep := func(reason string) *reapReceipt {
 		rec.Result, rec.Reason = "skipped", reason
 		return rec
 	}
 	remover, ok := hs.ops.(interface {
-		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
+		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
 	})
 	if !ok || !hs.viaHub {
 		return keep("hub-guard-unavailable")
@@ -1141,7 +1174,7 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 		return keep("worktree-changed")
 	}
 	result, e := remover.WorktreeRemoveDisposable(ctx, c.path, c.head, w.r.Branch,
-		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, false)
+		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, c.expendable, false)
 	if ctx.Err() != nil {
 		w.overran = true
 	}
@@ -1154,8 +1187,14 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	switch result.Outcome {
 	case "removed":
 		rec.Result = "removed"
+		// The changes are gone with the worktree; their names are kept.
+		if len(result.Changed) > 0 {
+			rec.Changed, rec.ChangedTotal = result.Changed, result.ChangedTotal
+		}
 	case "dirty":
 		rec.Result, rec.Reason = "skipped", "dirty"
+		rec.Files = result.Files[:min(len(result.Files), workerDirtyFiles)]
+		rec.FilesTotal = result.FilesTotal
 	case "unmerged-or-unpushed", "unpushed":
 		rec.Result, rec.Reason = "skipped", "unpushed"
 	case "ignored-files":

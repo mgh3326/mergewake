@@ -41,7 +41,7 @@ type reapReceipt struct {
 	Reason   string    `json:"reason,omitempty"`
 	Error    string    `json:"error,omitempty"`     // one-line, redacted, bounded text of the error behind a skipped or error row
 	RetryKey string    `json:"retry_key,omitempty"` // stable failure id a failed close backs off on (abandonRetryKey); a row without one keys on its reason
-	Files    []string  `json:"files,omitempty"`     // ignored paths named by a refusing removal skip
+	Files    []string  `json:"files,omitempty"`     // paths named by a refusing removal skip: ignored ones, or what kept a dirty worktree
 	Job      string    `json:"job,omitempty"`       // job dir name of a closed pane or archived job
 	Task     string    `json:"task,omitempty"`      // Mergewake-Task of a job-bound row
 	Open     []string  `json:"open,omitempty"`      // open PRs (owner/name#N) keeping a job's pane
@@ -53,6 +53,13 @@ type reapReceipt struct {
 	// hostSkip is the typed host skip an error row reports instead of a
 	// repository error, when the hub cannot serve the row's host. Never persisted.
 	hostSkip error `json:"-"`
+
+	// FilesTotal counts the paths that kept a dirty worktree, of which Files
+	// holds the first. Changed are the changed paths a removal deleted with the
+	// worktree, as the node listed them, and ChangedTotal all of them.
+	FilesTotal   int      `json:"files_total,omitempty"`
+	Changed      []string `json:"changed,omitempty"`
+	ChangedTotal int      `json:"changed_total,omitempty"`
 
 	Hold    *archive.Hold   `json:"hold,omitempty"`
 	Archive *archive.Result `json:"archive,omitempty"` // Drive dir, hk ids and excluded files of an archive
@@ -359,6 +366,14 @@ func reapRowSig(v reapReceipt) string {
 	// reads, so a row that changes either is not a repeat (hk 7019).
 	if v.Recreated || v.Reinspects > 0 {
 		sig += fmt.Sprintf("|recreated=%t reinspects=%d", v.Recreated, v.Reinspects)
+	}
+	// The counted paths of a dirty or removed row are what it records: a row
+	// that names others is not a repeat of the same result and reason.
+	if v.FilesTotal > 0 {
+		sig += fmt.Sprintf("|files %d %s", v.FilesTotal, filesSig(v.Files))
+	}
+	if v.ChangedTotal > 0 {
+		sig += fmt.Sprintf("|changed %d %s", v.ChangedTotal, filesSig(v.Changed))
 	}
 	return withReceiptError(sig, v.Error)
 }
