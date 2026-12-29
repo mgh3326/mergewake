@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/reap"
@@ -35,16 +34,6 @@ func (o *stuckOps) AllPanes(context.Context) ([]reap.Pane, error) {
 	return o.next(&o.all)
 }
 func (o *stuckOps) Inspect(context.Context, string) (*reap.Worktree, error) { return nil, nil }
-func (o *stuckOps) Capture(context.Context, reap.Pane, string, *time.Time, bool) (reap.Capture, error) {
-	return reap.Capture{}, nil
-}
-func (o *stuckOps) Composer(context.Context, reap.Pane) (string, error) {
-	return "", reap.ErrUnsupported
-}
-func (o *stuckOps) CloseExact(context.Context, reap.Pane) (string, error) {
-	return "", reap.ErrUnsupported
-}
-func (o *stuckOps) JobDone(context.Context, string, string) error { return nil }
 
 // TestStuckPaneGoneNeedsAProvenScan pins the absence proof on one host: a
 // recorded pane id is looked for as it was, a record that names none is proven

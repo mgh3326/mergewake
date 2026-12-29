@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -663,99 +662,4 @@ func (h HubHost) WorktreePrune(ctx context.Context, common string, olderThanS in
 func UnknownCommand(err error) bool {
 	var h *hubError
 	return errors.As(err, &h) && h.Status == http.StatusBadRequest && h.Code == "invalid_request"
-}
-
-// Capture saves into the node's <inbox>/jobs/<pane name>; a job whose dir is
-// named otherwise cannot be captured through the hub.
-func (h HubHost) Capture(ctx context.Context, pane Pane, job string, mergedAt *time.Time, write bool) (Capture, error) {
-	if job != pane.Name {
-		return Capture{}, fmt.Errorf("hub pane.capture: job %s is not the pane name: %w", job, ErrUnsupported)
-	}
-	// Without a merge time no report.md is fresh, as in Exec.Capture: a cutoff
-	// past any mtime makes the node capture the screen.
-	args := map[string]any{"pane_id": pane.ID, "name": pane.Name, "cwd": pane.Cwd, "merged_after": int64(math.MaxInt64), "write": write}
-	if mergedAt != nil {
-		args["merged_after"] = mergedAt.Unix()
-	}
-	var v struct {
-		Outcome string `json:"outcome"`
-		Saved   string `json:"saved"`
-	}
-	if err := h.Hub.Command(ctx, h.Machine, "pane.capture", args, &v); err != nil {
-		return Capture{}, err
-	}
-	switch v.Outcome {
-	case "report", "screen", "would-screen":
-		if v.Saved == "" {
-			return Capture{}, errors.New("hub pane.capture: missing saved path")
-		}
-		return Capture{Saved: v.Saved}, nil
-	case CaptureNotAJob, CapturePaneGone, CapturePaneChanged:
-		return Capture{Skip: v.Outcome}, nil
-	}
-	return Capture{}, fmt.Errorf("hub pane.capture: unknown outcome %q", v.Outcome)
-}
-
-// Composer uses the node's identity-checked visible read. Only a recognized
-// empty composer permits closing; transport failures preserve unknown.
-func (h HubHost) Composer(ctx context.Context, pane Pane) (string, error) {
-	var v struct {
-		Outcome  string `json:"outcome"`
-		Composer string `json:"composer"`
-	}
-	args := map[string]any{"pane_id": pane.ID, "name": pane.Name, "cwd": pane.Cwd, "tail_lines": 0}
-	if err := h.Hub.Command(ctx, h.Machine, "pane.read", args, &v); err != nil {
-		return ComposerUnknown, err
-	}
-	if v.Outcome != "read" {
-		return ComposerUnknown, nil
-	}
-	switch v.Composer {
-	case "empty":
-		return ComposerEmpty, nil
-	case "has_text":
-		return ComposerText, nil
-	default:
-		return ComposerUnknown, nil
-	}
-}
-
-// JobDone invokes panewire on the job's host. The node confines report access to
-// the two paths pane.capture can return and deduplicates completed reports.
-func (h HubHost) JobDone(ctx context.Context, job, report string) error {
-	if !ValidJobName(job) {
-		return errors.New("job name invalid")
-	}
-	var v struct {
-		Outcome string `json:"outcome"`
-	}
-	args := map[string]string{"job": job}
-	if report != "" {
-		args["report"] = report
-	}
-	if err := h.Hub.Command(ctx, h.Machine, "job.done", args, &v); err != nil {
-		return err
-	}
-	switch v.Outcome {
-	case "done", "already-done":
-		return nil
-	}
-	return fmt.Errorf("hub job.done: refused outcome %q", v.Outcome)
-}
-
-// CloseExact asks the node to re-read herdr and close the pane only when its
-// id, name, status and cwd still match.
-func (h HubHost) CloseExact(ctx context.Context, pane Pane) (string, error) {
-	var v struct {
-		Outcome string `json:"outcome"`
-	}
-	args := map[string]string{"pane_id": pane.ID, "name": pane.Name, "agent_status": pane.Status, "cwd": pane.Cwd}
-	if err := h.Hub.Command(ctx, h.Machine, "pane.close", args, &v); err != nil {
-		return "", err
-	}
-	switch v.Outcome {
-	case CloseClosed, CapturePaneGone, CapturePaneChanged:
-		return v.Outcome, nil
-	}
-	return "", fmt.Errorf("hub pane.close: unknown outcome %q", v.Outcome)
 }

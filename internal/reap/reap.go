@@ -15,7 +15,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -88,44 +87,20 @@ func (h Host) MachineID() string {
 	return h.Name
 }
 
-// Ops is one host's pane surface: discovery, worktree inspection, output
-// capture and the guarded close. Exec implements it locally or over ssh,
-// HubHost through the panewire hub.
-type Ops interface {
-	Panes(context.Context) ([]Pane, error)
-	AllPanes(context.Context) ([]Pane, error)
-	Inspect(context.Context, string) (*Worktree, error)
-	Capture(context.Context, Pane, string, *time.Time, bool) (Capture, error)
-	Composer(context.Context, Pane) (string, error)
-	CloseExact(context.Context, Pane) (string, error)
-	JobDone(context.Context, string, string) error
-}
-
-// ErrUnsupported is an operation the host's transport cannot perform yet.
-var ErrUnsupported = errors.New("not supported on this host's transport")
-
-// Capture and close outcomes. The skip values are receipt reasons verbatim.
-const (
-	CaptureNotAJob     = "not-a-job"
-	CapturePaneGone    = "pane-gone"
-	CapturePaneChanged = "pane-changed"
-	CloseClosed        = "closed"
-)
-
-// Capture is where a pane's output was (or would be) saved before a close,
-// or the reason the pane must be skipped instead.
-type Capture struct {
-	Saved string
-	Skip  string
-}
-
-// JobDir resolves the job directory for a named pane. Empty jobs config or an
-// unsafe name yields an empty result.
+// JobDir resolves a valid job name within this host's configured jobs root.
 func (h Host) JobDir(name string) string {
 	if h.Jobs == "" || !ValidJobName(name) {
 		return ""
 	}
 	return filepath.Join(h.Jobs, name)
+}
+
+// Ops is one host's pane discovery and worktree inspection surface. Exec
+// implements it locally or over ssh, HubHost through the panewire hub.
+type Ops interface {
+	Panes(context.Context) ([]Pane, error)
+	AllPanes(context.Context) ([]Pane, error)
+	Inspect(context.Context, string) (*Worktree, error)
 }
 
 // ValidJobName keeps a pane name inside a single safe path segment.
@@ -290,158 +265,6 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 	return e.Runner.Run(ctx, "ssh", []string{"-o", "BatchMode=yes", "-T", "-n", e.Host.SSH, Join(args)}, "", "")
 }
 
-func (e Exec) Close(ctx context.Context, pane string) error {
-	_, err := e.Run(ctx, "herdr", "pane", "close", pane)
-	return err
-}
-
-// CloseExact re-reads the agent list immediately before closing and only
-// proceeds when the pane is still there, unchanged: the discovery list is a
-// stale snapshot, and a pane that went back to work since must survive.
-func (e Exec) CloseExact(ctx context.Context, pane Pane) (string, error) {
-	fresh, err := e.Panes(ctx)
-	if err != nil {
-		return "", err
-	}
-	var cur *Pane
-	for i := range fresh {
-		if fresh[i].ID == pane.ID {
-			cur = &fresh[i]
-		}
-	}
-	switch {
-	case cur == nil:
-		return CapturePaneGone, nil
-	case cur.Status != pane.Status || cur.Cwd != pane.Cwd || cur.Name != pane.Name:
-		return CapturePaneChanged, nil
-	}
-	if err := e.Close(ctx, pane.ID); err != nil {
-		return "", err
-	}
-	return CloseClosed, nil
-}
-
-// Capture saves a pane's output into the job's directory before it can
-// close. Only a job whose dir already exists counts as a fleet job: an
-// operator pane merely cd'd into a merged worktree must never be closed.
-// report.md counts only when it is newer than the merge — a stale file could
-// belong to a reused job name — otherwise the last screen is saved, or only
-// named when write is false.
-func (e Exec) Capture(ctx context.Context, pane Pane, job string, mergedAt *time.Time, write bool) (Capture, error) {
-	dir := e.Host.JobDir(job)
-	isJob, err := e.DirExists(ctx, dir)
-	if err != nil {
-		return Capture{}, err
-	}
-	if !isJob {
-		return Capture{Skip: CaptureNotAJob}, nil
-	}
-	report := filepath.Join(dir, "report.md")
-	exists, err := e.Exists(ctx, report)
-	fresh := false
-	if err == nil && exists && mergedAt != nil {
-		fresh, err = e.NewerThan(ctx, report, mergedAt.Unix())
-	}
-	switch {
-	case err != nil:
-		return Capture{}, err
-	case fresh:
-		return Capture{Saved: report}, nil
-	case !write:
-		return Capture{Saved: filepath.Join(dir, "pane-screen.txt")}, nil
-	}
-	saved, err := e.Screen(ctx, pane.ID, dir)
-	if err != nil {
-		return Capture{}, err
-	}
-	return Capture{Saved: saved}, nil
-}
-
-// Composer outcomes: whether a pane's input line holds text nobody sent.
-const (
-	ComposerEmpty   = "empty"
-	ComposerText    = "composer-text"
-	ComposerUnknown = "composer-unknown"
-)
-
-// Composer reads the pane's visible screen and classifies its input line.
-func (e Exec) Composer(ctx context.Context, pane Pane) (string, error) {
-	b, err := e.Run(ctx, "herdr", "pane", "read", pane.ID, "--source", "visible")
-	if err != nil {
-		return "", err
-	}
-	return ComposerState(pane.Agent, string(b)), nil
-}
-
-// ComposerState classifies the input line of a claude or codex screen. Claude
-// draws its composer between the last two horizontal divider lines behind a
-// ❯ prompt; codex prefixes its input with ›, followed by a blank line before
-// its footer. Anything else, or a screen
-// without that shape, is unknown — and unknown never reads as empty. A dim
-// placeholder reads as text: that keeps a pane, never closes one.
-func ComposerState(agent, screen string) string {
-	lines := strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n")
-	switch strings.ToLower(agent) {
-	case "claude":
-		var dividers []int
-		for i, line := range lines {
-			if strings.Contains(line, "─") && strings.Trim(line, " \t─") == "" {
-				dividers = append(dividers, i)
-			}
-		}
-		if len(dividers) < 2 {
-			return ComposerUnknown
-		}
-		// Only the first line carries the prompt glyph; every other
-		// character in the box is input.
-		for i, line := range lines[dividers[len(dividers)-2]+1 : dividers[len(dividers)-1]] {
-			line = strings.TrimSpace(line)
-			if i == 0 {
-				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "❯"), ">"))
-			}
-			if line != "" {
-				return ComposerText
-			}
-		}
-		return ComposerEmpty
-	case "codex":
-		// The input starts on the last › line and runs, wrapped or
-		// multi-line, until the first blank line above the footer.
-		for i := len(lines) - 1; i >= 0; i-- {
-			rest, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "›")
-			if !ok {
-				continue
-			}
-			if strings.TrimSpace(rest) != "" {
-				return ComposerText
-			}
-			for _, next := range lines[i+1:] {
-				if strings.TrimSpace(next) == "" {
-					break
-				}
-				return ComposerText
-			}
-			return ComposerEmpty
-		}
-	}
-	return ComposerUnknown
-}
-
-// JobDone marks a job finished the way its lead would: `panewire done` on the
-// job's host, with the report or screen reap just saved. panewire records the
-// completed state in hk and treats a repeat with the same report as done.
-func (e Exec) JobDone(ctx context.Context, job, report string) error {
-	if !ValidJobName(job) {
-		return errors.New("job name invalid")
-	}
-	args := []string{"panewire", "done", job}
-	if report != "" {
-		args = append(args, "--report", report)
-	}
-	_, err := e.Run(ctx, args...)
-	return err
-}
-
 // Panes decodes the `herdr agent list` JSON envelope.
 func (e Exec) Panes(ctx context.Context) ([]Pane, error) {
 	b, err := e.Run(ctx, "herdr", "agent", "list")
@@ -481,27 +304,6 @@ func (e Exec) AllPanes(ctx context.Context) ([]Pane, error) {
 		return nil, errors.New("herdr pane list: missing panes")
 	}
 	return v.Result.Panes, nil
-}
-
-// Exists reports whether path is a regular file, distinguishing a missing file
-// from an execution failure.
-func (e Exec) Exists(ctx context.Context, path string) (bool, error) {
-	b, err := e.Run(ctx, "sh", "-c", `test -f "$1" && echo yes || echo no`, "sh", path)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(string(b)) == "yes", nil
-}
-
-// DirExists reports whether path is an existing directory. The job dir is
-// proof the fleet spawned the pane, so it must predate the close: Screen
-// never creates it.
-func (e Exec) DirExists(ctx context.Context, path string) (bool, error) {
-	b, err := e.Run(ctx, "sh", "-c", `test -d "$1" && echo yes || echo no`, "sh", path)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(string(b)) == "yes", nil
 }
 
 // ResolveDir returns the physical path of an existing directory on this host
@@ -566,29 +368,6 @@ func newestTerminalEvent(listing string) string {
 		return ""
 	}
 	return kind
-}
-
-// NewerThan reports whether path's mtime is later than epoch seconds. GNU
-// stat is tried first so a BSD -f flag can never be parsed as GNU's
-// --file-system mode; either failure is reported, not guessed.
-func (e Exec) NewerThan(ctx context.Context, path string, epoch int64) (bool, error) {
-	b, err := e.Run(ctx, "sh", "-c", `m=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) && test "$m" -gt "$2" 2>/dev/null && echo yes || echo no`, "sh", path, strconv.FormatInt(epoch, 10))
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(string(b)) == "yes", nil
-}
-
-// Screen saves the pane's last screen to <dir>/pane-screen.txt and returns
-// the path. dir must already exist; callers check DirExists first and skip
-// missing dirs as not-a-job.
-func (e Exec) Screen(ctx context.Context, pane, dir string) (string, error) {
-	screen := filepath.Join(dir, "pane-screen.txt")
-	_, err := e.Run(ctx, "sh", "-c", `herdr pane read "$2" > "$1/pane-screen.txt"`, "sh", dir, pane)
-	if err != nil {
-		return "", err
-	}
-	return screen, nil
 }
 
 // Pushed reports whether every commit on branch is reachable from the default

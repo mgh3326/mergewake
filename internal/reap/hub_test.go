@@ -4,14 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestHubOrigin(t *testing.T) {
@@ -172,7 +170,6 @@ func TestHubHostCommands(t *testing.T) {
 	})
 	host := HubHost{Hub: hub, Machine: "node-a"}
 	ctx := context.Background()
-	pane := Pane{ID: "w1:p1", Name: "job-a", Status: "idle", Cwd: "/w/repo.wt"}
 	result := func(v any) (int, any) { return http.StatusOK, map[string]any{"result": v} }
 
 	reply = func(op string, args map[string]any) (int, any) {
@@ -196,60 +193,6 @@ func TestHubHostCommands(t *testing.T) {
 		t.Fatalf("%+v %v", w, err)
 	}
 
-	merged := time.Unix(1_800_000_000, 0)
-	for outcome, want := range map[string]Capture{
-		"report":       {Saved: "/jobs/job-a/report.md"},
-		"screen":       {Saved: "/jobs/job-a/pane-screen.txt"},
-		"not-a-job":    {Skip: CaptureNotAJob},
-		"pane-gone":    {Skip: CapturePaneGone},
-		"pane-changed": {Skip: CapturePaneChanged},
-	} {
-		reply = func(op string, args map[string]any) (int, any) {
-			if op != "pane.capture" || args["pane_id"] != "w1:p1" || args["name"] != "job-a" || args["cwd"] != "/w/repo.wt" || args["merged_after"] != float64(merged.Unix()) || args["write"] != true {
-				t.Fatalf("%s %v", op, args)
-			}
-			v := map[string]any{"outcome": outcome}
-			if want.Saved != "" {
-				v["saved"] = want.Saved
-			}
-			return result(v)
-		}
-		if got, err := host.Capture(ctx, pane, pane.Name, &merged, true); err != nil || got != want {
-			t.Fatalf("%s: %+v %v", outcome, got, err)
-		}
-	}
-	reply = func(_ string, args map[string]any) (int, any) {
-		if args["merged_after"] != float64(math.MaxInt64) || args["write"] != false {
-			t.Fatalf("%v", args)
-		}
-		return result(map[string]any{"outcome": "would-screen", "saved": "/jobs/job-a/pane-screen.txt"})
-	}
-	if got, err := host.Capture(ctx, pane, pane.Name, nil, false); err != nil || got.Saved != "/jobs/job-a/pane-screen.txt" {
-		t.Fatalf("%+v %v", got, err)
-	}
-
-	for _, outcome := range []string{CloseClosed, CapturePaneGone, CapturePaneChanged} {
-		reply = func(op string, args map[string]any) (int, any) {
-			if op != "pane.close" || args["pane_id"] != "w1:p1" || args["name"] != "job-a" || args["agent_status"] != "idle" || args["cwd"] != "/w/repo.wt" || len(args) != 4 {
-				t.Fatalf("%s %v", op, args)
-			}
-			return result(map[string]any{"outcome": outcome})
-		}
-		if got, err := host.CloseExact(ctx, pane); err != nil || got != outcome {
-			t.Fatalf("%s: %q %v", outcome, got, err)
-		}
-	}
-	reply = func(string, map[string]any) (int, any) { return result(map[string]any{"outcome": "deleted"}) }
-	if _, err := host.CloseExact(ctx, pane); err == nil {
-		t.Fatal("unknown close outcome accepted")
-	}
-	reply = func(string, map[string]any) (int, any) {
-		return http.StatusBadGateway, map[string]any{"error": "close_failed"}
-	}
-	var he *hubError
-	if _, err := host.CloseExact(ctx, pane); !errors.As(err, &he) || he.Code != "close_failed" || !strings.Contains(err.Error(), "502") {
-		t.Fatalf("%v", err)
-	}
 }
 
 func TestHubRefusesRedirect(t *testing.T) {

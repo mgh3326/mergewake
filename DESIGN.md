@@ -174,9 +174,10 @@ notification includes it and the recovery latch remains set.
 ## Merged-PR reaping
 
 Agent panes and git worktrees accumulate on session hosts after their PRs
-merge. The `reap` role closes the pane that worked on a merged PR, and after
-`reap.worktree_after` (default seven days) with no revert it removes the
-worktree and local branch.
+merge. Mergewake closes no pane; panewire's node closes the pane of an ended
+job, and reap waits as `pane-in-use` while that pane still uses a worktree.
+After `reap.worktree_after` (default seven days) with no revert, reap removes
+the worktree and local branch.
 
 Panes are matched by evidence, never by title or name alone: `herdr agent
 list` runs on each configured `hosts[]` entry (`ssh <ssh>` for remote hosts),
@@ -186,31 +187,11 @@ and whose origin remote names the configured repository. URL and scp-style
 `git@host:owner/name` remotes both parse; a canonical clone, subdirectory
 checkout, detached head, foreign remote or reused branch tip never matches.
 
-A matching pane is closed only on an allowlist of `idle`/`done` states —
-`working`, `blocked`, `waiting`, empty and unknown states all keep it — when
-it is named, misses the `reap.protect` globs, and its `<jobs>/<name>`
-directory already exists, which is what proves the fleet spawned it: a named
-operator pane merely cd'd into a merged worktree is skipped as `not-a-job`.
-Its output is captured first: an existing `<jobs>/<name>/report.md` counts
-only when it is newer than the merge — a stale file could belong to a reused
-job name — otherwise `herdr pane read` saves the last screen to
-`<jobs>/<name>/pane-screen.txt`; the saved path lands in the receipt.
-Immediately before the real close the agent list is re-read and the pane must
-still be present with the same id, status, cwd and name — the discovery list
-is a stale snapshot and a pane that went back to work survives as
-`pane-changed` or `pane-gone`. A host without `jobs` configured cannot lose
-panes, and closing needs `reap.act` on top of `--apply`, a gate separate from
-`daemon.act`. A pane herdr reports `focused` is the operator's, and a pane
-whose composer holds unsent text — or whose composer cannot be read — is
-kept.
-
-A PR carrying `Mergewake-Task` is matched by its job instead: a lead owns
-several PRs, often across repos, from one worktree, so the cwd match misses
-it. The binding the findings router trusts — hk task → bound job → the host,
-label and pane id panewire recorded — names the pane, and the job, not the PR,
-is the unit: the pane closes only when no open PR in a configured repo still
-carries the task, and the job is then marked done with `panewire done`. The
-cwd match stays the fallback for PRs without a bound job.
+Panes whose worktrees are still in use are recorded as `pane-in-use`, so reap
+leaves the panes and worktrees alone. Panewire's node owns pane closing; its
+[pane sweep](https://github.com/mgh3326/panewire/blob/main/docs/pane-sweep.md)
+closes an ended job's pane after the `Mergewake-Task` hk task is moved to
+`merged`.
 
 Worktree removal is additive on top of the age gate: the merge must be older
 than `worktree_after`, and the PR must name a candidate worktree on some
@@ -236,18 +217,19 @@ shells) may use it, and the branch must carry no unpushed commits — merged
 into the base or fully pushed. Removal is `git
 worktree remove` and `git branch -d`; the code has no force flags to reach
 for. Candidates come from live panes and from prior `reap.jsonl` rows so a
-worktree survives its pane's earlier close. Anything unknown or ambiguous is
-skipped with a reason rather than deleted. A receipt-named PR stops being
+worktree remains discoverable after its pane is gone. Anything unknown or
+ambiguous is skipped with a reason rather than deleted. A receipt-named PR stops being
 refetched once every worktree its rows named reached `removed` or
 `worktree-gone`; otherwise each refetch attempt stamps a `check-pr` row so
 persistent skips poll GitHub at most once a day — the stamp is written even
 under `--dry-run`, since the GitHub call really happened — and one PR's
 fetch failure never aborts the pass.
 
-With `reap.archive` enabled, a job dir whose pane reap closed is archived
-once the close is older than `min_age`, and `archive-jobs` does the same for
-a host's backlog. The job dir — never the worktree, which git already holds —
-is copied uncompressed into a synced Google Drive folder, sha256-verified
+With `reap.archive` enabled, an eligible job dir is archived after reap has
+seen no live pane and a terminal job record for at least `min_age`, and
+`archive-jobs` does the same for a host's backlog. The job dir — never the
+worktree, which git already holds — is copied uncompressed into a synced
+Google Drive folder, sha256-verified
 file by file, described by a `manifest.json` beside it, its text files stored
 as hk attachments, and the hk task commented with all of it. Credential-like
 names are never copied or uploaded, only listed. Only after every step, and
