@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestHubOrigin(t *testing.T) {
@@ -262,5 +264,238 @@ func TestHubWorktreeRemoveUntouched(t *testing.T) {
 		if len(*seen) != 1 || !reflect.DeepEqual((*seen)[0].body, want) {
 			t.Fatalf("%q: requests = %+v", code, *seen)
 		}
+	}
+}
+
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *testClock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func connectedHubNode(machine, cwd string) map[string]any {
+	panes := []any{}
+	if cwd != "" {
+		panes = append(panes, map[string]any{"pane_id": machine + ":p1", "cwd": cwd})
+	}
+	return map[string]any{"machine_id": machine, "state": "connected", "agents": []any{}, "panes": panes, "panes_ok": true}
+}
+
+type freshHubAnswer struct {
+	mu      sync.Mutex
+	nodes   map[string]map[string]any
+	status  int
+	reads   int
+	hold    chan struct{}
+	entered chan struct{}
+}
+
+func (f *freshHubAnswer) serve(t *testing.T, clock *testClock) *Hub {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/nodes/agents" {
+			t.Errorf("unexpected hub request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		f.mu.Lock()
+		f.reads++
+		entered, hold := f.entered, f.hold
+		f.entered = nil
+		nodes := make([]any, 0, len(f.nodes))
+		for _, machine := range []string{"node-a", "node-b"} {
+			if row := f.nodes[machine]; row != nil {
+				nodes = append(nodes, row)
+			}
+		}
+		status := f.status
+		f.mu.Unlock()
+		if entered != nil {
+			close(entered)
+		}
+		if hold != nil {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			_ = json.NewEncoder(w).Encode(map[string]any{"nodes": nodes})
+		} else {
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "node_timeout"})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return &Hub{URL: server.URL, Now: clock.now}
+}
+
+func newFreshHubAnswer() *freshHubAnswer {
+	return &freshHubAnswer{nodes: map[string]map[string]any{
+		"node-a": connectedHubNode("node-a", "/a.wt"),
+		"node-b": connectedHubNode("node-b", "/b.wt"),
+	}}
+}
+
+func (f *freshHubAnswer) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
+func (f *freshHubAnswer) setStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status = status
+}
+
+func (f *freshHubAnswer) setNode(machine string, row map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nodes[machine] = row
+}
+
+func TestHubFreshAllPanesSharesOneAnswerWithinSixtySeconds(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_800_000_000, 0)}
+	answer := newFreshHubAnswer()
+	hub := answer.serve(t, clock)
+	a := HubHost{Hub: hub, Machine: "node-a"}
+	b := HubHost{Hub: hub, Machine: "node-b"}
+	if panes, err := a.FreshAllPanes(context.Background()); err != nil || len(panes) != 1 || panes[0].Cwd != "/a.wt" {
+		t.Fatalf("first read: %+v %v", panes, err)
+	}
+	if panes, err := b.FreshAllPanes(context.Background()); err != nil || len(panes) != 1 || panes[0].Cwd != "/b.wt" {
+		t.Fatalf("second read: %+v %v", panes, err)
+	}
+	if got := answer.count(); got != 1 {
+		t.Fatalf("two reads within 60 s made %d GETs, want 1", got)
+	}
+
+	clock.add(61 * time.Second)
+	started := make(chan struct{})
+	type result struct {
+		panes []Pane
+		err   error
+	}
+	results := make(chan result, 2)
+	go func() {
+		close(started)
+		panes, err := a.FreshAllPanes(context.Background())
+		results <- result{panes, err}
+	}()
+	<-started
+	go func() {
+		panes, err := b.FreshAllPanes(context.Background())
+		results <- result{panes, err}
+	}()
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err != nil || len(got.panes) != 1 {
+			t.Fatalf("concurrent read: %+v %v", got.panes, got.err)
+		}
+	}
+	if got := answer.count(); got != 2 {
+		t.Fatalf("two concurrent reads after 60 s made %d GETs, want 2 total", got)
+	}
+}
+
+func TestHubFreshAllPanesReusesFailureButNeverAsStaleSuccess(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_800_000_000, 0)}
+	answer := newFreshHubAnswer()
+	hub := answer.serve(t, clock)
+	host := HubHost{Hub: hub, Machine: "node-a"}
+	if _, err := host.FreshAllPanes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(61 * time.Second)
+	answer.setStatus(http.StatusServiceUnavailable)
+	if panes, err := host.FreshAllPanes(context.Background()); err == nil || panes != nil {
+		t.Fatalf("failed read answered stale panes: %+v %v", panes, err)
+	}
+	before := answer.count()
+	if _, err := host.FreshAllPanes(context.Background()); err == nil {
+		t.Fatal("cached failure became success")
+	}
+	if got := answer.count(); got != before {
+		t.Fatalf("failure within 60 s cost another GET: %d then %d", before, got)
+	}
+	clock.add(61 * time.Second)
+	answer.setStatus(http.StatusOK)
+	if _, err := host.FreshAllPanes(context.Background()); err != nil {
+		t.Fatalf("read after the failure aged out: %v", err)
+	}
+	if got := answer.count(); got != before+1 {
+		t.Fatalf("aged failure made %d total GETs, want %d", got, before+1)
+	}
+}
+
+func TestHubFreshAllPanesDoesNotReuseCallerCancellation(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_800_000_000, 0)}
+	answer := newFreshHubAnswer()
+	answer.hold = make(chan struct{})
+	answer.entered = make(chan struct{})
+	hub := answer.serve(t, clock)
+	host := HubHost{Hub: hub, Machine: "node-a"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := host.FreshAllPanes(ctx)
+		done <- err
+	}()
+	<-answer.entered
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled read: %v", err)
+	}
+	answer.mu.Lock()
+	answer.hold = nil
+	answer.mu.Unlock()
+	if _, err := host.FreshAllPanes(context.Background()); err != nil {
+		t.Fatalf("next caller inherited the cancellation: %v", err)
+	}
+	if got := answer.count(); got != 2 {
+		t.Fatalf("reads = %d, want the cancelled read and one retry", got)
+	}
+}
+
+func TestHubFreshAllPanesMachineErrorDoesNotStopAnotherMachine(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_800_000_000, 0)}
+	answer := newFreshHubAnswer()
+	hub := answer.serve(t, clock)
+	a := HubHost{Hub: hub, Machine: "node-a"}
+	b := HubHost{Hub: hub, Machine: "node-b"}
+	if _, err := a.FreshAllPanes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(61 * time.Second)
+	answer.setNode("node-a", map[string]any{"machine_id": "node-a", "state": "disconnected", "agents": nil, "error": "node_unavailable"})
+	if _, err := a.FreshAllPanes(context.Background()); err == nil {
+		t.Fatal("disconnected machine answered panes")
+	} else {
+		var unreachable *HostUnreachable
+		if !errors.As(err, &unreachable) || unreachable.Reason != "node_unavailable" {
+			t.Fatalf("disconnected machine error = %v", err)
+		}
+	}
+	if panes, err := b.FreshAllPanes(context.Background()); err != nil || len(panes) != 1 || panes[0].Cwd != "/b.wt" {
+		t.Fatalf("other machine: %+v %v", panes, err)
+	}
+	if got := answer.count(); got != 2 {
+		t.Fatalf("one machine's bad row cost another GET: %d, want 2", got)
 	}
 }
