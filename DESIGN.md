@@ -212,9 +212,11 @@ the `bin` name past the refusal; anything else (`.env`, notes, unknown
 output) refuses removal
 rather than let `worktree remove` delete it silently, with the refusing
 paths in the receipt's `files` field and a count-plus-hash
-`ignored-files:N-xxxxxxxx` reason. No live pane (from `herdr pane list`,
-re-read immediately before each removal, which also sees plain
-shells) may use it, and the branch must carry no unpushed commits — merged
+`ignored-files:N-xxxxxxxx` reason. No live pane, including a plain shell,
+may use it. Local and ssh hosts re-read `herdr pane list` before each removal.
+On a hub host, the pane list from `GET /v1/nodes/agents` must be less than
+60 seconds old at the removal check. The node checks again at removal.
+The branch must carry no unpushed commits — merged
 into the base or fully pushed. Removal is `git
 worktree remove` and `git branch -d`; the code has no force flags to reach
 for. Candidates come from live panes, from prior `reap.jsonl` rows and, for a

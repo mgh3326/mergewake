@@ -23,7 +23,7 @@ import (
 
 // Hub reaches session hosts through the panewire hub's node commands
 // (panewire docs/node-commands.md) instead of ssh. One Hub serves one reap
-// pass: the fleet-wide agent list is fetched once and shared by every host.
+// pass. Hosts share a fixed discovery list and a bounded-age removal check.
 type Hub struct {
 	URL      string // origin only, e.g. https://hub.example.invalid
 	Client   string // service client id, sent as X-Panewire-Machine-ID
@@ -32,9 +32,12 @@ type Hub struct {
 	CFSecret string
 	HTTP     *http.Client
 
-	once   sync.Once
-	agents map[string]hubNodeAgents
-	err    error
+	Now func() time.Time
+
+	once      sync.Once
+	gate      chan struct{} // serializes inventory reads, including the GET
+	discovery *hubInventory
+	latest    *hubInventory
 }
 
 type hubNodeAgents struct {
@@ -318,31 +321,78 @@ func unreachableNode(machine string, err error) error {
 	return err
 }
 
-// Agents returns one machine's row of GET /v1/nodes/agents, fetched once per
-// Hub. A machine the hub does not know is an error, never an empty host.
-func (h *Hub) Agents(ctx context.Context, machine string) (hubNodeAgents, error) {
-	h.once.Do(func() {
-		var v struct {
-			// A pointer tells a missing or non-array `nodes` apart from an
-			// empty inventory: only the latter is a valid answer with no hosts.
-			Nodes *[]hubNodeAgents `json:"nodes"`
-		}
-		if h.err = h.do(ctx, http.MethodGet, "/v1/nodes/agents", nil, &v); h.err != nil {
-			return
-		}
-		if v.Nodes == nil {
-			h.err = errors.New("hub: agents response has no nodes array")
-			return
-		}
-		h.agents = map[string]hubNodeAgents{}
-		for _, n := range *v.Nodes {
-			h.agents[n.MachineID] = n
-		}
-	})
-	if h.err != nil {
-		return hubNodeAgents{}, unreachableNode(machine, h.err)
+type hubInventory struct {
+	at    time.Time
+	nodes map[string]hubNodeAgents
+	err   error
+}
+
+func (h *Hub) now() time.Time {
+	if h.Now != nil {
+		return h.Now()
 	}
-	row, ok := h.agents[machine]
+	return time.Now()
+}
+
+func (h *Hub) readInventory(ctx context.Context) *hubInventory {
+	var v struct {
+		// Only an explicit empty array means there are no hosts.
+		Nodes *[]hubNodeAgents `json:"nodes"`
+	}
+	err := h.do(ctx, http.MethodGet, "/v1/nodes/agents", nil, &v)
+	snapshot := &hubInventory{at: h.now(), err: err}
+	if snapshot.err != nil {
+		return snapshot
+	}
+	if v.Nodes == nil {
+		snapshot.err = errors.New("hub: agents response has no nodes array")
+		return snapshot
+	}
+	snapshot.nodes = make(map[string]hubNodeAgents, len(*v.Nodes))
+	for _, n := range *v.Nodes {
+		snapshot.nodes[n.MachineID] = n
+	}
+	return snapshot
+}
+
+// inventory pins discovery for the pass. A removal can reuse that read or a
+// later one for less than a minute. Waiters can leave on their own budgets.
+func (h *Hub) inventory(ctx context.Context, discovery bool) *hubInventory {
+	h.once.Do(func() { h.gate = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return &hubInventory{err: ctx.Err()}
+	case h.gate <- struct{}{}:
+		defer func() { <-h.gate }()
+	}
+
+	if discovery && h.discovery != nil {
+		return h.discovery
+	}
+	v := h.latest
+	if v == nil || h.now().Sub(v.at) >= time.Minute {
+		v = h.readInventory(ctx)
+		// Cache hub failures too, but a caller's budget belongs only to it.
+		if v.err == nil || ctx.Err() == nil {
+			h.latest = v
+		}
+	}
+	if discovery {
+		h.discovery = v
+	}
+	return v
+}
+
+// Agents returns one machine's discovery row, shared for the pass.
+func (h *Hub) Agents(ctx context.Context, machine string) (hubNodeAgents, error) {
+	return h.inventory(ctx, true).machine(machine)
+}
+
+func (v *hubInventory) machine(machine string) (hubNodeAgents, error) {
+	if v.err != nil {
+		return hubNodeAgents{}, unreachableNode(machine, v.err)
+	}
+	row, ok := v.nodes[machine]
 	switch {
 	case !ok:
 		return hubNodeAgents{}, &HostUnreachable{Machine: machine, Reason: "unknown"}
@@ -398,12 +448,20 @@ func (h HubHost) Panes(ctx context.Context) ([]Pane, error) {
 }
 
 func (h HubHost) AllPanes(ctx context.Context) ([]Pane, error) {
-	row, err := h.Hub.Agents(ctx, h.Machine)
+	return fullPanes(h.Hub.Agents(ctx, h.Machine))
+}
+
+// FreshAllPanes checks the shared inventory age before a removal.
+func (h HubHost) FreshAllPanes(ctx context.Context) ([]Pane, error) {
+	return fullPanes(h.Hub.inventory(ctx, false).machine(h.Machine))
+}
+
+func fullPanes(row hubNodeAgents, err error) ([]Pane, error) {
 	if err != nil {
 		return nil, err
 	}
 	if !row.PanesOK || row.Panes == nil {
-		return nil, fmt.Errorf("hub: machine %s pane list unavailable", h.Machine)
+		return nil, fmt.Errorf("hub: machine %s pane list unavailable", row.MachineID)
 	}
 	return row.Panes, nil
 }

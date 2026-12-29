@@ -221,7 +221,7 @@ node close, so its panes wait for hk 4716.
 
 For each merged PR on a configured repo's base branch, every host is scanned
 with `herdr agent list` — remote hosts through the panewire hub (one
-`GET /v1/nodes/agents` per pass, see "Panewire transport" below) or, under
+`GET /v1/nodes/agents` for discovery per pass, see "Panewire transport" below) or, under
 the ssh transport, over `ssh <ssh> herdr agent list`. A pane matches only when its `cwd` is a linked git worktree, its
 current branch equals the PR head branch, its checked-out commit equals the
 PR head SHA, and the worktree's origin remote names the configured
@@ -327,9 +327,10 @@ build and cache output is expendable, anything else — `.env`, notes, unknown
 output — refuses removal, since `worktree remove` would delete it silently;
 the refusing paths land in the receipt's `files` field, the reason is a
 count-plus-hash `ignored-files:N-xxxxxxxx`), to have no live pane (agent or
-plain shell, from `herdr pane list`) using it — the pane list is re-read
-immediately before each removal — and to have no unpushed commits: the branch
-must merge
+plain shell) using it, and to have no unpushed commits. Before each removal,
+local and ssh hosts re-read `herdr pane list`. On a hub host the pane list
+must be less than 60 seconds old, and the node checks again during
+`worktree.remove`. The branch must merge
 into the base branch (remote-tracking `origin/<branch>` first, then local) or
 be fully pushed upstream. Anything dirty, unknown or ambiguous is skipped with
 the reason recorded; removal is `git worktree remove` without `--force` and the
@@ -872,6 +873,11 @@ on a host that also has `ssh`. Each remote host maps to panewire machine
   the hub does not know, is not `connected` (even with an empty list and no
   error code) or does not answer fails that host for the pass, never reads
   as a host with no panes;
+- before removal, all hosts share the latest `GET /v1/nodes/agents` answer,
+  starting with discovery. At 60 seconds the next check fetches a new list.
+  A failed fetch keeps the worktree and all hosts reuse the failure for 60
+  seconds unless the caller's context ended. A disconnected or missing
+  machine or a machine with an error blocks removal on that machine alone;
 - worktree matching uses `worktree.inspect`, which returns the same branch,
   head and origin the ssh path reads with git;
 - pane presence uses identity-checked `pane.read` and the agent list, read-only:
@@ -902,7 +908,7 @@ HUB_SCOPES_svc-mergewake=nodes.agents.read,node.command:agents.list@*,node.comma
 
 | Scope | Reap uses it for |
 | --- | --- |
-| `nodes.agents.read` | discovery, `GET /v1/nodes/agents` |
+| `nodes.agents.read` | discovery and pane checks before removal, `GET /v1/nodes/agents` |
 | `node.command:agents.list@*` | not sent by reap today (discovery uses the fleet-wide list); granted with D1 for a per-machine re-read |
 | `node.command:worktree.inspect@*` | worktree matching and the aged-out worktree check |
 | `node.command:worktree.remove@*` | guarded cleanup of merged PR worktrees |
