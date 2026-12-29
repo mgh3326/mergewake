@@ -2926,5 +2926,84 @@ func TestReapArchiveHoldBatchReuse(t *testing.T) {
 			t.Errorf("reused %s: %+v", job[:8], latest)
 		}
 	}
+	// Once those sightings age out, the old receipts must not cover the
+	// replacement uses of the same names.
+	now = now.Add(25 * time.Hour)
+	run()
+	replacementStarted := checked.Add(5 * time.Minute)
+	for _, job := range []string{first, last} {
+		mentions := 0
+		for _, event := range n.events {
+			if event.Lane == "replacement" && strings.Contains(event.Text, job) {
+				mentions++
+			}
+		}
+		doc, stored := f.hk.Documents()["archive-held/local/"+job]
+		var receipt struct {
+			Started time.Time `json:"started"`
+		}
+		if json.Unmarshal([]byte(doc.Body), &receipt) != nil {
+			stored = false
+		}
+		if mentions != 1 || !stored || !receipt.Started.Equal(replacementStarted) {
+			t.Errorf("replacement %s: mentions=%d stored=%v started=%v want %v; events=%+v", job[:8], mentions, stored, receipt.Started, replacementStarted, n.events)
+		}
+	}
 	f.checkHeldSource(t)
+}
+
+func TestReapArchiveHoldReceiptSameStarted(t *testing.T) {
+	f := holdFixture(t)
+	now := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	f.s.Now = func() time.Time { return now }
+	claimedStarted := now.Add(-48 * time.Hour)
+	claimed := jobDir(t, f.jobs, "claimed", 48*time.Hour)
+	writeFile(t, filepath.Join(claimed, "model.glb"), "model")
+	claim := filepath.Join(claimed, "events", "00001-job.claim.json")
+	writeFile(t, claim, `{"payload":{"owner_lane":"replacement"}}`)
+	if err := os.Chtimes(claim, claimedStarted, claimedStarted); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(f.jobs, "bare")
+	writeFile(t, filepath.Join(bare, "model.glb"), "model")
+	f.withJobs(t, map[string]string{"claimed": "completed", "bare": "completed"})
+	for _, job := range []string{"claimed", "bare"} {
+		f.seedArchive(t, job, "skipped", "awaiting-min-age", now.Add(-36*time.Hour))
+	}
+	writeReceipt := func(job string, started, sentAt time.Time) {
+		t.Helper()
+		body, err := json.Marshal(holdNotice{
+			heldJob: heldJob{Host: "local", Job: job, Hold: &archive.Hold{Started: started}},
+			EventID: "archive-held-other-machine",
+			Time:    sentAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.hk.SetDocument("archive-held/local/"+job, string(body))
+	}
+	writeReceipt("claimed", claimedStarted, claimedStarted.Add(-time.Hour))
+	writeReceipt("bare", time.Time{}, now.Add(-time.Hour))
+	before := f.hk.Documents()
+	if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.s.Notifier.(*fakeNotifier); n.count != 0 {
+		t.Fatalf("same-use receipts sent another notice: %+v", n.events)
+	}
+	for _, job := range []string{"claimed", "bare"} {
+		key := "archive-held/local/" + job
+		if f.hk.Documents()[key].Body != before[key].Body {
+			t.Errorf("%s receipt rewritten", job)
+		}
+		var latest reapReceipt
+		for _, row := range f.rows(t) {
+			if row.Job == job {
+				latest = row
+			}
+		}
+		if latest.Hold == nil || !latest.Hold.Notified {
+			t.Errorf("%s hold not confirmed by the shared receipt: %+v", job, latest)
+		}
+	}
 }
