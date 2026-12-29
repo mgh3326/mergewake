@@ -184,6 +184,10 @@ func (s *Service) reapNote(v reapReceipt, dry bool) error {
 	if dry {
 		return nil
 	}
+	return s.appendReapReceipt(v)
+}
+
+func (s *Service) appendReapReceipt(v reapReceipt) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e

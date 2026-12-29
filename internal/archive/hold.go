@@ -15,11 +15,12 @@ import (
 
 // Hold is a retryable skip. Paths contains at most 20 matches.
 type Hold struct {
-	Lane    string    `json:"lane"`
-	Kinds   string    `json:"kinds"`
-	Paths   []string  `json:"paths"`
-	Total   int       `json:"total"`
-	Started time.Time `json:"started,omitempty"`
+	Notified bool      `json:"notified,omitempty"`
+	Lane     string    `json:"lane"`
+	Kinds    string    `json:"kinds"`
+	Paths    []string  `json:"paths"`
+	Total    int       `json:"total"`
+	Started  time.Time `json:"started,omitempty"`
 }
 
 func (h *Hold) Error() string { return "held:" + h.Kinds }

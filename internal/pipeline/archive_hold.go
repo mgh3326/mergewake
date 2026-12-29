@@ -68,7 +68,9 @@ func (s *Service) notifyArchiveHolds(ctx context.Context, holds []heldJob) []err
 			told, err := j.told(ctx)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("read %s: %w", j.key(), err))
-			} else if !told {
+			} else if told {
+				j.Notified = true
+			} else {
 				pending = append(pending, j)
 			}
 		}
@@ -116,6 +118,8 @@ func (s *Service) sendArchiveHolds(ctx context.Context, jobs []heldJob) []error 
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("write %s: %w", j.key(), err))
+		} else {
+			j.Notified = true
 		}
 	}
 	return errs

@@ -3097,7 +3097,7 @@ func TestArchiveHoldSample(t *testing.T) {
 
 func TestHoldAbandonedPatch(t *testing.T) {
 	const patch = "abandoned-worktree.patch"
-	const header = "# panewire abandoned worktree /work/job of job job (finished)\n# git status --porcelain\n\n# git diff HEAD, then each untracked file as a new file\n\n"
+	const header = "# panewire abandoned worktree <dir> of job <job> (<reason>)\n# git status --porcelain\n\n# git diff HEAD, then each untracked file as a new file\n\n"
 	for _, tc := range []struct {
 		name, file, body string
 		size             int
@@ -3122,16 +3122,16 @@ func TestHoldAbandonedPatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			r := &fakeRunner{}
-			a := Archiver{Runner: r, HoldFiles: []string{"*.patch", "*.glb"}, HoldFilesExcept: []string{"except"}}
+			a := Archiver{Runner: r, HoldFiles: []string{"*.patch", "*.blend"}, HoldFilesExcept: []string{"except"}}
 			if tc.name == "unmatched" {
-				a.HoldFiles = []string{"*.glb"}
+				a.HoldFiles = []string{"*.blend"}
 			}
 			if tc.name != "failed" {
 				write(t, filepath.Join(dir, tc.file), tc.body)
 			}
 			files := []File{{Path: tc.file, kind: 'f', Size: int64(tc.size)}}
 			if tc.name == "model" {
-				files = append(files, File{Path: "a.glb", kind: 'f'})
+				files = append(files, File{Path: "a.blend", kind: 'f'})
 			}
 			var planned []string
 			if tc.name == "planned" {
@@ -3139,13 +3139,13 @@ func TestHoldAbandonedPatch(t *testing.T) {
 			}
 			got := a.hold(context.Background(), reap.Host{}, tc.name, dir, files, nil, planned)
 			if tc.name == "model" {
-				if got == nil || got.Total != 1 || strings.Join(got.Paths, ",") != "a.glb" {
+				if got == nil || got.Total != 1 || strings.Join(got.Paths, ",") != "a.blend" {
 					t.Errorf("hold = %+v", got)
 				}
 			} else if (got != nil) != tc.held {
 				t.Errorf("hold = %+v, want held=%v", got, tc.held)
 			}
-			if r.calls != 0 && !tc.read || tc.read && r.calls != 1 {
+			if (r.calls == 1) != tc.read || r.calls > 1 {
 				t.Errorf("calls=%d, want read=%v", r.calls, tc.read)
 			}
 		})
@@ -3155,11 +3155,11 @@ func TestHoldAbandonedPatch(t *testing.T) {
 func TestHoldMarkerMetadata(t *testing.T) {
 	e := setup(t)
 	a := archiver(e, "")
-	a.HoldFiles = []string{"*.glb", "*.lock", "*.count"}
+	a.HoldFiles = []string{"*.blend", "*.lock", "*.count"}
 	dir := job(t, e.jobs, "metadata")
-	for _, name := range []string{"KEEP-WHOLE", "a.glb", "._a.glb", ".tool.lock", ".tool.count"} {
+	for _, name := range []string{"KEEP-WHOLE", "a.blend", "._a.blend", ".tool.lock", ".tool.count"} {
 		body := ""
-		if strings.HasSuffix(name, ".glb") {
+		if strings.HasSuffix(name, ".blend") {
 			body = "model"
 		}
 		write(t, filepath.Join(dir, name), body)
@@ -3168,7 +3168,7 @@ func TestHoldMarkerMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.EmptyLockFiles != 2 || len(p.AppleDouble) != 1 || !slices.Contains(p.Move, "a.glb") {
+	if p.EmptyLockFiles != 2 || len(p.AppleDouble) != 1 || !slices.Contains(p.Move, "a.blend") {
 		t.Fatalf("plan=%+v", p)
 	}
 }

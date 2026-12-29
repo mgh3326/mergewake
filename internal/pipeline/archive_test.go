@@ -2490,6 +2490,10 @@ func TestArchiveHoldNotices(t *testing.T) {
 	if n.count != 2 || n.events[0].Lane != "desk" || n.events[1].Lane != "owner" || n.events[1].Type != "order" || len(f.hk.Documents()) != 3 {
 		t.Fatalf("%+v %+v", n.events, f.hk.Documents())
 	}
+	log, err := os.ReadFile(filepath.Join(f.s.Config.StateDir, "archive-jobs.jsonl"))
+	if err != nil || bytes.Count(log, []byte(`"notified":true`)) != 3 {
+		t.Fatalf("confirmation rows: %v %s", err, log)
+	}
 	for _, job := range []string{"one", "two"} {
 		doc := f.hk.Documents()["archive-held/local/"+job]
 		if !strings.Contains(n.events[1].Text, job) || !strings.Contains(doc.Body, n.events[1].ID) || !strings.Contains(doc.Body, "foo.PATCH") {
@@ -2609,6 +2613,12 @@ func TestArchiveHoldOverflow(t *testing.T) {
 		if errs := f.s.notifyArchiveHolds(context.Background(), jobs); len(errs) != 0 || n.count != i || len(n.events[i-1].Text) > 2048 {
 			t.Fatalf("%v %+v", errs, n.events)
 		}
+		for _, j := range jobs {
+			_, recorded := f.hk.Documents()[j.key()]
+			if j.Notified != recorded {
+				t.Fatalf("%s confirmed=%v recorded=%v", j.Job, j.Notified, recorded)
+			}
+		}
 		if i == 1 && (len(f.hk.Documents()) >= 30 || !strings.Contains(n.events[0].Text, fmt.Sprintf("%d개", 30-len(f.hk.Documents())))) {
 			t.Fatal(n.events)
 		}
@@ -2627,13 +2637,14 @@ func TestArchiveMarkerPreservesUncopiedMatches(t *testing.T) {
 		name, file string
 		cap        int64
 	}{
-		{"oversized", "model.glb", 128},
-		{"credential", "keys/model.glb", 0},
-		{"excluded-checkout", "tree/model.glb", 0},
+		{"oversized", "a.blend", 128},
+		{"credential", "keys/a.blend", 0},
+		{"excluded-checkout", "tree/a.blend", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := holdFixture(t)
 			a := &f.s.Config.Reap.Archive
+			a.HoldFiles = []string{"*.blend"}
 			a.DriveMaxFileBytes = tc.cap
 			a.HoldCheckouts = false
 			dir := jobDir(t, f.jobs, tc.name, 48*time.Hour)
@@ -2659,7 +2670,7 @@ func TestArchiveMarkerPreservesUncopiedMatches(t *testing.T) {
 }
 
 func TestReapArchiveHoldPending(t *testing.T) {
-	for _, mode := range []string{"offline", "shadow", "read-error", "overflow"} {
+	for _, mode := range []string{"offline", "shadow", "read-error", "write-error", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
 			f := holdFixture(t)
 			n := f.s.Notifier.(*fakeNotifier)
@@ -2676,8 +2687,11 @@ func TestReapArchiveHoldPending(t *testing.T) {
 			if mode == "read-error" {
 				f.hk.Fail("GET /v1/documents/{key}", 500, "unavailable")
 			}
-			if mode == "overflow" {
-				// A hold recorded on a pass whose message filled up before this job.
+			if mode == "write-error" {
+				f.hk.Fail("PUT /v1/documents/{key}", 500, "unavailable")
+			}
+			if mode == "legacy" {
+				// An older receipt has no local confirmation field.
 				row := reapReceipt{
 					Action: "archive-job", Repo: testRepo.Name, Host: "local", Job: job,
 					Result: "skipped", Reason: "held:file",
@@ -2688,20 +2702,26 @@ func TestReapArchiveHoldPending(t *testing.T) {
 				}
 			} else {
 				err := f.s.Reap(context.Background(), testRepo, 0, Options{Shadow: mode == "shadow"})
-				if (err != nil) != (mode != "shadow") || len(f.hk.Documents()) != 0 || n.count != 0 {
+				if (err != nil) != (mode != "shadow") || len(f.hk.Documents()) != 0 || (n.count == 1) != (mode == "write-error") {
 					t.Fatalf("first: %v %+v", err, n.events)
 				}
 			}
 			n.err = nil
-			if mode == "read-error" {
+			sends := n.count
+			if mode == "read-error" || mode == "write-error" {
 				f.hk = hktest.New(t) // The receipt store is reachable again.
 			}
 			now = now.Add(time.Minute)
 			f.run.failCheckoutListing = true
-			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != 1 || len(f.hk.Documents()) != 1 {
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != sends+1 || len(f.hk.Documents()) != 1 {
 				t.Fatalf("retry: %v %+v %+v", err, n.events, f.rows(t))
 			}
-			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != 1 {
+			rows := f.rows(t)
+			if len(rows) != 3 || !rows[2].Time.Equal(rows[1].Time) || !rows[2].Hold.Notified {
+				t.Fatalf("confirmation moved check time or missing: %+v", rows)
+			}
+			calls := f.hkCalls()
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || n.count != sends+1 || f.hkCalls() != calls {
 				t.Fatalf("duplicate: %v %+v", err, n.events)
 			}
 			f.checkHeldSource(t)
@@ -2731,5 +2751,72 @@ func TestArchiveHoldReusedNameEventID(t *testing.T) {
 	send()
 	if n.count != 2 {
 		t.Fatalf("duplicate: %+v", n.events)
+	}
+}
+
+func TestReapArchiveHoldConfirmed(t *testing.T) {
+	f := holdFixture(t)
+	f.s.GH = &multiRepoGH{}
+	now := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	f.s.Now = func() time.Time { return now }
+	const job = "shared"
+	dir := jobDir(t, f.jobs, job, 48*time.Hour)
+	writeFile(t, filepath.Join(dir, "model.glb"), "model")
+	f.withJobs(t, map[string]string{job: "completed"})
+	other := testRepo
+	other.Name = "example/other"
+	repos := []config.Repo{testRepo, other}
+	for _, repo := range repos {
+		row := reapReceipt{Time: now.Add(-36 * time.Hour), Repo: repo.Name, Host: "local", Job: job, Action: "archive-job", Result: "skipped", Reason: "awaiting-min-age"}
+		b, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, f.s.reapLog(repo.Name), string(b)+"\n")
+	}
+	reads := func() int {
+		count := 0
+		for _, r := range f.hk.Requests() {
+			if r.Method == "GET" && strings.HasPrefix(r.Path, "/v1/documents/") {
+				count++
+			}
+		}
+		return count
+	}
+	n := f.s.Notifier.(*fakeNotifier)
+	for pass := 1; pass <= 3; pass++ {
+		for _, repo := range repos {
+			if err := f.s.Reap(context.Background(), repo, 0, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := f.s.reapReceipts(repo.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 2 || rows[1].Hold == nil {
+				t.Fatalf("%s rows=%+v", repo.Name, rows)
+			}
+		}
+		if reads() != 2 || n.count != 1 {
+			t.Fatalf("pass %d: reads=%d sends=%d", pass, reads(), n.count)
+		}
+		now = now.Add(time.Hour)
+	}
+	// A new generation must consult hk again even with a confirmed local row.
+	now = now.Add(24 * time.Hour)
+	claim := filepath.Join(dir, "events", "00001-job.claim.json")
+	writeFile(t, claim, "{}")
+	if err := os.Chtimes(claim, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.rows(t); got[len(got)-1].Reason != "awaiting-min-age" {
+		t.Fatalf("reuse: %+v", got)
+	}
+	now = now.Add(25 * time.Hour)
+	if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err != nil || reads() != 3 || n.count != 2 {
+		t.Fatalf("reuse: %v reads=%d events=%+v", err, reads(), n.events)
 	}
 }
