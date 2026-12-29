@@ -87,6 +87,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | `enabled` | `false` | Gates the `reap` command and daemon role. |
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
+| `worker_unbound_after` | `72h` | How long a `wk/` worktree with no live owning job must be untouched before it may be removed (see Worker worktrees). Takes whole days too (`3d`). `0` or `off` turns the rule off; a negative value is refused at load. |
 | `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal or branch deletion already in flight uses its own 1-minute bound, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts takes up what it left on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
 | Reap pass log fields | — | The daemon emits one `repository reap completed`, `repository reap failed` or `repository reap stopped on budget` JSON line per repository. `repo` identifies the repository; `total_ms` is wall time; `git_ms`, `github_ms`, `hosts_ms`, `panewire_ms` and `hk_ms` are accumulated call times; matching `*_calls` fields count calls. GitHub time is HTTP request time, `git_ms` is local git command time, `panewire_ms` counts Panewire CLI calls, `hosts_ms` counts SSH/host commands and remote hub operations, and `hk_ms` counts task/job lookup calls. A failure line includes `error`; a budget line has one `left` field identifying either the next stage or the bounded in-flight operation, and includes `error` when independent failures occurred. |
 | `scan_after` | `720h` | Merged-PR listing window: only PRs merged within this span are discovered each pass. Older work still arrives via prior `reap.jsonl` rows. |
@@ -463,9 +464,44 @@ A candidate goes when its work is on GitHub:
   checkout with `branch-head-unread`.
 - A worktree whose newest PR closed unmerged, or that has no PR at all, goes
   once the hk job record encoded by `wk/<job>` on that host is terminal
-  (`completed`, `abandoned`, `escalated` or `lost`). A live job, an unknown
-  job, a record naming another host, or a PR binding a different job
-  (`job-conflict`) keeps it.
+  (`completed`, `abandoned`, `escalated` or `lost`). A live job
+  (`job-active:<state>`) and a record or job binding that cannot be read
+  (`job-unreadable`, `job-binding-error`) keep it. An unknown job
+  (`job-unknown`), a record naming another host or branch (`job-elsewhere`) and
+  a PR whose task is bound to another job (`job-conflict`) keep it until the
+  unbound-worktree rule below releases it.
+
+A checkout with no job of its own would otherwise stay for good.
+`reap.worker_unbound_after` (default `72h`) lets a candidate kept as
+`job-conflict`, `job-unknown` or `job-elsewhere` go through the same guarded
+removal once it has been untouched that long and no job that could own it is
+live. Set it to `0` or `off` to turn the rule off: those three then keep the
+checkout for good, and the node is asked for no evidence. In the table `<why>`
+is the verdict the rule took over, and the first line that matches decides:
+
+| Condition | Row's reason |
+| --- | --- |
+| The job the PR's task is bound to, or the job the branch names (asked in that order), has a record on any host that is not terminal | `job-active:<state>` |
+| Either record cannot be read | `job-unreadable` |
+| The PR's job binding cannot be read | `job-binding-error` |
+| An open PR from the branch, or that read fails | `open-pr`, `open-pr-unread` |
+| The node refuses the evidence read, answers no evidence, or reports an error in it | `<why>:evidence-unavailable`, `<why>:evidence-<error>` |
+| The evidence's worktree differs from the candidate in path, branch, head, common dir or repository | `worktree-changed` |
+| The worktree is locked | `locked` |
+| The evidence has no process scan | `<why>:process-scan-unavailable` |
+| A process uses the worktree | `<why>:process-in-use` |
+| `touched_at` is 0 or in the future | `<why>:age-unknown` |
+| `touched_at` is younger than the limit | `<why>:too-young` |
+| None of the above | removed, `unbound:<why>` |
+
+A job hk does not have, and a branch that names no valid job, are not live. The
+node evidence is read last, after every cheaper check, and in a pass that does
+not act too, so its `would-remove` row is true to the rule. The removal is the
+guarded one below, so a candidate the node refuses stays under that refusal's
+own reason (`dirty`, `ignored-files`, `unpushed`). A removed or `would-remove`
+row of this rule carries `unbound:<why>` beside its branch, head and PR, which
+say what to fetch to rebuild the checkout. The `kept` count reads a reason up to
+its first `:`, so a candidate of this rule still counts by `<why>`.
 
 Removal goes only through the node's guarded `worktree.remove`, with the
 disposable list. The node must find the worktree registered and unlocked, at
