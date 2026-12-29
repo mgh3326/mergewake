@@ -171,7 +171,6 @@ func TestHubHostCommands(t *testing.T) {
 	})
 	host := HubHost{Hub: hub, Machine: "node-a"}
 	ctx := context.Background()
-	pane := Pane{ID: "w1:p1", Name: "job-a", Status: "idle", Cwd: "/w/repo.wt"}
 	result := func(v any) (int, any) { return http.StatusOK, map[string]any{"result": v} }
 
 	reply = func(op string, args map[string]any) (int, any) {
