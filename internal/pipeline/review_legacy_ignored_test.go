@@ -129,7 +129,8 @@ func (s noJobSink) Attachment(ctx context.Context, sha string) ([]byte, error) {
 func TestLegacyIgnoredResumedFinished(t *testing.T) {
 	for _, source := range legacySources {
 		t.Run(source+"/idle pane", func(t *testing.T) {
-			s, g, r, runner, _, old, _, n := nudgeSetup(t, "done")
+			s, g, r, runner, c, old, _, n := nudgeSetup(t, "done")
+			pastFinishGrace(t, s, r, c)
 			plantLegacy(t, s, runner, old.Label, source)
 			reviewWaits(t, s, r)
 			noLegacyRead(t, s, r, runner, g)

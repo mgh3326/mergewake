@@ -1376,12 +1376,15 @@ record or its host, is lost at once; a resumed one is replaced once by a new
 reviewer, and only a lost replacement fails the pass. A pass that fails
 because its record answered without findings (no record, `hk-unavailable`,
 a state that is not terminal) is a skip, counted like any other. A
-resumed reviewer whose record is still open (not terminal) and whose pane
-is idle or done with no result is not lost before it is nudged once to
-write its two files and run `panewire done --result` (`reviewer-nudge`) and
-has had two minutes to do so (`reviewer-nudge-outcome`), if the review
-budget still holds them. Files it writes count only once its record or its
-host returns them. The wait holds only an open record: a nudged reviewer
+resumed reviewer whose pane is idle or done with no result gets a 90-second
+finish grace. After the grace, review checks the job record and pane again.
+If the record is still open, the pane is still idle or done and no result
+has arrived, review nudges the reviewer once to finish its review, write its
+two files and run `panewire done --result` (`reviewer-nudge`). It allows two
+minutes for a response (`reviewer-nudge-outcome`) and skips the nudge if
+less than two minutes of review budget remain at the end of the grace.
+Files count only once the record or host returns them. The wait holds only
+an open record: a nudged reviewer
 whose record becomes completed without a result, even inside the two
 minutes, is read on its host and, without the result there, lost and
 replaced once like any completed reviewer without a result, with no second
