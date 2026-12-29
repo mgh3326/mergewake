@@ -27,8 +27,8 @@ type holdNotice struct {
 	Time    time.Time `json:"time"`
 }
 
-// A receipt is shared by both archive machines. The claim (or first event)
-// must predate the notice for the receipt to cover this use of the name.
+// A receipt is shared by both archive machines. It covers this use of the
+// name only when both sides recorded the same claim (or first event) time.
 func (j heldJob) told(ctx context.Context) (bool, error) {
 	body, found, err := (integrations.Handoffkeep{}).ReadDocument(ctx, j.key())
 	if err != nil || !found {
@@ -38,7 +38,7 @@ func (j heldJob) told(ctx context.Context) (bool, error) {
 	if json.Unmarshal([]byte(body), &prior) != nil || prior.Time.IsZero() {
 		return false, errors.New("invalid archive hold receipt")
 	}
-	return !j.Started.After(prior.Time), nil
+	return prior.Started.Equal(j.Started), nil
 }
 
 func (s *Service) notifyArchiveHolds(ctx context.Context, holds []heldJob) []error {
