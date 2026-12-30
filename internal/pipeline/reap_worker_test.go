@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -785,6 +786,20 @@ func (g *handoverGH) add(job, sha string, second int64) {
 	g.refs = append(g.refs, github.Ref{Ref: "refs/panewire/handover/" + job + "/" + sha, SHA: sha})
 }
 
+// hkJobRecord decodes a job record of the shape hk returns (handoffkeep
+// docs/jobs.md): host, state, task and the checkout's origin, branch and head,
+// and no directory.
+func hkJobRecord(t *testing.T, state, branch string) integrations.JobRecord {
+	t.Helper()
+	var job integrations.JobRecord
+	body := fmt.Sprintf(`{"job_id":"first","task_id":3074,"host":"node-a","state":%q,
+		"worktree":{"origin":"git@github.com:example/project.git","branch":%q,"head":%q}}`, state, branch, headSHA)
+	if err := json.Unmarshal([]byte(body), &job); err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
 func handoverFix(t *testing.T) (*Service, *fakeReapHub, *handoverGH) {
 	t.Helper()
 	useInProcessHub(t)
@@ -793,11 +808,7 @@ func handoverFix(t *testing.T) (*Service, *fakeReapHub, *handoverGH) {
 	g := &handoverGH{workerGH: gh, commits: map[string]github.Commit{}}
 	g.add("first", "snap1", 1)
 	s.GH = g
-	jobState(s, "first", "lost")
-	recs := s.Sink.(*jobSink).recs
-	job := recs["first"]
-	job.TaskID = new(int64(3074))
-	recs["first"] = job
+	s.Sink.(*jobSink).recs["first"] = hkJobRecord(t, "lost", "wk/job")
 	h.removeOutcome = "dirty"
 	h.onRemove = func(args map[string]any) {
 		if v, ok := args["snapshot"].(map[string]any); ok {
@@ -817,11 +828,7 @@ func TestReapHandoverRequestsAndRecord(t *testing.T) {
 				g.refs = nil
 				// Another checkout kept its ref at the very same parent.
 				g.add("foreign", "elsewhere", 2)
-				jobState(s, "foreign", "completed")
-				jobs := s.Sink.(*jobSink).recs
-				other := jobs["foreign"]
-				other.Cwd += "/elsewhere"
-				jobs["foreign"] = other
+				s.Sink.(*jobSink).recs["foreign"] = hkJobRecord(t, "completed", "wk/elsewhere")
 				g.pull = []github.Commit{g.commits["snap1"]}
 				ref = "refs/pull/40/head"
 			}
@@ -870,6 +877,45 @@ func TestReapHandoverRequestsAndRecord(t *testing.T) {
 	}
 }
 
+// hk 11904: a record as hk returns it, with no directory, names its checkout by
+// host, origin and branch.
+func TestReapHandoverJobRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		asked bool
+		edit  func(*integrations.JobRecord)
+	}{
+		{"as hk returns it", true, func(*integrations.JobRecord) {}},
+		{"origin in another case and form", true, func(j *integrations.JobRecord) { j.Worktree.Origin = "https://github.com/Example/Project" }},
+		{"another host", false, func(j *integrations.JobRecord) { j.Host = "node-b" }},
+		{"another origin", false, func(j *integrations.JobRecord) { j.Worktree.Origin = "git@github.com:example/other.git" }},
+		{"no origin", false, func(j *integrations.JobRecord) { j.Worktree.Origin = "" }},
+		{"another branch", false, func(j *integrations.JobRecord) { j.Worktree.Branch = new("wk/other") }},
+		{"no branch", false, func(j *integrations.JobRecord) { j.Worktree.Branch = nil }},
+		{"no worktree", false, func(j *integrations.JobRecord) { j.Worktree = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h, _ := handoverFix(t)
+			jobs := s.Sink.(*jobSink).recs
+			job := jobs["first"]
+			if job.Cwd != "" {
+				t.Fatal(job)
+			}
+			tc.edit(&job)
+			jobs["first"] = job
+			rows := reapOnce(t, s, testRepo)
+			asked := slices.ContainsFunc(h.ops("worktree.remove"), func(a map[string]any) bool { return a["snapshot"] != nil })
+			result := "skipped"
+			if tc.asked {
+				result = "removed"
+			}
+			if asked != tc.asked || rows[len(rows)-1]["result"] != result {
+				t.Fatalf("asked %v rows %v", asked, rows)
+			}
+		})
+	}
+}
+
 func TestReapHandoverKeeps(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
@@ -883,7 +929,9 @@ func TestReapHandoverKeeps(t *testing.T) {
 		{"multiple parents", "dirty", 1, 1},
 		{"missing", "dirty", 1, 1},
 		{"host", "dirty", 1, 1},
-		{"cwd", "dirty", 1, 1},
+		{"origin", "dirty", 1, 1},
+		{"branch", "dirty", 1, 1},
+		{"no worktree", "dirty", 1, 1},
 		{"active", "snapshot-job-active:running", 1, 1},
 		{"task", "snapshot-task-mismatch", 1, 1},
 		{"absent", "snapshot-task-mismatch", 1, 1},
@@ -917,8 +965,12 @@ func TestReapHandoverKeeps(t *testing.T) {
 				g.commits["snap1"] = v
 			case "host":
 				job.Host = "node-b"
-			case "cwd":
-				job.Cwd += "/elsewhere"
+			case "origin":
+				job.Worktree.Origin = "git@github.com:example/other.git"
+			case "branch":
+				job.Worktree.Branch = new("wk/other")
+			case "no worktree":
+				job.Worktree = nil
 			case "active":
 				job.State = "running"
 			case "task":
@@ -1074,9 +1126,7 @@ func TestReapHandoverTwoPasses(t *testing.T) {
 		name := fmt.Sprint("job", i)
 		f.add("node", name, "completed")
 		f.merged(40+i, name, headSHA, mergedPull.MergeCommitSHA)
-		rec := f.sink.recs[name]
-		rec.TaskID = new(int64(3074))
-		f.sink.recs[name] = rec
+		f.asHKRecord(name)
 		g.add(name, fmt.Sprint("snap", i), int64(i))
 	}
 	f.hub.removeOutcome = "dirty"
@@ -1102,7 +1152,7 @@ func TestReapHandoverRetryRefreshesJob(t *testing.T) {
 	for _, tc := range []struct{ change, reason string }{
 		{"restart", "snapshot-job-active:running"},
 		{"host", "dirty"},
-		{"cwd", "dirty"},
+		{"branch", "dirty"},
 		{"task", "snapshot-task-mismatch"},
 		{"missing", "dirty"},
 		{"read", "snapshot-unread"},
@@ -1124,8 +1174,8 @@ func TestReapHandoverRetryRefreshesJob(t *testing.T) {
 					job.State = "running"
 				case "host":
 					job.Host = "node-b"
-				case "cwd":
-					job.Cwd += "/other"
+				case "branch":
+					job.Worktree = &integrations.JobWorktree{Origin: job.Worktree.Origin, Branch: new("wk/other")}
 				case "task":
 					job.TaskID = new(int64(8))
 				case "read":
@@ -1280,6 +1330,7 @@ func TestReapHandoverSharesPullAcrossCheckouts(t *testing.T) {
 	f.s.Config.Reap.HandoverCheckouts = true
 	f.add("node", "job", "completed")
 	f.add("second", "job", "completed")
+	f.asHKRecord("job")
 	f.merged(40, "job", headSHA, mergedPull.MergeCommitSHA)
 	g := &handoverGH{workerGH: f.gh}
 	f.s.GH = g

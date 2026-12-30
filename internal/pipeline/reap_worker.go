@@ -1377,7 +1377,7 @@ func (w *workerPass) selectSnapshots(ctx context.Context, hs *reapHost, c *worke
 			}
 			continue
 		}
-		found, reason, cut := w.snapshotJob(ctx, hs, c.path, &snap, rec, errs)
+		found, reason, cut := w.snapshotJob(ctx, hs, c.branch, &snap, rec, errs)
 		if cut || reason != "" {
 			return reason, cut
 		}
@@ -1399,7 +1399,7 @@ func (w *workerPass) selectSnapshots(ctx context.Context, hs *reapHost, c *worke
 
 // snapshotJob refreshes ownership on discovery and before every attempt.
 // A retry is bound to the task already proved against the merged PR.
-func (w *workerPass) snapshotJob(ctx context.Context, hs *reapHost, path string, snap *reap.Snapshot, rec *reapReceipt, errs *[]error) (found bool, reason string, cut bool) {
+func (w *workerPass) snapshotJob(ctx context.Context, hs *reapHost, branch string, snap *reap.Snapshot, rec *reapReceipt, errs *[]error) (found bool, reason string, cut bool) {
 	if w.records == nil || w.records.jobs == nil {
 		reason, cut = snapshotUnread(ctx, errors.New("hk job reader unavailable"), rec, errs)
 		return false, reason, cut
@@ -1412,7 +1412,7 @@ func (w *workerPass) snapshotJob(ctx context.Context, hs *reapHost, path string,
 		reason, cut = snapshotUnread(ctx, e, rec, errs)
 		return false, reason, cut
 	}
-	if (job.Host != hs.host.Name && job.Host != hs.host.MachineID()) || job.Cwd != path {
+	if (job.Host != hs.host.Name && job.Host != hs.host.MachineID()) || !jobWorktreeIs(job.Worktree, w.r.Name, branch) {
 		return false, "", false
 	}
 	rec.Snapshot, rec.SnapshotRef, rec.Job = snap.Commit, snap.Ref, snap.Job
@@ -1425,6 +1425,14 @@ func (w *workerPass) snapshotJob(ctx context.Context, hs *reapHost, path string,
 	snap.Task = *job.TaskID
 	rec.Task = strconv.FormatInt(snap.Task, 10)
 	return true, "", false
+}
+
+// jobWorktreeIs reports whether a job record's checkout is of repo on branch.
+// An hk record holds no directory (handoffkeep refuses absolute local paths),
+// so its origin and branch are what names the checkout; the node still proves
+// the head, the snapshot and the content.
+func jobWorktreeIs(wt *integrations.JobWorktree, repo, branch string) bool {
+	return wt != nil && wt.Branch != nil && *wt.Branch == branch && strings.EqualFold(reap.RepoFromRemote(wt.Origin), repo)
 }
 
 func snapshotPanes(ctx context.Context, ops reap.Ops) ([]reap.Pane, error) {
@@ -1453,7 +1461,7 @@ func (w *workerPass) removeSnapshots(ctx context.Context, hs *reapHost, c worker
 		attempt := rec
 		attempt.Snapshot, attempt.SnapshotRef = snap.Commit, snap.Ref
 		attempt.Reason = original
-		found, reason, cut := w.snapshotJob(ctx, hs, c.path, &snap, &attempt, errs)
+		found, reason, cut := w.snapshotJob(ctx, hs, c.branch, &snap, &attempt, errs)
 		if cut {
 			return nil
 		}

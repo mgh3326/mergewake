@@ -545,7 +545,10 @@ The PR must stand, main must be healthy and no open PR or pane may use the
 checkout. The snapshot's only parent must be HEAD. Reap checks the hand-over
 refs, then the merged PR's snapshot messages if the ref was released.
 If none of the first 250 PR commits or retained refs match, the checkout stays.
-A fresh hk record must name this host and directory, a terminal job and the PR's task.
+A fresh hk record must name this host, this repository (the `owner/name` of
+its `worktree.origin`, case ignored) and the checkout's branch
+(`worktree.branch`), a terminal job and the PR's task. hk records no directory,
+so a record without a worktree, origin or branch does not match.
 Missing or foreign records leave the original refusal. An active job gives
 `snapshot-job-active:<state>`, a missing or different task gives
 `snapshot-task-mismatch`, and a failed read gives `snapshot-unread`.

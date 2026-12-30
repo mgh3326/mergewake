@@ -232,7 +232,8 @@ fetch failure never aborts the pass.
 An acting hub pass with `reap.handover_checkouts` enabled may remove a dirty
 or unpushed worker checkout after a healthy, unreverted merge. A hand-over ref
 or the merged PR must identify a snapshot whose sole parent is HEAD. A fresh
-terminal hk job must match the host, directory and PR task. Missing evidence
+terminal hk job must match the host, the repository and branch of its recorded
+worktree (hk records no directory) and the PR task. Missing evidence
 keeps the original refusal, and active jobs, task mismatches and read failures
 give `snapshot-job-active:<state>`, `snapshot-task-mismatch` and `snapshot-unread`.
 Reap checks for an open PR and panes again, inspects the checkout and records

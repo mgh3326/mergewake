@@ -68,6 +68,15 @@ func (f *shareFix) add(host, job, state string) string {
 	return path
 }
 
+// asHKRecord gives job's record the shape hk returns: its task and its
+// checkout's origin and branch, and no directory.
+func (f *shareFix) asHKRecord(job string) {
+	rec := f.sink.recs[job]
+	rec.Cwd, rec.TaskID = "", new(int64(3074))
+	rec.Worktree = &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: new("wk/" + job)}
+	f.sink.recs[job] = rec
+}
+
 // merged adds the job's merged PR, which the fixture's green main covers.
 func (f *shareFix) merged(number int, job, headOfPR, mergeSHA string) {
 	p := workerPR(number, true, mergeSHA)
@@ -1188,9 +1197,7 @@ func TestReapHandoverHostBudget(t *testing.T) {
 						prHead = "other"
 					}
 					f.merged(41+i, name, prHead, mergedPull.MergeCommitSHA)
-					job := f.sink.recs[name]
-					job.TaskID = new(int64(3074))
-					f.sink.recs[name] = job
+					f.asHKRecord(name)
 					gh.add(name, host+"-snap", int64(i))
 				}
 				gh.refs = nil
@@ -1289,9 +1296,7 @@ func TestWorkerShareFailedPullCommitsAreReadAgain(t *testing.T) {
 				f.add("node", "job", "completed")
 				want := f.add("second", "job", "completed")
 				f.merged(40, "job", headSHA, mergedPull.MergeCommitSHA)
-				rec := f.sink.recs["job"]
-				rec.TaskID = new(int64(3074))
-				f.sink.recs["job"] = rec
+				f.asHKRecord("job")
 				// The snapshot's ref is released, so only the PR list names it.
 				g := &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}
 				g.add("job", "snap1", 1)
@@ -1326,6 +1331,7 @@ func TestWorkerShareLeftoversRunsAfterInventoryRead(t *testing.T) {
 	f := newShareFix(t)
 	f.s.Config.Reap.HandoverCheckouts, f.s.Config.Reap.LeftoverEdits = true, true
 	path := f.add("node", "job", "completed")
+	f.asHKRecord("job")
 	f.merged(40, "job", headSHA, mergedPull.MergeCommitSHA)
 	f.s.GH = &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}
 	leftoverNode(f.hub, savedLeftovers())
