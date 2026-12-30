@@ -89,3 +89,45 @@ func TestHKJobEndpoint(t *testing.T) {
 		})
 	}
 }
+
+// The task's job list is read with the same credential as a record, and only
+// an explicit list is an answer.
+func TestHKJobsTaskList(t *testing.T) {
+	var auth, target string
+	body := `{"jobs":[{"job_id":"a","state":"completed","parent_job":""},{"job_id":"b","state":"working","parent_job":"a","host":"node-a"}]}`
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, target = r.Header.Get("Authorization"), r.URL.RequestURI()
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c := &hkJobs{base: srv.URL, token: "tok"}
+	jobs, err := c.taskJobs(context.Background(), 3074)
+	if err != nil || len(jobs) != 2 || jobs[0].JobID != "a" || jobs[1].ParentJob != "a" || jobs[1].State != "working" || jobs[1].Host != "node-a" {
+		t.Fatalf("%+v %v", jobs, err)
+	}
+	if auth != "Bearer tok" || target != "/v1/jobs?task=3074&limit=1000" {
+		t.Fatalf("%q %q", auth, target)
+	}
+	body = `{"jobs":[]}`
+	if jobs, err = c.taskJobs(context.Background(), 3074); err != nil || len(jobs) != 0 {
+		t.Fatal(jobs, err)
+	}
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"refused": {http.StatusForbidden, `{"error":"secret words"}`},
+		"missing": {http.StatusNotFound, `{}`},
+		"no list": {http.StatusOK, `{}`},
+		"null":    {http.StatusOK, `{"jobs":null}`},
+		"garbage": {http.StatusOK, `not json`},
+	} {
+		status, body = tc.status, tc.body
+		jobs, err = c.taskJobs(context.Background(), 3074)
+		if err == nil || jobs != nil || errors.Is(err, ErrJobNotFound) || strings.Contains(err.Error(), "secret words") {
+			t.Fatalf("%s: %v %v", name, jobs, err)
+		}
+	}
+}

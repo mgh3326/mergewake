@@ -252,6 +252,15 @@ restores and removes the checkout. Only an answer that names the saved document
 counts as a removal.
 For a dirty checkout without a merged PR, reap follows up to five hk job records to prove another job finished the task on a merged, unreverted PR and requires patch evidence for any edits before counting the removal.
 
+With `reap.keep_commits` also on, a checkout whose work another job finished and
+merged no longer stays for good because it holds commits GitHub does not have
+(operator decision 669). Reap proves the take-over and names the checkout's own
+job — the one the node knows for it, the branch's job, or an earlier seat of the
+finishing task — never the finishing job itself. The node pushes the commits to
+`refs/panewire/kept/<job>/<HEAD>`, apart from every branch, saves the edits and
+removes the checkout, and the owning lane is told once. A job that committed near
+its own merge keeps its checkout.
+
 With `reap.archive` enabled, an eligible job dir is archived after reap has
 seen no live pane and a terminal job record for at least `min_age`, and
 `archive-jobs` does the same for a host's backlog. The job dir — never the
