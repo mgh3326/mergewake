@@ -750,7 +750,7 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 			return nil
 		}
 		if reason != "" {
-			return w.afterRefusal(ctx, hs, c, p, keep(reason), false, bound, errs)
+			return w.afterRefusal(ctx, hs, c, p, keep(reason), reason, bound, errs)
 		}
 		// Changed files go only with the merged work: after a revert, or in a
 		// checkout that moved past the PR, they may belong to the next try.
@@ -782,14 +782,17 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	if unbound == "" {
 		if len(c.snapshots) > 0 {
 			out := w.removeSnapshots(ctx, hs, c, rec, "unpushed", errs)
-			return w.afterRefusal(ctx, hs, c, p, out, false, bound, errs)
+			return w.afterRefusal(ctx, hs, c, p, out, "unpushed", bound, errs)
 		}
 		out := w.remove(ctx, hs, c, &rec, errs)
-		// Only the node's `dirty` to the ordinary removal opens the leftovers
-		// step, whatever the snapshot step answers after it.
-		dirty := out != nil && out.Result == "skipped" && out.Reason == "dirty"
+		// The node's refusal of the ordinary removal opens the steps that
+		// follow, whatever the snapshot step answers after it.
+		refused := ""
+		if out != nil && out.Result == "skipped" {
+			refused = out.Reason
+		}
 		ctx, out = w.retrySnapshot(ctx, hs, c, p, out, errs)
-		return w.afterRefusal(ctx, hs, c, p, out, dirty, bound, errs)
+		return w.afterRefusal(ctx, hs, c, p, out, refused, bound, errs)
 	}
 	// Read last: it is the dearest check, and a pass that does not act reads it
 	// too, so a would-remove row is true to the rule.
@@ -802,7 +805,7 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 	}
 	out := w.remove(ctx, hs, c, &rec, errs)
 	if out != nil && (out.Reason == "dirty" || out.Reason == "unpushed") {
-		return w.afterRefusal(ctx, hs, c, p, out, out.Reason == "dirty", bound, errs)
+		return w.afterRefusal(ctx, hs, c, p, out, out.Reason, bound, errs)
 	}
 	// A refusal keeps the guard's own reason.
 	if out != nil && (out.Result == "removed" || out.Result == "would-remove") {

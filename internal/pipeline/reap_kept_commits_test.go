@@ -285,38 +285,68 @@ func TestKeptCommitsMergedBranch(t *testing.T) {
 	})
 }
 
-// Row 2 after the snapshot step: a snapshot that proves nothing leaves the
-// checkout `unpushed`, and one that stands for it removes it as before.
+// commitsAfterSnapshot is a merged checkout with a hand-over snapshot the node
+// answers with answer. from is where its `unpushed` comes from.
+func commitsAfterSnapshot(t *testing.T, from, answer string) *commitsFix {
+	t.Helper()
+	s, h, g := handoverFix(t)
+	s.Config.Reap.LeftoverEdits, s.Config.Reap.KeepCommits = true, true
+	f := &commitsFix{s: s, h: h, kept: keptRemoved, told: &fakeNotifier{},
+		jobs: &listedJobs{jobSink: s.Sink.(*jobSink), errs: map[string]error{}}}
+	s.Sink, s.Notifier = f.jobs, f.told
+	f.jobs.jobs["3074"] = "finish"
+	f.jobs.recs["finish"] = hkSeat(t, "finish", "node-b", "completed", "")
+	f.jobs.recs["job"] = hkSeat(t, "job", "node-a", "completed", "")
+	if from == "merged" {
+		g.closed[0].Head.SHA = "pr-head"
+		g.notAncestor = map[[2]string]bool{{headSHA, "pr-head"}: true, {headSHA, "main"}: true}
+	} else {
+		f.ordinary = "unpushed"
+	}
+	h.onRemove = func(args map[string]any) {
+		if v, ok := args["snapshot"].(map[string]any); ok {
+			h.removeOutcome, h.removeExtra = answer, map[string]any{"snapshot": v["commit"]}
+			return
+		}
+		f.answer(args)
+	}
+	return f
+}
+
+// Row 2 after the snapshot step: a snapshot that proves nothing does not keep
+// the commits' checkout, and one that stands for it removes it as before.
 func TestKeptCommitsAfterSnapshotStep(t *testing.T) {
-	for _, answer := range []string{"invalid_args", "removed"} {
-		t.Run(answer, func(t *testing.T) {
-			s, h, g := handoverFix(t)
-			s.Config.Reap.LeftoverEdits, s.Config.Reap.KeepCommits = true, true
-			jobs := &listedJobs{jobSink: s.Sink.(*jobSink), errs: map[string]error{}}
-			s.Sink = jobs
-			jobs.jobs["3074"] = "finish"
-			jobs.recs["finish"] = hkSeat(t, "finish", "node-b", "completed", "")
-			jobs.recs["job"] = hkSeat(t, "job", "node-a", "completed", "")
-			g.closed[0].Head.SHA = "pr-head"
-			g.notAncestor = map[[2]string]bool{{headSHA, "pr-head"}: true, {headSHA, "main"}: true}
-			f := &commitsFix{s: s, h: h, jobs: jobs, kept: keptRemoved}
-			h.onRemove = func(args map[string]any) {
-				if v, ok := args["snapshot"].(map[string]any); ok {
-					h.removeOutcome, h.removeExtra = answer, map[string]any{"snapshot": v["commit"]}
-					return
+	for _, from := range []string{"merged", "node"} {
+		t.Run(from+" removed", func(t *testing.T) {
+			f := commitsAfterSnapshot(t, from, "removed")
+			f.ended(t, f.pass(t), nil, 0)
+		})
+		for answer, reason := range map[string]string{
+			"invalid_args": "unpushed", "snapshot-mismatch": "snapshot-mismatch",
+			"snapshot-unavailable": "snapshot-unavailable", "untracked-unsaved": "untracked-unsaved",
+		} {
+			t.Run(from+" "+answer, func(t *testing.T) {
+				f := commitsAfterSnapshot(t, from, answer)
+				rows := f.pass(t)
+				f.ended(t, rows, nil, 0, "job")
+				// The snapshot request's rows are finished before the step's own.
+				last := len(rows) - 1
+				if rows[last-2]["reason"] != reason || rows[last-2]["snapshot"] != "snap1" || rows[last]["snapshot"] != nil {
+					t.Fatal(rows)
 				}
-				f.answer(args)
-			}
-			rows := f.pass(t)
-			if answer == "removed" {
-				f.ended(t, rows, nil, 0)
-				return
-			}
-			f.ended(t, rows, nil, 0, "job")
-			// The snapshot request's rows are finished before the step's own.
-			if len(rows) != 4 || rows[1]["reason"] != "unpushed" || rows[1]["snapshot"] != "snap1" || rows[3]["snapshot"] != nil {
-				t.Fatal(rows)
-			}
+			})
+			// Row 11: an older node leaves the row the snapshot step gave.
+			t.Run(from+" "+answer+" older node", func(t *testing.T) {
+				f := commitsAfterSnapshot(t, from, answer)
+				f.kept = func(string) nodeAnswer { return nodeAnswer{outcome: "invalid_args"} }
+				f.ended(t, f.pass(t), reason, 0, "job")
+			})
+		}
+		// A snapshot job still live keeps the checkout as it did.
+		t.Run(from+" snapshot job live", func(t *testing.T) {
+			f := commitsAfterSnapshot(t, from, "removed")
+			f.jobs.recs["first"] = hkJobRecord(t, "working", "wk/job")
+			f.ended(t, f.pass(t), "snapshot-job-active:working", 0)
 		})
 	}
 }
@@ -345,6 +375,13 @@ func TestKeptCommitsTakenOver(t *testing.T) {
 		t.Run("unbound "+ordinary, func(t *testing.T) {
 			f := keptTaken(t, "none", ordinary)
 			f.unbound(t, "job")
+			f.ended(t, f.pass(t), nil, 0, "job")
+		})
+		// An evidence error with no job stops neither the proof nor, with
+		// nothing proven, the plain step (below).
+		t.Run("evidence error "+ordinary, func(t *testing.T) {
+			f := keptTaken(t, "none", ordinary)
+			f.h.evidence = map[string]map[string]any{workerCwd: {"error": "status-unreadable"}}
 			f.ended(t, f.pass(t), nil, 0, "job")
 		})
 		// Nothing proven: the row is today's.
@@ -472,13 +509,12 @@ func TestKeptCommitsUnread(t *testing.T) {
 	down := errors.New("unavailable")
 	onlyList := func(f *commitsFix) { delete(f.jobs.recs, "job") }
 	for name, set := range map[string]func(*commitsFix){
-		"bound job":      func(f *commitsFix) { f.jobs.bindEr = down },
-		"F's record":     func(f *commitsFix) { f.jobs.errs["finish"] = down },
-		"job record":     func(f *commitsFix) { f.jobs.errs["job"] = down },
-		"task list":      func(f *commitsFix) { onlyList(f); f.jobs.listErr = down },
-		"revert":         func(f *commitsFix) { f.s.GH = revertErrGH{f.gh} },
-		"evidence":       func(f *commitsFix) { f.h.evidenceErr = map[string]string{workerCwd: "node_busy"} },
-		"evidence error": func(f *commitsFix) { f.h.evidence = map[string]map[string]any{workerCwd: {"error": "timeout"}} },
+		"bound job":  func(f *commitsFix) { f.jobs.bindEr = down },
+		"F's record": func(f *commitsFix) { f.jobs.errs["finish"] = down },
+		"job record": func(f *commitsFix) { f.jobs.errs["job"] = down },
+		"task list":  func(f *commitsFix) { onlyList(f); f.jobs.listErr = down },
+		"revert":     func(f *commitsFix) { f.s.GH = revertErrGH{f.gh} },
+		"evidence":   func(f *commitsFix) { f.h.evidenceErr = map[string]string{workerCwd: "node_busy"} },
 		"chain record": func(f *commitsFix) {
 			onlyList(f)
 			rec := f.jobs.recs["finish"]
@@ -685,6 +721,10 @@ func TestKeptCommitsCheckoutJob(t *testing.T) {
 		"way 1 not a ref":    {job: "job", set: func(_ *testing.T, f *commitsFix) { f.nodeJob("a..b") }},
 		"way 1 not a string": {job: "job", set: func(_ *testing.T, f *commitsFix) { f.nodeJob(7) }},
 		"way 2":              {job: "job", set: func(*testing.T, *commitsFix) {}},
+		// The node's git reads failed, as with any submodule: it named no job.
+		"way 2 evidence error": {job: "job", set: func(_ *testing.T, f *commitsFix) {
+			f.h.evidence = map[string]map[string]any{workerCwd: {"error": "status-unreadable"}}
+		}},
 		"way 2 machine name": {job: "job", set: func(t *testing.T, f *commitsFix) { seat(t, f, "job", "node", "") }},
 		"way 2 other host":   {reason: "unpushed", set: func(t *testing.T, f *commitsFix) { seat(t, f, "job", "node-b", "") }},
 		"way 2 other repository": {reason: "unpushed", set: func(_ *testing.T, f *commitsFix) {

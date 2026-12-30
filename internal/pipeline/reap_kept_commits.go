@@ -52,21 +52,30 @@ func validCheckoutJob(id string) bool {
 
 // afterRefusal is the step that follows a kept checkout's refusal: the
 // kept-commits step where it opens, else the leftovers step after the node's
-// `dirty`. It returns nil on a budget cut, as evaluate does.
-func (w *workerPass) afterRefusal(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, out *reapReceipt, dirty bool, bound func() (string, error), errs *[]error) *reapReceipt {
+// `dirty`. refused is that refusal, "unpushed" or "dirty"; out is the row after
+// the snapshot step, which may keep another reason. It returns nil on a budget
+// cut, as evaluate does.
+func (w *workerPass) afterRefusal(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, out *reapReceipt, refused string, bound func() (string, error), errs *[]error) *reapReceipt {
 	if out != nil && out.Result == "skipped" && w.keepCommitsEnabled(hs) {
 		merged := p != nil && (p.Merged || p.MergedAt != nil)
 		switch {
-		case merged && out.Reason == "unpushed":
+		case merged && refused == "unpushed" && commitsLeft(out.Reason):
 			return w.keepMerged(ctx, hs, c, p, out, bound, errs)
-		case !merged && (out.Reason == "unpushed" || dirty):
+		case !merged && (refused == "unpushed" || refused == "dirty"):
 			return w.keepTakenOver(ctx, hs, c, p, out, bound, errs)
 		}
 	}
-	if !dirty || !c.askLeftovers {
+	if refused != "dirty" || !c.askLeftovers {
 		return out
 	}
 	return w.removeLeftovers(ctx, hs, c, p, out, bound, errs)
+}
+
+// commitsLeft reports whether a merged branch's checkout, refused as `unpushed`
+// and kept for reason, still waits on those commits: the snapshot step found or
+// proved nothing, so no snapshot stands for them.
+func commitsLeft(reason string) bool {
+	return reason == "unpushed" || reason != "dirty" && leftoversAfter(reason)
 }
 
 // keepMerged is the step for a branch whose own PR merged, on a checkout that
@@ -296,7 +305,9 @@ func (w *workerPass) freshJob(ctx context.Context, id string) (rec integrations.
 }
 
 // nodeJob is the job the node knows for the checkout, "" when it names none: a
-// node that cannot be asked for evidence names none.
+// node that cannot be asked for evidence names none. An `error` in the evidence
+// is about the node's git and process reads, not about the job: a repository
+// with a submodule always has one.
 func (w *workerPass) nodeJob(ctx context.Context, hs *reapHost, c workerCand, errs *[]error) (string, error) {
 	inspector, ok := hs.ops.(reap.WorktreeEvidenceInspector)
 	if !ok {
@@ -313,17 +324,10 @@ func (w *workerPass) nodeJob(ctx context.Context, hs *reapHost, c workerCand, er
 			*errs = append(*errs, hostUnreachableFailure(hs.host.Name, err))
 		}
 		return "", err
-	case evidence == nil:
+	case evidence == nil || !validCheckoutJob(string(evidence.Job)):
 		return "", nil
 	}
-	if job := string(evidence.Job); validCheckoutJob(job) {
-		return job, nil
-	}
-	// A read the node could not finish is not "no job".
-	if evidence.Error != "" {
-		return "", errors.New("worktree evidence: " + boundReceiptError(evidence.Error))
-	}
-	return "", nil
+	return string(evidence.Job), nil
 }
 
 // checkoutJob is the job whose checkout c is, "" when unknown. node is what the

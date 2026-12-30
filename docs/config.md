@@ -643,8 +643,10 @@ committed near its own merge keeps its checkout. The step runs for two cases,
 each on an acting hub pass:
 
 - **The branch's own PR merged** and the checkout would stay `unpushed`, whether
-  the merged rule finds that before any request or the node answers it, after the
-  snapshot step, when on, found or proved nothing. The finishing job F is the job
+  the merged rule finds that before any request or the node answers it. The
+  snapshot step, when on, goes first, and this one follows when that step found
+  or proved nothing: the row is still `unpushed`, or `snapshot-mismatch`,
+  `snapshot-unavailable` or `untracked-unsaved`. The finishing job F is the job
   hk binds to the PR's task, and the task is the PR's. This does not wait for the
   watch verdict on main; only mergewake's own merged recovery revert of the PR
   stops it. The leftovers step after a merged branch's `dirty` is unchanged.
@@ -665,17 +667,18 @@ the checkout may be F's. With way 1 the links of the second case start at the
 node's job instead of the branch's job, and that record need not name this host,
 repository or branch.
 
-The checkout keeps the row it had (`unpushed`, or after `dirty` the plain
-leftovers step, without `keep_commits`) when there is no job F or no positive
-task, the checkout's job is unknown or is F, or hk has no record of it. A live
-checkout job or F keeps it as `job-active:<state>`. A failed read keeps it as
-`taken-over-unread` for one hour; evidence that carries an `error` and no `job`
-is a failed read. A budget cut leaves no row. Open PRs, panes, the checkout and
-the row before the request are checked as in the leftovers step. Otherwise reap
-asks once, with `leftovers` of `task`, `pull` and `keep_commits: {job}`. A node
-that predates `keep_commits` answers `invalid_args`: after the `dirty` of a
-branch that did not merge reap then asks once without it, and in every other case
-the row stays as it was.
+The checkout keeps the row it had (after `dirty`, the plain leftovers step,
+without `keep_commits`) when there is no job F or no positive task, the
+checkout's job is unknown or is F, or hk has no record of it. A live checkout job
+or F keeps it as `job-active:<state>`. A failed read keeps it as
+`taken-over-unread` for one hour; an `error` in the evidence is not one, since it
+is about the node's git and process reads (a repository with a submodule always
+has one), so without a `job` way 1 just gave none. A budget cut leaves no row.
+Open PRs, panes, the checkout and the row before the request are checked as in
+the leftovers step. Otherwise reap asks once, with `leftovers` of `task`, `pull`
+and `keep_commits: {job}`. A node that predates `keep_commits` answers
+`invalid_args`: after the `dirty` of a branch that did not merge reap then asks
+once without it, and in every other case the row stays as it was.
 
 The node pushes exactly the checkout's HEAD to
 `refs/panewire/kept/<job>/<HEAD>`, saves the edits as above and removes the
