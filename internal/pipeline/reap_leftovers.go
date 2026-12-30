@@ -49,6 +49,15 @@ func (w *workerPass) removeLeftovers(ctx context.Context, hs *reapHost, c worker
 		rec.Result, rec.Reason = "skipped", reason
 		return &rec
 	}
+	// A snapshot request has its row before it; finish it with the answer
+	// before this step writes its own.
+	if prior.Snapshot != "" {
+		if err := w.noteErr(*prior); err != nil {
+			*errs = append(*errs, err)
+			rec.Error = receiptError(err)
+			return keep("leftovers-record-failed")
+		}
+	}
 	task, err := w.s.prTaskWithCommits(ctx, w.r, *p, w.bySHA)
 	if cutRead(ctx, err, fmt.Sprintf("PR %d task", p.Number), "PR task read", errs) {
 		return nil
@@ -71,15 +80,6 @@ func (w *workerPass) removeLeftovers(ctx context.Context, hs *reapHost, c worker
 	}
 	if reason != "" {
 		return keep(reason)
-	}
-	// A snapshot request has its row before it; finish it with the answer
-	// before this step writes its own.
-	if prior.Snapshot != "" {
-		if err := w.noteErr(*prior); err != nil {
-			*errs = append(*errs, err)
-			rec.Error = receiptError(err)
-			return keep("leftovers-record-failed")
-		}
 	}
 	c.leftovers = &reap.Leftovers{Task: id, Pull: p.Number}
 	out := w.remove(ctx, hs, c, &rec, errs)
@@ -118,6 +118,11 @@ func (w *workerPass) requestLeftovers(ctx context.Context, hs *reapHost, c worke
 	rec.Files, rec.FilesTotal, rec.Error = nil, 0, ""
 	if err == nil && (answer.Outcome == "" || (answer.Outcome == "removed" && answer.LeftoversDocument == "")) {
 		err = errors.New("missing outcome or leftovers_document in worktree.remove answer")
+	}
+	if err == nil && answer.Outcome == "removed" && (answer.ChangedTotal > 0 || len(answer.Changed) > 0) &&
+		(answer.Patch == nil || answer.Patch.SHA256 == "" || answer.Patch.Attachment == "") {
+		rec.LeftoversDocument = answer.LeftoversDocument
+		err = errors.New("missing patch proof for changed files in worktree.remove answer")
 	}
 	if err != nil {
 		rec.hostSkip = hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, err))

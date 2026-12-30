@@ -643,3 +643,58 @@ func jsonBody(r *http.Request, v any) error { return json.NewDecoder(r.Body).Dec
 func jsonReply(body string) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
 }
+
+func TestLeftoverSnapshotAnswerBeforeLiveness(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		t.Run(fmt.Sprint("cut=", cut), func(t *testing.T) {
+			s, h, _ := handoverFix(t)
+			s.Config.Reap.LeftoverEdits = true
+			h.onRemove = func(args map[string]any) {
+				h.removeOutcome = "dirty"
+				if v, ok := args["snapshot"].(map[string]any); ok {
+					h.removeOutcome = "untracked-unsaved"
+					h.removeExtra = map[string]any{"snapshot": v["commit"], "reason": "too_large"}
+					if cut {
+						s.Sink = jobReadErrs{jobSink: s.Sink.(*jobSink), taskErrs: map[string]error{"3074": ErrReapRepoBudget}}
+					} else {
+						jobState(s, "job", "working")
+					}
+				}
+			}
+			err := s.Reap(context.Background(), testRepo, 0, Options{})
+			rows := workerLogRows(t, s)
+			if len(leftoverRequests(h)) != 0 || len(rows) < 2 || rows[1]["snapshot"] != "snap1" || rows[1]["snapshot_ref"] == nil || rows[1]["unsaved_reason"] != "too_large" || rows[1]["reason"] != "untracked-unsaved" {
+				t.Fatalf("err %v rows %v", err, rows)
+			}
+			if !cut && rows[len(rows)-1]["reason"] != "job-active:working" {
+				t.Fatal(rows)
+			}
+		})
+	}
+}
+
+func TestLeftoverPatchProof(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		result string
+	}{
+		{"missing", map[string]any{"changed_total": 1}, "error"},
+		{"empty", map[string]any{"changed": []string{"x"}, "patch": map[string]any{}}, "error"},
+		{"no attachment", map[string]any{"changed_total": 1, "patch": map[string]any{"sha256": "a"}}, "error"},
+		{"no digest", map[string]any{"changed_total": 1, "patch": map[string]any{"attachment": "a"}}, "error"},
+		{"clean", map[string]any{}, "removed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useInProcessHub(t)
+			s, h, _ := leftoverFixture(t)
+			tc.fields["leftovers_document"] = "doc"
+			leftoverNode(h, nodeAnswer{"removed", tc.fields})
+			err := s.Reap(context.Background(), testRepo, 0, Options{})
+			rows := workerLogRows(t, s)
+			if (err != nil) != (tc.result == "error") || len(rows) != 2 || rows[1]["result"] != tc.result || rows[1]["leftovers_document"] != "doc" || rows[1]["task"] != "3074" || rows[1]["head"] != headSHA {
+				t.Fatalf("%v %v", err, rows)
+			}
+		})
+	}
+}
