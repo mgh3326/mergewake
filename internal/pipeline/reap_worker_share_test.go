@@ -1249,3 +1249,88 @@ func (*localBudgetGH) Ancestor(_ context.Context, _, older, _ string) (bool, err
 	return older != headSHA, nil
 }
 func (*localBudgetGH) Head(context.Context, string, string) (string, error) { return "other", nil }
+
+// cutPullGH answers PullCommits with fail on its first call, when set, and with
+// the list after that.
+type cutPullGH struct {
+	*handoverGH
+	fail  func(context.Context) error
+	calls int
+}
+
+func (g *cutPullGH) PullCommits(ctx context.Context, _ string, _ int) ([]github.Commit, error) {
+	g.calls++
+	if g.calls == 1 && g.fail != nil {
+		return nil, g.fail(ctx)
+	}
+	return g.pull, nil
+}
+
+// Two hosts hold a dirty checkout of one merged PR. A commit list read that the
+// first host's budget cut, or that failed, is not kept: the second host reads it
+// again with its own time and removes its checkout by the snapshot the list
+// names. A successful list is read once per pass (hk 11895).
+func TestWorkerShareFailedPullCommitsAreReadAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fail  func(context.Context) error
+		calls int
+	}{
+		{"cut by the first host's budget", func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, 2},
+		{"cancelled", func(context.Context) error { return context.Canceled }, 2},
+		{"failed", func(context.Context) error { return errors.New("502") }, 2},
+		{"successful", nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				useInProcessHub(t)
+				f := newShareFix(t)
+				f.s.Config.Reap.HandoverCheckouts = true
+				f.add("node", "job", "completed")
+				want := f.add("second", "job", "completed")
+				f.merged(40, "job", headSHA, mergedPull.MergeCommitSHA)
+				rec := f.sink.recs["job"]
+				rec.TaskID = new(int64(3074))
+				f.sink.recs["job"] = rec
+				// The snapshot's ref is released, so only the PR list names it.
+				g := &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}
+				g.add("job", "snap1", 1)
+				g.refs, g.pull = nil, []github.Commit{g.commits["snap1"]}
+				gh := &cutPullGH{handoverGH: g, fail: tc.fail}
+				f.s.GH = gh
+				f.hub.onRemove = func(args map[string]any) {
+					f.hub.removeOutcome, f.hub.removeExtra = "dirty", nil
+					if args["snapshot"] != nil {
+						f.hub.removeOutcome, f.hub.removeExtra = "removed", map[string]any{"snapshot": "snap1"}
+					}
+				}
+				rows, _ := f.stage(t, 10*time.Second)
+				var removed []string
+				for _, r := range rows {
+					if r.Result == "removed" {
+						removed = append(removed, r.Worktree)
+					}
+				}
+				if gh.calls != tc.calls || !slices.Equal(removed, []string{want}) {
+					t.Fatalf("calls %d removed %v rows %+v", gh.calls, removed, rows)
+				}
+			})
+		})
+	}
+}
+
+// Reading the hand-over inventory renews the host's context. The leftovers step
+// after it runs on the renewed one, not on the context evaluate started with.
+func TestWorkerShareLeftoversRunsAfterInventoryRead(t *testing.T) {
+	useInProcessHub(t)
+	f := newShareFix(t)
+	f.s.Config.Reap.HandoverCheckouts, f.s.Config.Reap.LeftoverEdits = true, true
+	path := f.add("node", "job", "completed")
+	f.merged(40, "job", headSHA, mergedPull.MergeCommitSHA)
+	f.s.GH = &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}
+	leftoverNode(f.hub, savedLeftovers())
+	rows, errs := f.stage(t, 5*time.Second)
+	if len(errs) != 0 || len(leftoverRequests(f.hub)) != 1 || len(rows) != 2 || rows[1].Result != "removed" || rows[1].Worktree != path {
+		t.Fatalf("rows %+v errors %v", rows, errs)
+	}
+}
