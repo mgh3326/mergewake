@@ -178,6 +178,10 @@ type WorktreeRemoveResult struct {
 	// Detail is the node's one-line reason for a refusal or failure, when its
 	// answer carries one; an answer without it leaves Detail empty.
 	Detail string
+	// KeptRef is the name of its own a `keep_commits` removal gave the
+	// commits GitHub did not have, and KeptCommits how many those were.
+	KeptRef     string
+	KeptCommits int
 }
 
 // ListedWorktree is one row of the node's worktree.list: a worktree of one

@@ -499,6 +499,21 @@ type WorktreeEvidence struct {
 	TouchedAt        int64    `json:"touched_at"`
 	ProcessInUse     *bool    `json:"process_in_use"`
 	Error            string   `json:"error"`
+	// Job is the newest job the node knows for this checkout.
+	Job JobName `json:"job"`
+}
+
+// JobName is a `job` a node names. A value of another JSON type reads as none,
+// so it never loses the answer that carries it (hk 11923).
+type JobName string
+
+func (n *JobName) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) != nil {
+		s = ""
+	}
+	*n = JobName(s)
+	return nil
 }
 
 // WorktreeEvidenceInspector is the optional node-backed evidence read.
@@ -712,6 +727,15 @@ type SnapshotRemover interface {
 type Leftovers struct {
 	Task int64 `json:"task"`
 	Pull int   `json:"pull"`
+	// KeepCommits asks the node to give the commits GitHub does not have a
+	// name of their own first. A node that predates it answers invalid_args.
+	KeepCommits *KeepCommits `json:"keep_commits,omitempty"`
+}
+
+// KeepCommits names the checkout's job, under which the node keeps its commits:
+// refs/panewire/kept/<job>/<HEAD>.
+type KeepCommits struct {
+	Job string `json:"job"`
 }
 
 // Patch is the saved binary diff of a checkout's edits, new files included.
@@ -750,7 +774,9 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 		SavedTotal    int         `json:"saved_total"`
 		SavedDocument string      `json:"saved_document"`
 		Reason        string      `json:"reason"`
-		Job           string      `json:"job"`
+		Job           JobName     `json:"job"`
+		KeptRef       string      `json:"kept_ref"`
+		KeptCommits   int         `json:"kept_commits"`
 		LeftoversDoc  string      `json:"leftovers_document"`
 		Patch         *Patch      `json:"patch"`
 		Outcome       string      `json:"outcome"`
@@ -771,7 +797,7 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	}
 	return WorktreeRemoveResult{Snapshot: v.Snapshot, Saved: v.Saved,
 		SavedTotal: v.SavedTotal, SavedDocument: v.SavedDocument, Reason: v.Reason,
-		Job: v.Job, LeftoversDocument: v.LeftoversDoc, Patch: v.Patch,
+		Job: string(v.Job), KeptRef: v.KeptRef, KeptCommits: v.KeptCommits, LeftoversDocument: v.LeftoversDoc, Patch: v.Patch,
 		Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
 		Changed: v.Changed, ChangedTotal: v.ChangedTotal, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }

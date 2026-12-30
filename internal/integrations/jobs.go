@@ -21,9 +21,13 @@ import (
 // (hk docs/jobs.md): the panewire-written state, the spawn's model family and
 // profile, and the result `panewire done --result` stored with `completed`.
 type JobRecord struct {
-	State   string `json:"state"`
-	Family  string `json:"family"`
-	Profile string `json:"profile"`
+	// JobID and ParentJob are the record's own id and the job it was started
+	// from, when it was (hk `parent_job`).
+	JobID     string `json:"job_id"`
+	ParentJob string `json:"parent_job"`
+	State     string `json:"state"`
+	Family    string `json:"family"`
+	Profile   string `json:"profile"`
 	// Effort is the reasoning effort the spawn ran at (the spawned record's
 	// "effort"); empty when the record names none.
 	Effort string `json:"effort"`
@@ -94,6 +98,32 @@ func (h Handoffkeep) Job(ctx context.Context, id string) (JobRecord, error) {
 		return JobRecord{}, e
 	}
 	return c.get(ctx, id)
+}
+
+// TaskJobLister lists a task's job records, oldest claim first.
+type TaskJobLister interface {
+	TaskJobs(context.Context, int64) ([]JobRecord, error)
+}
+
+// TaskJobs returns the task's hk job records (`GET /v1/jobs?task=N`), oldest
+// claim first, with the same credential as Job. A sink built for tests injects
+// Jobs instead, and it lists only when that reader does.
+func (h Handoffkeep) TaskJobs(ctx context.Context, task int64) ([]JobRecord, error) {
+	if h.Jobs != nil {
+		lister, ok := h.Jobs.(TaskJobLister)
+		if !ok {
+			return nil, errors.New("hk job list unavailable")
+		}
+		return lister.TaskJobs(ctx, task)
+	}
+	if task <= 0 {
+		return nil, errors.New("task ID invalid")
+	}
+	c, e := hkJobEndpoint()
+	if e != nil {
+		return nil, e
+	}
+	return c.taskJobs(ctx, task)
 }
 
 // ChangePriority reads the priority hk holds for the change of a PR URL
@@ -241,6 +271,41 @@ func (c *hkJobs) get(ctx context.Context, id string) (JobRecord, error) {
 		return JobRecord{}, fmt.Errorf("handoffkeep response is not valid JSON")
 	}
 	return rec, nil
+}
+
+// taskJobsLimit is the most records one task lists, hk's own maximum, so the
+// newest of a long list is in the answer; taskJobsBytes bounds its body.
+const (
+	taskJobsLimit = 1000
+	taskJobsBytes = 16 << 20
+)
+
+func (c *hkJobs) taskJobs(ctx context.Context, task int64) ([]JobRecord, error) {
+	url := fmt.Sprintf("%s/v1/jobs?task=%d&limit=%d", c.base, task, taskJobsLimit)
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if e != nil {
+		return nil, errors.New("invalid job list request")
+	}
+	c.authorize(req)
+	resp, e := c.client(8 * time.Second).Do(req)
+	if e != nil {
+		return nil, errors.New("handoffkeep request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("handoffkeep HTTP %d (response withheld)", resp.StatusCode)
+	}
+	var out struct {
+		Jobs *[]JobRecord `json:"jobs"`
+	}
+	if e := json.NewDecoder(io.LimitReader(resp.Body, taskJobsBytes)).Decode(&out); e != nil {
+		return nil, errors.New("handoffkeep response is not valid JSON")
+	}
+	// Only an explicit list, empty or not, is an answer.
+	if out.Jobs == nil {
+		return nil, errors.New("handoffkeep response has no jobs list")
+	}
+	return *out.Jobs, nil
 }
 
 func (c *hkJobs) changePriority(ctx context.Context, pr string) (int, error) {
