@@ -89,6 +89,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
 | `handover_checkouts` | `false` | Allow the panewire hub to remove a merged worker checkout against a verified hand-over snapshot. See Worker worktrees. |
 | `leftover_edits` | `false` | Allow the panewire hub to remove a merged or taken-over worker checkout that has uncommitted edits, once the node has saved them on hk and proved that they restore. See Worker worktrees. |
+| `keep_commits` | `false` | With `leftover_edits`, allow the panewire hub to remove a checkout whose work another job finished and merged although it holds commits that are not on GitHub, once the node has given them a name of their own there. It does nothing without `leftover_edits`. See Worker worktrees. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
 | `worker_unbound_after` | `72h` | How long a `wk/` worktree with no live owning job must be untouched before it may be removed (see Worker worktrees). Takes whole days too (`3d`). `0` or `off` turns the rule off; a negative value is refused at load. |
 | `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal through the panewire hub already in flight uses its own 110-second bound (the hub client waits as long), and any other guarded removal or a branch deletion 1 minute, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts takes up what it left on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
@@ -589,7 +590,8 @@ Reap tries that job's `task_id` first. The task's `refs.job_id` must name anothe
 job and `refs.pr` must link to this repository. Reap reads the PR past the caches
 and requires a merge into the configured base. If no task qualifies, it follows
 a whole word `handed_over_to=<job>` or `superseded_by=<job>` in `end_reason`.
-It visits at most five records including the first, each once. No match or a
+It reads at most five records, the first and the finishing job's included, each
+once; at that limit the checkout stays `dirty` with no request. No match or a
 merged recovery revert keeps `dirty`. A live finishing job keeps the checkout.
 A failed read keeps it for one hour. A budget cut ends the evaluation without a
 verdict. Reap checks the checkout branch for open PRs again and repeats the pane,
@@ -606,7 +608,9 @@ restores and then removes the checkout.
 `taken_over_pull` names the finishing PR on the other branch. Both the request
 row and its answer name the checkout's `job` and, when different, the task's
 `taken_over_by` job. This also applies to merged checkouts. A valid `job` on
-`removed` or `leftovers-unsaved` replaces the checkout job for that comparison.
+`removed` or `leftovers-unsaved` replaces the checkout job for that comparison;
+a `job` of another JSON type, there or in the evidence, is ignored. With no job
+bound to a merged PR, `taken_over_by` stays empty whatever job the node names.
 The kept-worktree document shows `taken_over_by`. A refused snapshot's answer
 is recorded before any leftovers lookup.
 
@@ -631,6 +635,72 @@ the row keeps the reason it had. The step's own reasons are:
 | `leftovers-task-unread` | The PR's task could not be read. The checkout is due again after one hour. |
 | `leftovers-record-failed` | A row could not be written before the request, so nothing was asked. |
 | `leftovers-unsaved:<reason>` | The node could not save the edits and kept the checkout; `files` and `files_total` name what stopped it. Known reasons are `unmerged`, `submodule`, `filtered`, `staged_differs`, `credential_name`, `not_regular`, `unreadable`, `too_large`, `secret_like_content`, `save_failed`, `patch_mismatch` and `changed_after_save`. Other values follow the same redaction and length limits as other node text. |
+
+With `reap.keep_commits: true` (default false) as well, commits that are not on
+GitHub and are left only in a taken-over checkout are kept there under their own
+name, apart from every branch, and the checkout goes. Only that kind: a job that
+committed near its own merge keeps its checkout. The step runs for two cases,
+each on an acting hub pass:
+
+- **The branch's own PR merged** and the checkout would stay `unpushed`, whether
+  the merged rule finds that before any request or the node answers it, after the
+  snapshot step, when on, found or proved nothing. The finishing job F is the job
+  hk binds to the PR's task, and the task is the PR's. This does not wait for the
+  watch verdict on main; only mergewake's own merged recovery revert of the PR
+  stops it. The leftovers step after a merged branch's `dirty` is unchanged.
+- **No PR on the branch, or one closed unmerged,** and the ordinary removal
+  answered `unpushed` or `dirty`. The links above give F, the task and its merged
+  PR; when they give nothing, the checkout is left as it would be without the key.
+
+Whose checkout it is (the first way that answers decides):
+
+| Way | Used for | The checkout's job is |
+| --- | --- | --- |
+| 1 | every case | the `job` the node names for the checkout in `worktree.inspect` with `evidence`, when it is a valid name |
+| 2 | way 1 gave none | the branch's job (`wk/<job>`), when its hk record names this host, this repository and this branch |
+| 3 | ways 1 and 2 gave none, and the branch's own PR merged | a job other than F whose record names this host, repository and branch, among the `parent_job` chain from F and then the finishing task's jobs, newest first; at most ten records in all, F's included. Of several, the nearest to F in the chain, else the newest of the task's list; every one of them must be over |
+
+Ways 2 and 3 give nothing when F's own record names this host and this branch:
+the checkout may be F's. With way 1 the links of the second case start at the
+node's job instead of the branch's job, and that record need not name this host,
+repository or branch.
+
+The checkout keeps the row it had (`unpushed`, or after `dirty` the plain
+leftovers step, without `keep_commits`) when there is no job F or no positive
+task, the checkout's job is unknown or is F, or hk has no record of it. A live
+checkout job or F keeps it as `job-active:<state>`. A failed read keeps it as
+`taken-over-unread` for one hour; evidence that carries an `error` and no `job`
+is a failed read. A budget cut leaves no row. Open PRs, panes, the checkout and
+the row before the request are checked as in the leftovers step. Otherwise reap
+asks once, with `leftovers` of `task`, `pull` and `keep_commits: {job}`. A node
+that predates `keep_commits` answers `invalid_args`: after the `dirty` of a
+branch that did not merge reap then asks once without it, and in every other case
+the row stays as it was.
+
+The node pushes exactly the checkout's HEAD to
+`refs/panewire/kept/<job>/<HEAD>`, saves the edits as above and removes the
+checkout. It can also refuse with `leftovers-unsaved:commits_unsaved` (the push
+or its proof failed), and `credential_name`, `secret_like_content`, `filtered`
+and `too_large` apply to the commits as well as to the edits. These rows name the
+checkout's `job` as sent, F as `taken_over_by`, the `task` and the `head`.
+`removed` and `leftovers-unsaved` rows carry `kept_ref` and `kept_commits`, the
+number of commits that were not on GitHub, when the node names them. A
+`kept_ref` other than `refs/panewire/kept/<job sent>/<head>`, or `removed` with
+`kept_commits` above zero and no `kept_ref`, is an `error` row (`guard-error`);
+its `kept_ref` holds what the node sent, redacted and cut. When the answer is
+lost, the row before the request has the job and head the name is made of.
+
+For each `removed` row with `kept_ref`, the repository's owner lane gets one
+`info` event: host, checkout, both jobs, PR, kept name and document. Its id is
+made from the repository, host, checkout and head, so a repeat is the same event,
+and a `kept-notice` row records that it was sent. Every acting whole-repository
+pass sends the removals of the last seven days that have no such row, so a failed
+send is made good by a later pass. With either key off nothing is sent.
+
+To restore such a checkout: `git fetch origin <kept_ref>`, check out
+`FETCH_HEAD` (the row's `head`), then take the patch from the hk attachment the
+row names, check its `sha256` and run `git apply --binary` on it. mergewake
+never deletes a kept name.
 
 `repos[].reap.expendable_changes` (default empty, off) lets a merged PR's
 worktree go although files in it changed. It is for tools that rewrite files in
