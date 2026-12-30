@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -53,6 +54,9 @@ func (s *Service) sendKeptNotices(ctx context.Context, r config.Repo) (errs []er
 }
 
 func (s *Service) sendKeptNotice(ctx context.Context, r config.Repo, id string, v reapReceipt) error {
+	if _, off := s.Notifier.(integrations.Noop); off || s.Notifier == nil {
+		return errors.New("kept-notice를 보낼 notifier가 설정되지 않았습니다")
+	}
 	// A removal is told even when the pass that made it is out of time.
 	reportCtx, cancel := reportContext(ctx)
 	defer cancel()

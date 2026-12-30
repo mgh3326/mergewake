@@ -35,15 +35,15 @@ func TestHubCallDeadlines(t *testing.T) {
 		call func()
 		want time.Duration
 	}{
-		"remove": {func() { _, _ = host.WorktreeRemove(ctx, "/w", "h", "main", nil, true) }, 110 * time.Second},
+		"remove": {func() { _, _ = host.WorktreeRemove(ctx, "/w", "h", "main", nil, true) }, 140 * time.Second},
 		"disposable": {func() {
 			_, _ = host.WorktreeRemoveDisposable(ctx, "/w", "h", "main", nil, nil, nil, false)
-		}, 110 * time.Second},
-		"snapshot": {func() { _, _ = host.WorktreeRemoveSnapshot(ctx, "/w", "h", "main", nil, Snapshot{}) }, 110 * time.Second},
+		}, 140 * time.Second},
+		"snapshot": {func() { _, _ = host.WorktreeRemoveSnapshot(ctx, "/w", "h", "main", nil, Snapshot{}) }, 140 * time.Second},
 		"leftovers": {func() {
 			_, _ = host.WorktreeRemoveLeftovers(ctx, "/w", "h", "main", nil, Leftovers{Task: 1, Pull: 1})
-		}, 110 * time.Second},
-		"untouched": {func() { _, _ = host.WorktreeRemoveUntouched(ctx, "/w", "h", "main", nil, 1) }, 110 * time.Second},
+		}, 140 * time.Second},
+		"untouched": {func() { _, _ = host.WorktreeRemoveUntouched(ctx, "/w", "h", "main", nil, 1) }, 140 * time.Second},
 		"inspect":   {func() { _, _ = host.Inspect(ctx, "/w") }, 45 * time.Second},
 		"list":      {func() { _, _ = host.WorktreeList(ctx, "/w/.git", "") }, 45 * time.Second},
 		"prune":     {func() { _, _ = host.WorktreePrune(ctx, "/w/.git", 1, true) }, 45 * time.Second},

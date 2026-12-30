@@ -1051,6 +1051,57 @@ func TestKeptCommitsNotice(t *testing.T) {
 	}
 }
 
+// With no notifier (Noop or nil) no notice is sent and no kept-notice row is
+// written; a later pass with a notifier sends it once.
+func TestKeptCommitsNoticeNoNotifier(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		notifier integrations.Notifier
+	}{
+		{"noop", integrations.Noop{}},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCommitsFix(t)
+			f.gone()
+			f.s.Now = func() time.Time { return now }
+			if err := f.s.appendReapReceipt(reapReceipt{
+				Time: now.Add(-time.Hour), Action: "remove-worktree", Repo: testRepo.Name, Host: "node",
+				Worktree: "/work/gone", Head: "beef", Result: "removed",
+				KeptRef: "refs/panewire/kept/job/beef", Source: workerSource,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			keptRows := func() int {
+				n := 0
+				for _, row := range reapLogRows(t, f.s, testRepo.Name) {
+					if row["action"] == keptNoticeAction {
+						n++
+					}
+				}
+				return n
+			}
+			f.s.Notifier = tc.notifier
+			if err := f.s.Reap(context.Background(), testRepo, 0, Options{}); err == nil || !strings.Contains(err.Error(), "notifier") {
+				t.Fatalf("error %v, want no-notifier error", err)
+			}
+			if n := keptRows(); n != 0 {
+				t.Fatalf("%d kept-notice rows without a notifier", n)
+			}
+			f.s.Notifier = f.told
+			f.pass(t)
+			if sent := notices(f.told); len(sent) != 1 || keptRows() != 1 {
+				t.Fatalf("notifier pass: events %v rows %d", sent, keptRows())
+			}
+			f.pass(t)
+			if sent := notices(f.told); len(sent) != 1 || keptRows() != 1 {
+				t.Fatalf("repeat pass: events %v rows %d", sent, keptRows())
+			}
+		})
+	}
+}
+
 // A send that failed is made good by the next pass, as the same event.
 func TestKeptCommitsNoticeRetried(t *testing.T) {
 	f := keptMerged(t, "merged")
