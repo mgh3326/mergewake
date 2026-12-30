@@ -232,7 +232,8 @@ fetch failure never aborts the pass.
 An acting hub pass with `reap.handover_checkouts` enabled may remove a dirty
 or unpushed worker checkout after a healthy, unreverted merge. A hand-over ref
 or the merged PR must identify a snapshot whose sole parent is HEAD. A fresh
-terminal hk job must match the host, directory and PR task. Missing evidence
+terminal hk job must match the host, the repository and branch of its recorded
+worktree (hk records no directory) and the PR task. Missing evidence
 keeps the original refusal, and active jobs, task mismatches and read failures
 give `snapshot-job-active:<state>`, `snapshot-task-mismatch` and `snapshot-unread`.
 Reap checks for an open PR and panes again, inspects the checkout and records
@@ -240,6 +241,15 @@ the commit and ref before asking the node to prove tracked equality and save
 untracked files. Ignored files still keep the checkout unless regenerable.
 Only a mismatch permits another snapshot, newest first, up to three attempts.
 The receipt records the node's refusal or its confirmed removal and saved files.
+
+With `reap.leftover_edits` enabled, an acting hub pass may also remove a merged
+PR's checkout that still has uncommitted edits, after the ordinary removal
+answered `dirty` and after the snapshot step, when that one is on and could not
+stand for the edits. The PR's task must be known and its jobs ended, and open
+PRs, panes and the checkout are read again. Reap records the PR, task and head,
+then asks once; the node saves every edit on hk as one patch, proves that it
+restores and removes the checkout. Only an answer that names the saved document
+counts as a removal.
 
 With `reap.archive` enabled, an eligible job dir is archived after reap has
 seen no live pane and a terminal job record for at least `min_age`, and

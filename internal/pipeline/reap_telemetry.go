@@ -421,7 +421,7 @@ func (o timedHubOps) WorktreeListWithoutStatus(ctx context.Context, common, curs
 // still seen by the caller through the context's cause.
 func (o timedHubOps) WorktreeRemove(ctx context.Context, cwd, head, base string, regenerable []string, detached bool) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
-	mutationCtx, cancel := reap.MutationContext(ctx)
+	mutationCtx, cancel := reap.RemovalContext(ctx)
 	defer cancel()
 	v, e := o.Ops.(interface {
 		WorktreeRemove(context.Context, string, string, string, []string, bool) (reap.WorktreeRemoveResult, error)
@@ -431,7 +431,7 @@ func (o timedHubOps) WorktreeRemove(ctx context.Context, cwd, head, base string,
 }
 func (o timedHubOps) WorktreeRemoveDisposable(ctx context.Context, cwd, head, base string, regenerable, disposable, expendable []string, detached bool) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
-	mutationCtx, cancel := reap.MutationContext(ctx)
+	mutationCtx, cancel := reap.RemovalContext(ctx)
 	defer cancel()
 	v, e := o.Ops.(interface {
 		WorktreeRemoveDisposable(context.Context, string, string, string, []string, []string, []string, bool) (reap.WorktreeRemoveResult, error)
@@ -454,7 +454,7 @@ func (o timedHubOps) SnapshotPanes(ctx context.Context) ([]reap.Pane, error) {
 
 func (o timedHubOps) WorktreeRemoveSnapshot(ctx context.Context, cwd, head, base string, regenerable []string, snapshot reap.Snapshot) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
-	mutationCtx, cancel := reap.MutationContext(ctx)
+	mutationCtx, cancel := reap.RemovalContext(ctx)
 	defer cancel()
 	remover, ok := o.Ops.(reap.SnapshotRemover)
 	if !ok {
@@ -465,10 +465,23 @@ func (o timedHubOps) WorktreeRemoveSnapshot(ctx context.Context, cwd, head, base
 	return v, e
 }
 
+func (o timedHubOps) WorktreeRemoveLeftovers(ctx context.Context, cwd, head, base string, regenerable []string, leftovers reap.Leftovers) (reap.WorktreeRemoveResult, error) {
+	st := time.Now()
+	mutationCtx, cancel := reap.RemovalContext(ctx)
+	defer cancel()
+	remover, ok := o.Ops.(reap.LeftoversRemover)
+	if !ok {
+		return reap.WorktreeRemoveResult{}, fmt.Errorf("leftovers removal unavailable")
+	}
+	v, e := remover.WorktreeRemoveLeftovers(mutationCtx, cwd, head, base, regenerable, leftovers)
+	o.measure("worktree-remove", st)
+	return v, e
+}
+
 // WorktreeRemoveUntouched runs on a mutation context, as WorktreeRemove does.
 func (o timedHubOps) WorktreeRemoveUntouched(ctx context.Context, cwd, head, base string, regenerable []string, untouchedS int64) (reap.WorktreeRemoveResult, error) {
 	st := time.Now()
-	mutationCtx, cancel := reap.MutationContext(ctx)
+	mutationCtx, cancel := reap.RemovalContext(ctx)
 	defer cancel()
 	v, e := o.Ops.(untouchedRemover).WorktreeRemoveUntouched(mutationCtx, cwd, head, base, regenerable, untouchedS)
 	o.measure("worktree-remove", st)

@@ -57,6 +57,11 @@ type reapReceipt struct {
 	SavedDocument string           `json:"saved_document,omitempty"`
 	UnsavedReason string           `json:"unsaved_reason,omitempty"`
 
+	// LeftoversDocument and Patch are where a removed checkout's uncommitted
+	// edits, new files included, were saved (reap_leftovers.go).
+	LeftoversDocument string      `json:"leftovers_document,omitempty"`
+	Patch             *reap.Patch `json:"patch,omitempty"`
+
 	// beforeRemoval marks the row that records a commit ahead of its checkout's
 	// removal. It is always appended, and the row after the removal is the one
 	// the pass counts. Never persisted.

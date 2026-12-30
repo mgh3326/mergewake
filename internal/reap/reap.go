@@ -35,10 +35,17 @@ type mutationParent struct {
 
 const mutationTimeout = time.Minute
 
+// RemovalTimeout bounds one worktree.remove through the hub, in the hub client
+// and in the mutation context. The hub waits up to 90 s for the node's answer,
+// longer than for other commands, and its caller has to wait longer than it
+// does (panewire docs/node-commands.md).
+const RemovalTimeout = 110 * time.Second
+
 // WithMutationParent gives guarded mutations a bounded context independent of
 // the repository budget, while retaining daemon shutdown cancellation.
 func WithMutationParent(ctx, parent context.Context, timeout ...time.Duration) context.Context {
-	limit := mutationTimeout
+	// Zero leaves each mutation its own default.
+	var limit time.Duration
 	if len(timeout) > 0 && timeout[0] > 0 {
 		limit = timeout[0]
 	}
@@ -46,10 +53,23 @@ func WithMutationParent(ctx, parent context.Context, timeout ...time.Duration) c
 }
 
 func mutationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return boundedMutation(ctx, mutationTimeout)
+}
+
+func boundedMutation(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
 	if parent, ok := ctx.Value(mutationParentContextKey{}).(mutationParent); ok && parent.ctx != nil {
-		return context.WithTimeout(parent.ctx, parent.timeout)
+		if parent.timeout > 0 {
+			limit = parent.timeout
+		}
+		return context.WithTimeout(parent.ctx, limit)
 	}
 	return ctx, func() {}
+}
+
+// RemovalContext is MutationContext for a worktree.remove through the hub,
+// bounded by RemovalTimeout.
+func RemovalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return boundedMutation(ctx, RemovalTimeout)
 }
 
 // MutationContext returns a bounded context for one guarded mutation. Its
@@ -141,6 +161,10 @@ type WorktreeRemoveResult struct {
 	SavedDocument string
 	Reason        string
 	Outcome       string
+	// LeftoversDocument and Patch are where a `leftovers` removal saved the
+	// edits.
+	LeftoversDocument string
+	Patch             *Patch
 	// Files are the paths a refusal names, and FilesTotal how many there are
 	// when the node counts them (a dirty answer to `expendable`).
 	Files      []string

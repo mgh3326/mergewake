@@ -130,12 +130,15 @@ func HubCredential(path string) (client, token string, err error) {
 	return client, token, nil
 }
 
-func (h *Hub) client() *http.Client {
+// callTimeout bounds every hub call but worktree.remove (RemovalTimeout).
+const callTimeout = 45 * time.Second
+
+func (h *Hub) client(timeout time.Duration) *http.Client {
 	if h.HTTP != nil {
 		return h.HTTP
 	}
 	// No redirects: the bearer must never follow a Location to another origin.
-	return &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // ErrHubAuth matches a hub 401 or 403: the credential is unknown, or its
@@ -204,6 +207,11 @@ func UnsupportedArg(err error) bool {
 func (e *hubError) Is(target error) bool { return target == ErrHubAuth && e.auth() }
 
 func (h *Hub) do(ctx context.Context, method, path string, body any, out any) error {
+	return h.doWithin(ctx, callTimeout, method, path, body, out)
+}
+
+// doWithin is do with the client's limit for this one call.
+func (h *Hub) doWithin(ctx context.Context, timeout time.Duration, method, path string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -227,7 +235,7 @@ func (h *Hub) do(ctx context.Context, method, path string, body any, out any) er
 		req.Header.Set("CF-Access-Client-Id", h.CFID)
 		req.Header.Set("CF-Access-Client-Secret", h.CFSecret)
 	}
-	res, err := h.client().Do(req)
+	res, err := h.client(timeout).Do(req)
 	if err != nil {
 		return err
 	}
@@ -424,7 +432,11 @@ func (h *Hub) Command(ctx context.Context, machine, op string, args any, out any
 		Detail string          `json:"detail"`
 	}
 	path := "/v1/nodes/" + url.PathEscape(machine) + "/command"
-	if err := h.do(ctx, http.MethodPost, path, map[string]any{"op": op, "args": args}, &v); err != nil {
+	timeout := callTimeout
+	if op == "worktree.remove" {
+		timeout = RemovalTimeout
+	}
+	if err := h.doWithin(ctx, timeout, http.MethodPost, path, map[string]any{"op": op, "args": args}, &v); err != nil {
 		return err
 	}
 	if v.Error != "" {
@@ -695,6 +707,34 @@ type SnapshotRemover interface {
 	WorktreeRemoveSnapshot(context.Context, string, string, string, []string, Snapshot) (WorktreeRemoveResult, error)
 }
 
+// Leftovers names the merged work whose uncommitted edits the node saves
+// before it removes the checkout.
+type Leftovers struct {
+	Task int64 `json:"task"`
+	Pull int   `json:"pull"`
+}
+
+// Patch is the saved binary diff of a checkout's edits, new files included.
+type Patch struct {
+	SHA256     string `json:"sha256"`
+	Attachment string `json:"attachment"`
+	Size       int64  `json:"size"`
+}
+
+type LeftoversRemover interface {
+	WorktreeRemoveLeftovers(context.Context, string, string, string, []string, Leftovers) (WorktreeRemoveResult, error)
+}
+
+// WorktreeRemoveLeftovers is for a branch worktree. The node refuses
+// `leftovers` beside detached, snapshot, expendable or disposable, even empty
+// ones, so none is sent, and it is never retried without `leftovers`.
+func (h HubHost) WorktreeRemoveLeftovers(ctx context.Context, cwd, head, base string, regenerable []string, leftovers Leftovers) (WorktreeRemoveResult, error) {
+	if regenerable == nil {
+		regenerable = []string{}
+	}
+	return h.removeCommand(ctx, map[string]any{"cwd": cwd, "expect_head": head, "base": base, "regenerable": regenerable, "leftovers": leftovers})
+}
+
 // WorktreeRemoveSnapshot never relaxes the content check or retries without it.
 func (h HubHost) WorktreeRemoveSnapshot(ctx context.Context, cwd, head, base string, regenerable []string, snapshot Snapshot) (WorktreeRemoveResult, error) {
 	if regenerable == nil {
@@ -710,6 +750,8 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 		SavedTotal    int         `json:"saved_total"`
 		SavedDocument string      `json:"saved_document"`
 		Reason        string      `json:"reason"`
+		LeftoversDoc  string      `json:"leftovers_document"`
+		Patch         *Patch      `json:"patch"`
 		Outcome       string      `json:"outcome"`
 		Files         []string    `json:"files"`
 		FilesTotal    int         `json:"files_total"`
@@ -728,6 +770,7 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	}
 	return WorktreeRemoveResult{Snapshot: v.Snapshot, Saved: v.Saved,
 		SavedTotal: v.SavedTotal, SavedDocument: v.SavedDocument, Reason: v.Reason,
+		LeftoversDocument: v.LeftoversDoc, Patch: v.Patch,
 		Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
 		Changed: v.Changed, ChangedTotal: v.ChangedTotal, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }
