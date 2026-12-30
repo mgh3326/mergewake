@@ -155,6 +155,7 @@ type Worktree struct {
 
 // WorktreeRemoveResult is the node's worktree.remove verdict.
 type WorktreeRemoveResult struct {
+	Job           string
 	Snapshot      string
 	Saved         []SavedFile
 	SavedTotal    int

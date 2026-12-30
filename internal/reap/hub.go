@@ -750,6 +750,7 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 		SavedTotal    int         `json:"saved_total"`
 		SavedDocument string      `json:"saved_document"`
 		Reason        string      `json:"reason"`
+		Job           string      `json:"job"`
 		LeftoversDoc  string      `json:"leftovers_document"`
 		Patch         *Patch      `json:"patch"`
 		Outcome       string      `json:"outcome"`
@@ -770,7 +771,7 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	}
 	return WorktreeRemoveResult{Snapshot: v.Snapshot, Saved: v.Saved,
 		SavedTotal: v.SavedTotal, SavedDocument: v.SavedDocument, Reason: v.Reason,
-		LeftoversDocument: v.LeftoversDoc, Patch: v.Patch,
+		Job: v.Job, LeftoversDocument: v.LeftoversDoc, Patch: v.Patch,
 		Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
 		Changed: v.Changed, ChangedTotal: v.ChangedTotal, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }

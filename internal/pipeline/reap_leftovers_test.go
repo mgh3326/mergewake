@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mgh3326/handoffkeep/client"
 	"github.com/mgh3326/mergewake/internal/github"
+	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/reap"
 )
 
@@ -561,9 +563,10 @@ func TestLeftoverKeptDocument(t *testing.T) {
 	s, h, _ := leftoverFixture(t)
 	leftoverNode(h, nodeAnswer{"leftovers-unsaved", map[string]any{"reason": "too_large", "files": []string{"big.bin"}, "files_total": 1}})
 	sink := &keptSink{jobSink: s.Sink.(*jobSink)}
+	sink.jobs["3074"] = "finishing-job"
 	s.Sink = sink
 	reapOnce(t, s, testRepo)
-	if len(sink.docs) != 1 || !strings.Contains(sink.docs[0], "| leftovers-unsaved | 1 |") {
+	if len(sink.docs) != 1 || !strings.Contains(sink.docs[0], "finishing-job") || !strings.Contains(sink.docs[0], "| leftovers-unsaved | 1 |") {
 		t.Fatal(sink.docs)
 	}
 	want := fmt.Sprintf("| %s | wk/job | #40 | leftovers-unsaved:too_large |", workerCwd)
@@ -666,6 +669,9 @@ func TestLeftoverSnapshotAnswerBeforeLiveness(t *testing.T) {
 			if len(leftoverRequests(h)) != 0 || len(rows) < 2 || rows[1]["snapshot"] != "snap1" || rows[1]["snapshot_ref"] == nil || rows[1]["unsaved_reason"] != "too_large" || rows[1]["reason"] != "untracked-unsaved" {
 				t.Fatalf("err %v rows %v", err, rows)
 			}
+			if cut && len(rows) != 2 {
+				t.Fatal(rows)
+			}
 			if !cut && rows[len(rows)-1]["reason"] != "job-active:working" {
 				t.Fatal(rows)
 			}
@@ -694,6 +700,259 @@ func TestLeftoverPatchProof(t *testing.T) {
 			rows := workerLogRows(t, s)
 			if (err != nil) != (tc.result == "error") || len(rows) != 2 || rows[1]["result"] != tc.result || rows[1]["leftovers_document"] != "doc" || rows[1]["task"] != "3074" || rows[1]["head"] != headSHA {
 				t.Fatalf("%v %v", err, rows)
+			}
+		})
+	}
+}
+
+type takenOverGH struct {
+	*workerGH
+	pull               github.Pull
+	pullErr, revertErr error
+	reads              int
+}
+
+func (g *takenOverGH) Pull(ctx context.Context, repo string, n int) (github.Pull, error) {
+	if n != 72 {
+		return g.workerGH.Pull(ctx, repo, n)
+	}
+	g.reads++
+	if !github.IsFresh(ctx) || repo != testRepo.Name {
+		return github.Pull{}, errors.New("cached or foreign pull")
+	}
+	return g.pull, g.pullErr
+}
+func (g *takenOverGH) WatchRevert(ctx context.Context, repo string, n int, sha string) (*github.Pull, error) {
+	if n != 72 || sha != "merge72" {
+		return nil, errors.New("wrong recovery lookup")
+	}
+	return g.recovery, g.revertErr
+}
+
+func takeoverRecord(t *testing.T, task int, reason string) integrations.JobRecord {
+	t.Helper()
+	var job integrations.JobRecord
+	body := fmt.Sprintf(`{"job_id":"job","state":"completed","host":"node-a","task_id":%d,"end_reason":%q,"worktree":{"origin":"https://github.com/example/project.git","branch":"wk/job","head":%q}}`, task, reason, headSHA)
+	if err := json.Unmarshal([]byte(body), &job); err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
+func TestTakenOver(t *testing.T) {
+	for _, name := range []string{
+		"same task", "closed", "other host", "handover", "superseded", "two successors",
+		"missing", "foreign", "branch", "active", "same job", "foreign PR", "open", "wrong base",
+		"no link", "cycle", "limit", "reverted", "finisher active", "record error",
+		"task error", "pull error", "revert error", "budget", "open since", "pane", "moved", "record failed", "old node", "off", "ordinary refusal",
+	} {
+		t.Run(name, func(t *testing.T) {
+			useInProcessHub(t)
+			s, h, gh := workerFixture(t)
+			s.Config.Reap.LeftoverEdits = true
+			g := &takenOverGH{workerGH: gh, pull: workerPR(72, true, "merge72")}
+			g.pull.Head.Ref = "wk/finish"
+			s.GH = g
+			jobs := s.Sink.(*jobSink)
+			job := takeoverRecord(t, 3074, "")
+			jobs.tasks = map[string]client.Task{"3074": {Refs: client.TaskRefs{PR: "https://github.com/example/project/pull/72", JobID: "finish"}}}
+			jobs.recs["finish"] = takeoverRecord(t, 3074, "")
+			answer := savedLeftovers()
+			want := "dirty"
+			var pr float64
+			switch name {
+			case "same task":
+				want = "removed"
+			case "closed":
+				g.closed = []github.Pull{workerPR(40, false, "")}
+				pr = 40
+				want = "removed"
+			case "other host":
+				s.Config.Reap.WorkerUnboundAfter = ""
+				s.Now = func() time.Time { return unboundNow }
+				h.evidence = map[string]map[string]any{workerCwd: idleEvidence(100 * time.Hour)}
+				job.Host = "node-b"
+				want = "removed"
+			case "handover", "superseded", "two successors":
+				job = takeoverRecord(t, 1, "quota handed_over_to=next more")
+				if name == "superseded" {
+					job.EndReason = "superseded_by=next"
+				}
+				jobs.recs["next"] = takeoverRecord(t, 3074, "")
+				if name == "two successors" {
+					jobs.recs["next"] = takeoverRecord(t, 2, "superseded_by=last")
+					jobs.recs["last"] = takeoverRecord(t, 3074, "")
+				}
+				want = "removed"
+			case "foreign":
+				job.Worktree.Origin = "https://github.com/example/other.git"
+			case "same job", "foreign PR":
+				task := jobs.tasks["3074"]
+				if name == "same job" {
+					task.Refs.JobID = "job"
+				} else {
+					task.Refs.PR = "https://github.com/example/other/pull/72"
+				}
+				jobs.tasks["3074"] = task
+			case "open":
+				g.pull = workerPR(72, false, "")
+			case "wrong base":
+				g.pull.Base.Ref = "release"
+			case "no link", "cycle", "limit":
+				job = takeoverRecord(t, 1, "prefixhanded_over_to=next")
+				jobs.recs["next"] = takeoverRecord(t, 3074, "")
+				if name == "cycle" {
+					job.EndReason = "superseded_by=job"
+				}
+				if name == "limit" {
+					job.EndReason = "superseded_by=j1"
+					for i := 1; i <= 4; i++ {
+						jobs.recs[fmt.Sprint("j", i)] = takeoverRecord(t, i+1, fmt.Sprint("superseded_by=j", i+1))
+					}
+					jobs.recs["j5"] = jobs.recs["next"]
+				}
+			case "reverted":
+				g.recovery = &github.Pull{Merged: true}
+			case "finisher active":
+				live := jobs.recs["finish"]
+				live.State = "working"
+				jobs.recs["finish"] = live
+				want = "job-active:working"
+			case "record error",
+				"task error", "pull error", "revert error":
+				want = "taken-over-unread"
+				e := errors.New("unavailable")
+				switch name {
+				case "record error":
+					s.Sink = jobReadErrs{jobSink: jobs, errs: map[string]error{"finish": e}}
+				case "task error":
+					jobs.taskEr = map[string]error{"3074": e}
+				case "pull error":
+					g.pullErr = e
+				case "revert error":
+					g.revertErr = e
+				}
+			case "budget":
+				g.pullErr = ErrReapRepoBudget
+			case "open since":
+				want = "open-pr"
+			case "pane":
+				want = "pane-in-use"
+			case "moved":
+				want = "worktree-changed"
+			case "record failed":
+				want = "leftovers-record-failed"
+			case "old node":
+				answer = nodeAnswer{"invalid_args", nil}
+			case "off":
+				s.Config.Reap.LeftoverEdits = false
+			case "ordinary refusal":
+				want = "locked"
+			}
+			jobs.recs["job"] = job
+			leftoverNode(h, answer)
+			ordinary := h.onRemove
+			h.onRemove = func(args map[string]any) {
+				ordinary(args)
+				if args["leftovers"] != nil {
+					return
+				}
+				switch name {
+				case "branch":
+					job.Worktree.Branch = new("wk/other")
+					jobs.recs["job"] = job
+				case "active":
+					job.State = "working"
+					jobs.recs["job"] = job
+					want = "job-active:working"
+				case "missing":
+					delete(jobs.recs, "job")
+				case "open since":
+					g.open = []github.Pull{workerPR(41, false, "")}
+				case "pane":
+					h.agents["panes"] = []any{map[string]any{"pane_id": "w3:p1", "cwd": workerCwd}}
+				case "moved":
+					h.wtHead = "other"
+				case "record failed":
+					if err := os.MkdirAll(s.reapLog(testRepo.Name), 0700); err != nil {
+						t.Error(err)
+					}
+				case "ordinary refusal":
+					h.removeOutcome = "locked"
+				}
+			}
+			err := s.Reap(context.Background(), testRepo, 0, Options{})
+			requests := leftoverRequests(h)
+			if name == "record failed" {
+				if err == nil || len(requests) != 0 {
+					t.Fatalf("%v %v", err, requests)
+				}
+				return
+			}
+			rows := workerLogRows(t, s)
+			if name == "budget" {
+				if len(rows) != 0 || len(requests) != 0 || g.reads == 0 {
+					t.Fatal(rows, requests)
+				}
+				return
+			}
+			if want != "removed" && name != "old node" {
+				keptFor(t, h, rows, want, 1)
+				return
+			}
+			if err != nil || len(requests) != 1 {
+				t.Fatal(err, requests, rows)
+			}
+			if !slices.Equal(slices.Sorted(maps.Keys(requests[0])), []string{"base", "cwd", "expect_head", "leftovers", "regenerable"}) {
+				t.Fatal(requests)
+			}
+			for key, v := range requests[0] {
+				if key == "leftovers" {
+					if !reflect.DeepEqual(v, map[string]any{"task": float64(3074), "pull": float64(72)}) {
+						t.Fatal(requests)
+					}
+				} else if !reflect.DeepEqual(v, h.ops("worktree.remove")[0][key]) {
+					t.Fatal(requests)
+				}
+			}
+			if name == "old node" {
+				if rows[len(rows)-1]["reason"] != "dirty" {
+					t.Fatal(rows)
+				}
+				return
+			}
+			if len(rows) != 2 || rows[1]["result"] != "removed" || rows[1]["leftovers_document"] == nil {
+				t.Fatal(rows)
+			}
+			for _, row := range rows {
+				if row["pr"] != pr || row["job"] != "job" || row["taken_over_by"] != "finish" || row["taken_over_pull"] != float64(72) || row["task"] != "3074" || row["head"] != headSHA {
+					t.Fatal(row)
+				}
+			}
+		})
+	}
+	if workerDueAgeOf("taken-over-unread") != time.Hour {
+		t.Fatal("retry age")
+	}
+}
+
+func TestLeftoverJobAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		node, job string
+		by        any
+	}{
+		{"first", "first", "job"}, {"job", "job", nil}, {"../other", "job", nil}, {"", "job", nil},
+	} {
+		t.Run(tc.node, func(t *testing.T) {
+			useInProcessHub(t)
+			s, h, _ := leftoverFixture(t)
+			s.Sink.(*jobSink).jobs["3074"] = "job"
+			a := savedLeftovers()
+			a.extra["job"] = tc.node
+			leftoverNode(h, a)
+			rows := reapOnce(t, s, testRepo)
+			if len(rows) != 2 || rows[1]["job"] != tc.job || rows[1]["taken_over_by"] != tc.by {
+				t.Fatal(rows)
 			}
 		})
 	}
