@@ -1134,9 +1134,12 @@ func (g *handoverBudgetGH) HandoverRefs(ctx context.Context, repo string) ([]git
 }
 
 func (g *handoverBudgetGH) PullCommits(ctx context.Context, _ string, n int) ([]github.Commit, error) {
-	if n == 41 {
+	if n == 41 && g.delay < time.Second {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if n == 41 {
+		return []github.Commit{g.commits["node-snap"]}, nil
 	}
 	return []github.Commit{g.commits["second-snap"]}, nil
 }
@@ -1151,7 +1154,7 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				gh := &handoverBudgetGH{handoverGH: &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}}
 				gh.delay = 100 * time.Millisecond
 				if mode == "inventory" {
-					gh.delay = 2500 * time.Millisecond
+					gh.delay = 3200 * time.Millisecond
 				}
 				f.s.GH = gh
 				if mode == "unpushed" {
@@ -1173,10 +1176,24 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				gh.refs = nil
 				f.hub.removeOutcome = "dirty"
 				f.hub.onRemove = func(args map[string]any) {
-					if args["snapshot"] != nil {
+					if args["snapshot"] == nil {
+						f.hub.removeOutcome = "dirty"
+					} else {
 						f.hub.removeOutcome = "removed"
-						f.hub.removeExtra = map[string]any{"snapshot": "second-snap"}
+						f.hub.removeExtra = map[string]any{"snapshot": args["snapshot"].(map[string]any)["commit"]}
 					}
+				}
+				if mode == "inventory" {
+					for pass := 1; pass <= 2; pass++ {
+						hosts := f.scan(t)
+						ctx := budgetCtx(t, 4*time.Second)
+						gh.stage, _ = ctx.Deadline()
+						rows, errs := f.run(ctx, hosts, false)
+						if len(errs) != 0 || len(rows) != 4 || rows[1].Host != "node" || rows[1].Result != "removed" || rows[3].Host != "second" || rows[3].Result != "removed" || gh.lists != pass || !gh.deadline.Equal(gh.stage) {
+							t.Fatalf("pass %d lists %d rows %v errors %v", pass, gh.lists, rows, errs)
+						}
+					}
+					return
 				}
 				hosts := f.scan(t)
 				ctx := budgetCtx(t, 4*time.Second)

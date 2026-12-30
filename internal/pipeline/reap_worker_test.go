@@ -1128,3 +1128,77 @@ func TestReapHandoverRetryRefreshesJob(t *testing.T) {
 		})
 	}
 }
+
+type restartAtRevert struct {
+	*unpushedHandover
+	restart func()
+}
+
+func (g *restartAtRevert) WatchRevert(context.Context, string, int, string) (*github.Pull, error) {
+	g.restart()
+	return nil, nil
+}
+
+func TestReapHandoverFirstRequestRefreshesJob(t *testing.T) {
+	s, h, g := handoverFix(t)
+	g.closed[0].Head.SHA = "other"
+	s.GH = &restartAtRevert{&unpushedHandover{g}, func() {
+		jobs := s.Sink.(*jobSink).recs
+		job := jobs["first"]
+		job.State = "running"
+		jobs["first"] = job
+	}}
+	rows := reapOnce(t, s, testRepo)
+	if calls := h.ops("worktree.remove"); len(calls) != 0 || len(rows) != 1 || rows[0]["reason"] != "snapshot-job-active:running" {
+		t.Fatalf("requests %v rows %v", calls, rows)
+	}
+}
+
+func TestReapHandoverHeadReadOnce(t *testing.T) {
+	s, h, g := handoverFix(t)
+	pr := &g.closed[0]
+	msg := pr.Body
+	pr.Body = ""
+	pr.Head.SHA = "snap1"
+	v := g.commits["snap1"]
+	v.Commit.Message += "\n\n" + msg
+	g.commits["snap1"] = v
+	g.pull = []github.Commit{v}
+	s.GH = &unpushedHandover{g}
+	rows := reapOnce(t, s, testRepo)
+	if g.reads != 1 || len(h.ops("worktree.remove")) != 1 || len(rows) != 2 || rows[1]["result"] != "removed" {
+		t.Fatalf("commit reads %d rows %v", g.reads, rows)
+	}
+}
+
+func TestReapHandoverMixedHistory(t *testing.T) {
+	s, h, g := handoverFix(t)
+	g.add("first", "snap2", 2)
+	g.add("first", "snap3", 3)
+	g.add("first", "snap4", 4)
+	// The third snapshot exists on both routes. Prefer its retained ref.
+	g.refs = []github.Ref{g.refs[0], g.refs[2]}
+	for _, sha := range []string{"snap2", "snap3", "snap4"} {
+		g.pull = append(g.pull, g.commits[sha])
+	}
+	h.onRemove = func(a map[string]any) {
+		if a["snapshot"] != nil {
+			h.removeOutcome = "snapshot-mismatch"
+		}
+	}
+	rows := reapOnce(t, s, testRepo)
+	calls := h.ops("worktree.remove")
+	if len(calls) != 4 {
+		t.Fatalf("calls %v rows %v", calls, rows)
+	}
+	for i, sha := range []string{"snap4", "snap3", "snap2"} {
+		ref := "refs/pull/40/head"
+		if sha == "snap3" {
+			ref = g.refs[1].Ref
+		}
+		v := calls[i+1]["snapshot"].(map[string]any)
+		if v["commit"] != sha || v["ref"] != ref {
+			t.Fatalf("calls %v", calls)
+		}
+	}
+}

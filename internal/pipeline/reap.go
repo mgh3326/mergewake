@@ -142,24 +142,26 @@ func worktreeRemoveVerdict(v reap.WorktreeRemoveResult) (result, reason string) 
 	}
 }
 
-// reapHeadCommits memoises a head commit for the process: a commit's message
-// never changes, so the trailer lookup (prTrailer) reads it once per head.
-// It is keyed by state dir so two services never share an answer; a read error
-// is not cached.
+// PR trailers and kept snapshots share the immutable commit read. Scope
+// by repository within a state directory. Read failures remain retryable.
 var (
 	reapHeadMu      sync.Mutex
 	reapHeadCommits = map[string]github.Commit{}
 )
 
 func (s *Service) headCommit(ctx context.Context, r config.Repo, p github.Pull) (github.Commit, error) {
-	k := fmt.Sprintf("%s\x00%d\x00%s", s.state(r.Name), p.Number, p.Head.SHA)
+	return s.reapCommit(ctx, r, p.Head.SHA)
+}
+
+func (s *Service) reapCommit(ctx context.Context, r config.Repo, sha string) (github.Commit, error) {
+	k := s.state(r.Name) + "\x00" + sha
 	reapHeadMu.Lock()
 	c, ok := reapHeadCommits[k]
 	reapHeadMu.Unlock()
 	if ok {
 		return c, nil
 	}
-	c, e := s.GH.Commit(ctx, r.Name, p.Head.SHA)
+	c, e := s.GH.Commit(ctx, r.Name, sha)
 	if e != nil {
 		return c, e
 	}
