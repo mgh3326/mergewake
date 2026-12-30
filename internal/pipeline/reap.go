@@ -27,6 +27,9 @@ import (
 // written in acting and shadow modes; a "would-*" row still names the worktree
 // so a later pass can find it. Dry-run prints rows without writing the file.
 type reapReceipt struct {
+	TakenOverBy   string `json:"taken_over_by,omitempty"`
+	TakenOverPull int    `json:"taken_over_pull,omitempty"`
+
 	Time     time.Time `json:"time"`
 	Action   string    `json:"action"` // close-pane, remove-worktree, delete-branch, archive-job, reviewer-cleanup, reviewer-reap, legacy-sweep
 	Repo     string    `json:"repo"`

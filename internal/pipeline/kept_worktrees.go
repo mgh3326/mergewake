@@ -145,15 +145,26 @@ func keptWorktreesDocument(repo string, seen workerSeen, listed int, now time.Ti
 		paths := slices.SortedFunc(maps.Keys(h.Entries), func(a, c string) int {
 			return cmp.Or(h.Entries[a].FirstSeen.Compare(h.Entries[c].FirstSeen), cmp.Compare(a, c))
 		})
-		b.WriteString("\n| 경로 | 브랜치 | PR | 사유 | 처음 확인 | 마지막 확인 | 경과 일수 |\n|---|---|---|---|---|---|---|\n")
+		heading, rule := "", ""
+		for _, e := range h.Entries {
+			if e.TakenOverBy != "" {
+				heading, rule = " taken_over_by |", "---|"
+				break
+			}
+		}
+		b.WriteString("\n| 경로 | 브랜치 | PR | 사유 | 처음 확인 | 마지막 확인 | 경과 일수 |" + heading + "\n|---|---|---|---|---|---|---|" + rule + "\n")
 		for _, path := range paths {
 			e := h.Entries[path]
 			pr := "-"
 			if e.PR != 0 {
 				pr = "#" + strconv.Itoa(e.PR)
 			}
-			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %d |\n", cell(path), cell(e.Branch), pr, cell(e.Reason),
-				stamp(e.FirstSeen), stamp(e.LastSeen), int(now.Sub(e.FirstSeen)/(24*time.Hour)))
+			extra := ""
+			if heading != "" {
+				extra = " " + cell(e.TakenOverBy) + " |"
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %d |%s\n", cell(path), cell(e.Branch), pr, cell(e.Reason),
+				stamp(e.FirstSeen), stamp(e.LastSeen), int(now.Sub(e.FirstSeen)/(24*time.Hour)), extra)
 		}
 	}
 	return b.Bytes()

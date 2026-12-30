@@ -770,6 +770,7 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 		if reason != "" {
 			return keep(reason)
 		}
+		c.askLeftovers = w.leftoversEnabled(hs)
 	}
 	reason, cut := w.openSince(ctx, c.branch, errs)
 	if cut {
@@ -802,6 +803,9 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 		return keep(reason)
 	}
 	out := w.remove(ctx, hs, c, &rec, errs)
+	if out != nil && out.Reason == "dirty" && c.askLeftovers {
+		return w.removeLeftovers(ctx, hs, c, p, out, bound, errs)
+	}
 	// A refusal keeps the guard's own reason.
 	if out != nil && (out.Result == "removed" || out.Result == "would-remove") {
 		out.Reason = "unbound:" + unbound

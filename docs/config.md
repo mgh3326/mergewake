@@ -88,7 +88,7 @@ Session hosts where agent panes may run, used only by `reap`.
 | `enabled` | `false` | Gates the `reap` command and daemon role. |
 | `act` | `false` | Reap's own acting opt-in, separate from `daemon.act`. Without it every mode — including `--apply` — stays observational. Requires `enabled`. |
 | `handover_checkouts` | `false` | Allow the panewire hub to remove a merged worker checkout against a verified hand-over snapshot. See Worker worktrees. |
-| `leftover_edits` | `false` | Allow the panewire hub to remove a merged PR's worker checkout that has uncommitted edits, once the node has saved them on hk and proved that they restore. See Worker worktrees. |
+| `leftover_edits` | `false` | Allow the panewire hub to remove a merged or taken-over worker checkout that has uncommitted edits, once the node has saved them on hk and proved that they restore. See Worker worktrees. |
 | `worktree_after` | `0` | Optional extra delay before a merged PR's worktree may be removed, added to the watch verdict below. `0`, the default, means the verdict alone decides: the worktree goes as soon as main's CI after the merge is green, never at the merge. A positive value keeps the worktree that long after the merge even once the verdict is healthy. |
 | `worker_unbound_after` | `72h` | How long a `wk/` worktree with no live owning job must be untouched before it may be removed (see Worker worktrees). Takes whole days too (`3d`). `0` or `off` turns the rule off; a negative value is refused at load. |
 | `repo_budget` | `3m` | Time limit for one repository's daemon reap pass. At expiry, deadline-aware reads and commands are canceled and Reap stops at the next safe boundary. A guarded worktree removal through the panewire hub already in flight uses its own 110-second bound (the hub client waits as long), and any other guarded removal or a branch deletion 1 minute, independent of the repository budget, while daemon shutdown still cancels it. The daemon logs the remaining stage or in-flight operation and continues with the next repository. Within one daemon reap pass each host is scanned once, and the later repositories reuse that scan; a host whose scan failed stays failed for the pass, and every removal still re-reads the host's panes first. Remaining work is retried from discovery on the next pass; receipts suppress already completed work. The worker-worktree stage runs on two thirds of the budget the pass has left, so the reviewer sweep and what follows keep the rest; it handles one host at a time, each on its own share of the time the stage has left (half divided equally, half by each host's due candidates; see Worker worktrees), so a host it cuts takes up what it left on the next pass and a slow listing or read never takes another host's time; a host that loses its turn to a slow removal goes first next pass (see Worker worktrees). Three minutes gives each repository about 11% of the observed 27.5 minute median whole pass, preventing one repository from consuming most of the serial pass. |
@@ -579,6 +579,22 @@ reverted does not count. The PR must name a task, no job bound to the PR or the
 branch may be live, and open PRs, panes and the checkout are read again right
 before the request.
 
+For a branch with no PR or a closed unmerged PR, only an ordinary `dirty`
+answer qualifies. An unbound checkout must first pass its usual evidence checks.
+Reap reads the branch job again. Its hk worktree must match the repository and
+branch, even if the host differs. A missing or invalid job or a mismatch keeps
+`dirty`. A live job keeps the checkout with its usual active reason.
+
+Reap tries that job's `task_id` first. The task's `refs.job_id` must name another
+job and `refs.pr` must link to this repository. Reap reads the PR past the caches
+and requires a merge into the configured base. If no task qualifies, it follows
+a whole word `handed_over_to=<job>` or `superseded_by=<job>` in `end_reason`.
+It visits at most five records including the first, each once. No match or a
+merged recovery revert keeps `dirty`. A live finishing job keeps the checkout.
+A failed read keeps it for one hour. A budget cut ends the evaluation without a
+verdict. Reap checks the checkout branch for open PRs again and repeats the pane,
+identity and receipt checks before asking the node. This path uses no snapshot.
+
 The request carries `cwd`, `expect_head`, `base`, `regenerable` and
 `leftovers` (`task`, `pull`) only: no disposable, expendable or snapshot
 argument. Ignored files outside `reap.regenerable` still block removal. The node
@@ -586,10 +602,20 @@ saves every edit, new files included, as one binary patch on hk, proves that it
 restores and then removes the checkout.
 
 `reap.jsonl` has a row naming the PR, task and head before the request. The
-`removed` row has `task`, `head`, `leftovers_document` (the hk document),
+`pr` field always belongs to the checkout branch (zero if absent).
+`taken_over_pull` names the finishing PR on the other branch. Both the request
+row and its answer name the checkout's `job` and, when different, the task's
+`taken_over_by` job. This also applies to merged checkouts. A valid `job` on
+`removed` or `leftovers-unsaved` replaces the checkout job for that comparison.
+The kept-worktree document shows `taken_over_by`. A refused snapshot's answer
+is recorded before any leftovers lookup.
+
+The `removed` row has `task`, `head`, `leftovers_document` (the hk document),
 `patch` (`sha256`, `attachment`, `size`), `changed` and `changed_total`. A lost
 or unreadable answer, or `removed` without `leftovers_document`, is an `error`
-row. To restore the edits, take the patch from the hk attachment the row names,
+row. When `changed_total` is positive or `changed` lists paths, a missing
+`patch.sha256` or `patch.attachment` gives an error row retaining the document,
+task and head. A clean checkout needs no patch. To restore the edits, take the patch from the hk attachment the row names,
 check its `sha256`, check out the row's `head` and run `git apply --binary` on
 the patch.
 
@@ -600,6 +626,7 @@ the row keeps the reason it had. The step's own reasons are:
 
 | Reason | Meaning |
 | --- | --- |
+| `taken-over-unread` | A job, task, PR or recovery revert check failed. Reap retries after one hour. |
 | `leftovers-task-unknown` | The PR names no task that is a positive integer. |
 | `leftovers-task-unread` | The PR's task could not be read. The checkout is due again after one hour. |
 | `leftovers-record-failed` | A row could not be written before the request, so nothing was asked. |

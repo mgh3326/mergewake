@@ -250,6 +250,7 @@ PRs, panes and the checkout are read again. Reap records the PR, task and head,
 then asks once; the node saves every edit on hk as one patch, proves that it
 restores and removes the checkout. Only an answer that names the saved document
 counts as a removal.
+For a dirty checkout without a merged PR, reap follows up to five hk job records to prove another job finished the task on a merged, unreverted PR and requires patch evidence for any edits before counting the removal.
 
 With `reap.archive` enabled, an eligible job dir is archived after reap has
 seen no live pane and a terminal job record for at least `min_age`, and

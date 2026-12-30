@@ -38,6 +38,8 @@ type workerSeenHost struct {
 // had an open PR from its branch: Reason can name the pane evidence first, so it
 // does not say.
 type workerSeenEntry struct {
+	TakenOverBy string `json:"taken_over_by,omitempty"`
+
 	Branch    string    `json:"branch"`
 	PR        int       `json:"pr,omitempty"`
 	Reason    string    `json:"reason"`
@@ -73,7 +75,7 @@ func workerDueAgeOf(reason string) time.Duration {
 		// A read, or a call of the node, that failed.
 		"ancestry-unread", "branch-head-unread", "verdict-unread", "open-pr-unread", "revert-check-failed", "merge-commit-unknown",
 		"merged-at-unknown", "job-unreadable", "job-binding-error", "status-check-failed", "git-failed",
-		"worktree-inspect-error", "guard-error", "snapshot-unread", "leftovers-task-unread":
+		"worktree-inspect-error", "guard-error", "snapshot-unread", "leftovers-task-unread", "taken-over-unread":
 		return workerRetryAge
 	}
 	return workerDueAge
@@ -215,6 +217,7 @@ func updateWorkerSeenHost(prev workerSeenHost, sight workerSighting, now time.Ti
 			v.OpenPR = sight.open[c.branch]
 		}
 		if judged {
+			v.TakenOverBy = rec.TakenOverBy
 			v.PR, v.Reason, v.JudgedAt = rec.PR, rec.Reason, now
 			if rec.Result == "would-remove" {
 				v.Reason = workerSeenWouldRemove
