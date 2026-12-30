@@ -3,7 +3,9 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,6 +229,26 @@ func TestReapJobBoundLeadKeepsWorktreeCleanup(t *testing.T) {
 	}
 	if row := leadRow(t, s, "close-pane"); row != nil {
 		t.Fatalf("close-pane row written: %v", row)
+	}
+}
+
+// unreadableBindSink fails every task binding read.
+type unreadableBindSink struct{ jobSink }
+
+func (*unreadableBindSink) TaskJob(context.Context, string) (string, string, error) {
+	return "", "", errors.New("hk unavailable")
+}
+
+// The merged-PR stage reports a binding it cannot read.
+func TestReapReportsUnreadableBinding(t *testing.T) {
+	pr := mergedPull
+	pr.Body = "Mergewake-Task: 2497\n"
+	gh := &jobGH{merged: map[string][]github.Pull{"example/project": {pr}}}
+	s := svc(t, gh, &scriptRunner{outs: worktreeOuts("/repo")})
+	s.Sink = &unreadableBindSink{}
+	err := s.Reap(context.Background(), testRepo, 0, Options{})
+	if want := fmt.Sprintf("PR %d job binding: hk unavailable", pr.Number); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("want %q reported, got %v", want, err)
 	}
 }
 
