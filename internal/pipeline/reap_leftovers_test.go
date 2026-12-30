@@ -600,7 +600,7 @@ func TestLeftoverRemovalMutationDeadline(t *testing.T) {
 		t.Fatal(left)
 	}
 	for _, d := range left {
-		if d > reap.RemovalTimeout || d < reap.RemovalTimeout-5*time.Second || reap.RemovalTimeout != 110*time.Second {
+		if d > reap.RemovalTimeout || d < reap.RemovalTimeout-5*time.Second || reap.RemovalTimeout != 140*time.Second {
 			t.Fatal(left)
 		}
 	}

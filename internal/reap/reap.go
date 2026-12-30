@@ -36,10 +36,11 @@ type mutationParent struct {
 const mutationTimeout = time.Minute
 
 // RemovalTimeout bounds one worktree.remove through the hub, in the hub client
-// and in the mutation context. The hub waits up to 90 s for the node's answer,
-// longer than for other commands, and its caller has to wait longer than it
-// does (panewire docs/node-commands.md).
-const RemovalTimeout = 110 * time.Second
+// and in the mutation context. The hub waits up to 125 s for a worktree.remove
+// with leftovers (the node's 90 s command, then the drop's own 30 s) and 95 s
+// without; its caller has to wait longer than it does (panewire
+// docs/node-commands.md).
+const RemovalTimeout = 140 * time.Second
 
 // WithMutationParent gives guarded mutations a bounded context independent of
 // the repository budget, while retaining daemon shutdown cancellation.
