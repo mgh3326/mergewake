@@ -43,27 +43,18 @@ func (w *workerPass) removeLeftovers(ctx context.Context, hs *reapHost, c worker
 	if prior == nil || prior.Result != "skipped" || !leftoversAfter(prior.Reason) {
 		return prior
 	}
-	// The step's rows are its own: nothing of a snapshot attempt goes in them.
-	rec := reapReceipt{Action: prior.Action, Repo: w.r.Name, PR: prior.PR, Host: hs.host.Name, Cwd: c.path,
-		Worktree: c.path, Branch: c.branch, Head: c.head, Job: c.job, Source: workerSource,
-		Files: prior.Files, FilesTotal: prior.FilesTotal}
+	rec, ok := w.stepRow(hs, c, prior, errs)
+	if !ok {
+		return &rec
+	}
 	keep := func(reason string) *reapReceipt {
 		rec.Result, rec.Reason = "skipped", reason
 		return &rec
 	}
-	// A snapshot request has its row before it; finish it with the answer
-	// before this step writes its own.
-	if prior.Snapshot != "" {
-		if err := w.noteErr(*prior); err != nil {
-			*errs = append(*errs, err)
-			rec.Error = receiptError(err)
-			return keep("leftovers-record-failed")
-		}
-	}
 	var reason string
 	var cut bool
 	if p == nil || !(p.Merged || p.MergedAt != nil) {
-		proof, job, why, err := w.takenOver(ctx, c)
+		proof, job, why, err := w.takenOver(ctx, c, "")
 		if cutRead(ctx, err, c.path, "taken-over evidence", errs) {
 			return nil
 		}
@@ -144,13 +135,12 @@ func (w *workerPass) requestLeftovers(ctx context.Context, hs *reapHost, c worke
 		rec.Reason = leftoversInvalidArgs
 		return rec
 	}
-	if (answer.Outcome == "removed" || answer.Outcome == "leftovers-unsaved") && integrations.ValidJobRecordID(answer.Job) {
-		job := rec.TakenOverBy
-		if job == "" {
-			job = rec.Job
-		}
+	// A plain request lets the job the node names replace the row's; a
+	// `keep_commits` request named the job itself.
+	keep := c.leftovers.KeepCommits
+	if keep == nil && (answer.Outcome == "removed" || answer.Outcome == "leftovers-unsaved") && integrations.ValidJobRecordID(answer.Job) {
 		rec.Job = answer.Job
-		rec.setFinishingJob(job)
+		rec.setFinishingJob(rec.finisher)
 	}
 	rec.Files, rec.FilesTotal, rec.Error = nil, 0, ""
 	if err == nil && (answer.Outcome == "" || (answer.Outcome == "removed" && answer.LeftoversDocument == "")) {
@@ -160,6 +150,13 @@ func (w *workerPass) requestLeftovers(ctx context.Context, hs *reapHost, c worke
 		(answer.Patch == nil || answer.Patch.SHA256 == "" || answer.Patch.Attachment == "") {
 		rec.LeftoversDocument = answer.LeftoversDocument
 		err = errors.New("missing patch proof for changed files in worktree.remove answer")
+	}
+	if keep != nil {
+		kept := rec.recordKept(answer, keep.Job, c.head)
+		if err == nil && kept != nil {
+			rec.LeftoversDocument, rec.Patch = answer.LeftoversDocument, answer.Patch
+			err = kept
+		}
 	}
 	if err != nil {
 		rec.hostSkip = hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, err))
@@ -185,24 +182,36 @@ func (w *workerPass) requestLeftovers(ctx context.Context, hs *reapHost, c worke
 	return rec
 }
 
+// setFinishingJob names the job that finished the task, "" for none. The row
+// shows it only when it is another job than the row's.
 func (rec *reapReceipt) setFinishingJob(job string) {
-	rec.TakenOverBy = ""
+	rec.finisher, rec.TakenOverBy = job, ""
 	if job != rec.Job && integrations.ValidJobRecordID(job) {
 		rec.TakenOverBy = job
 	}
 }
 
+// takenOverRecords bounds the job records takenOver reads for one checkout, the
+// finishing job's included.
+const takenOverRecords = 5
+
 // takenOver follows only explicit hk links. A zero pull and no reason or
-// error leaves the original dirty verdict in force.
-func (w *workerPass) takenOver(ctx context.Context, c workerCand) (proof reap.Leftovers, by, reason string, err error) {
-	if !integrations.ValidJobRecordID(c.job) {
+// error leaves the original dirty verdict in force. node, when the
+// kept-commits step has one, is the job the node knows for the checkout: the
+// links start there, and its record need not name this checkout.
+func (w *workerPass) takenOver(ctx context.Context, c workerCand, node string) (proof reap.Leftovers, by, reason string, err error) {
+	start := node
+	if start == "" {
+		start = c.job
+	}
+	if !integrations.ValidJobRecordID(start) {
 		return
 	}
 	if w.records == nil {
 		return proof, "", "", errors.New("hk job reader unavailable")
 	}
 	seen := make(map[string]string)
-	for id := c.job; id != "" && len(seen) < 5; {
+	for id := start; id != "" && len(seen) < takenOverRecords; {
 		if _, visited := seen[id]; visited {
 			break
 		}
@@ -213,8 +222,8 @@ func (w *workerPass) takenOver(ctx context.Context, c workerCand) (proof reap.Le
 		if e != nil {
 			return proof, "", "", e
 		}
-		if id == c.job {
-			if !jobWorktreeIs(job.Worktree, w.r.Name, c.branch) {
+		if id == start {
+			if node == "" && !jobWorktreeIs(job.Worktree, w.r.Name, c.branch) {
 				break
 			}
 			if !terminalJobState(job.State) {
@@ -223,7 +232,7 @@ func (w *workerPass) takenOver(ctx context.Context, c workerCand) (proof reap.Le
 		}
 		seen[id] = job.State
 		if job.TaskID != nil && *job.TaskID > 0 {
-			proof, by, err = w.finishingTask(ctx, *job.TaskID, c.job)
+			proof, by, err = w.finishingTask(ctx, *job.TaskID, start)
 			if err != nil || proof.Pull != 0 {
 				break
 			}
@@ -235,6 +244,10 @@ func (w *workerPass) takenOver(ctx context.Context, c workerCand) (proof reap.Le
 	}
 	state, visited := seen[by]
 	if !visited {
+		// The finishing job's record counts toward the limit (hk 11923).
+		if len(seen) >= takenOverRecords {
+			return reap.Leftovers{}, "", "", nil
+		}
 		job, e := w.records.fresh(ctx, by)
 		if errors.Is(e, integrations.ErrJobNotFound) {
 			return

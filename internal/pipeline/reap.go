@@ -31,7 +31,7 @@ type reapReceipt struct {
 	TakenOverPull int    `json:"taken_over_pull,omitempty"`
 
 	Time     time.Time `json:"time"`
-	Action   string    `json:"action"` // close-pane, remove-worktree, delete-branch, archive-job, reviewer-cleanup, reviewer-reap, legacy-sweep
+	Action   string    `json:"action"` // close-pane, remove-worktree, delete-branch, archive-job, reviewer-cleanup, reviewer-reap, legacy-sweep, kept-notice
 	Repo     string    `json:"repo"`
 	PR       int       `json:"pr"`
 	Host     string    `json:"host"`
@@ -64,6 +64,14 @@ type reapReceipt struct {
 	// edits, new files included, were saved (reap_leftovers.go).
 	LeftoversDocument string      `json:"leftovers_document,omitempty"`
 	Patch             *reap.Patch `json:"patch,omitempty"`
+
+	// KeptRef is the name of its own the node gave a checkout's commits that
+	// were not on GitHub, and KeptCommits how many (reap_kept_commits.go).
+	KeptRef     string `json:"kept_ref,omitempty"`
+	KeptCommits int    `json:"kept_commits,omitempty"`
+	// finisher is the job that finished the task, "" for none, whatever job the
+	// row ends up under (setFinishingJob). Never persisted.
+	finisher string
 
 	// beforeRemoval marks the row that records a commit ahead of its checkout's
 	// removal. It is always appended, and the row after the removal is the one
@@ -129,7 +137,11 @@ func receiptError(e error) string {
 // boundReceiptError makes s one line, redacts it and cuts it to at most
 // receiptErrorMax bytes on a rune boundary, marker included.
 func boundReceiptError(s string) string {
-	s = fleetevent.Redact(strings.Join(strings.Fields(s), " "))
+	return cutReceiptText(fleetevent.Redact(strings.Join(strings.Fields(s), " ")))
+}
+
+// cutReceiptText is boundReceiptError's cut, for a text already redacted.
+func cutReceiptText(s string) string {
 	if len(s) <= receiptErrorMax {
 		return s
 	}
@@ -1748,6 +1760,10 @@ func (run *reapRun) sweepRest(ctx context.Context, receipts []reapReceipt) *step
 		stageErrs := run.s.reapWorkerWorktrees(workerCtx, run.r, run.hosts, run.records, run.acting, !run.o.DryRun, run.noteErr)
 		run.errs = append(run.errs, stageErrs...)
 		cancelWorker()
+		// Removals this pass made, and earlier ones whose notice failed.
+		if run.acting && run.s.Config.Reap.LeftoverEdits && run.s.Config.Reap.KeepCommits {
+			run.errs = append(run.errs, run.s.sendKeptNotices(ctx, run.r)...)
+		}
 		// The registration prune takes one eighth of what is left after the worker
 		// stage, once a day per host (reap_prune.go); the reviewer sweep follows.
 		reapStage(ctx, "worktree registration prune")
