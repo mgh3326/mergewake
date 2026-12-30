@@ -1118,13 +1118,22 @@ func TestWorkerLateRemovalSuccessIsRemoved(t *testing.T) {
 // read waits for the first host's share to end.
 type handoverBudgetGH struct {
 	*handoverGH
-	stage    time.Time
-	deadline time.Time
-	delay    time.Duration
+	stage      time.Time
+	deadline   time.Time
+	delay      time.Duration
+	beforeList func()
+	block      bool
 }
 
 func (g *handoverBudgetGH) HandoverRefs(ctx context.Context, repo string) ([]github.Ref, error) {
 	g.deadline, _ = ctx.Deadline()
+	if g.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if g.beforeList != nil {
+		g.beforeList()
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -1145,7 +1154,7 @@ func (g *handoverBudgetGH) PullCommits(ctx context.Context, _ string, n int) ([]
 }
 
 func TestReapHandoverHostBudget(t *testing.T) {
-	for _, mode := range []string{"inventory", "dirty", "unpushed"} {
+	for _, mode := range []string{"inventory", "dirty", "unpushed", "late-clean", "late-dirty"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				useInProcessHub(t)
@@ -1153,6 +1162,17 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				f.s.Config.Reap.HandoverCheckouts = true
 				gh := &handoverBudgetGH{handoverGH: &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}}
 				gh.delay = 100 * time.Millisecond
+				if mode == "late-clean" {
+					gh.block = true
+				}
+				if mode == "late-dirty" {
+					gh.delay = 0
+					gh.beforeList = func() {
+						if ops := f.hub.ops("worktree.remove"); len(ops) != 2 || ops[1]["cwd"] != "/b/second-job.wt" || ops[1]["snapshot"] != nil {
+							t.Fatalf("expected second host to start listing after ordinary removal, got %v", ops)
+						}
+					}
+				}
 				if mode == "inventory" {
 					gh.delay = 3200 * time.Millisecond
 				}
@@ -1177,6 +1197,10 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				f.hub.removeOutcome = "dirty"
 				f.hub.onRemove = func(args map[string]any) {
 					if args["snapshot"] == nil {
+						if mode == "late-clean" && args["cwd"] == "/b/second-job.wt" {
+							f.hub.removeOutcome = "removed"
+							return
+						}
 						f.hub.removeOutcome = "dirty"
 					} else {
 						f.hub.removeOutcome = "removed"
@@ -1198,8 +1222,20 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				hosts := f.scan(t)
 				ctx := budgetCtx(t, 4*time.Second)
 				gh.stage, _ = ctx.Deadline()
+				if mode == "late-clean" || mode == "late-dirty" {
+					until, cancel := context.WithTimeout(context.Background(), 2100*time.Millisecond)
+					defer cancel()
+					f.hub.holdRemove = map[string]<-chan struct{}{"node-a": until.Done()}
+					ctx = reap.WithMutationParent(ctx, context.Background())
+				}
 				rows, errs := f.run(ctx, hosts, true)
-				if !gh.deadline.Equal(gh.stage) || gh.lists != 1 || !errors.Is(errors.Join(errs...), ErrReapRepoBudget) || len(rows) != 2 || rows[1].Host != "second" || rows[1].Result != "removed" || f.cursorEntries(t)["node"] != "/work/node-job.wt" {
+				if mode == "late-clean" {
+					if !gh.deadline.IsZero() || !errors.Is(errors.Join(errs...), ErrReapRepoBudget) || len(rows) != 1 || rows[0].Host != "second" || rows[0].Result != "removed" || rows[0].Snapshot != "" || f.cursorEntries(t)["node"] != "/work/node-job.wt" {
+						t.Fatalf("listing %v errors %v rows %v cursor %v", gh.deadline, errs, rows, f.cursorEntries(t))
+					}
+					return
+				}
+				if !gh.deadline.Equal(gh.stage) || gh.lists != 1 || !errors.Is(errors.Join(errs...), ErrReapRepoBudget) || len(rows) != 2 || rows[1].Host != "second" || rows[1].Result != "removed" || rows[1].Snapshot != "second-snap" || f.cursorEntries(t)["node"] != "/work/node-job.wt" {
 					t.Fatalf("stage %v listing %v lists %d errors %v rows %v cursor %v", gh.stage, gh.deadline, gh.lists, errs, rows, f.cursorEntries(t))
 				}
 			})

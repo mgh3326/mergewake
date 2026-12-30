@@ -753,6 +753,7 @@ type handoverGH struct {
 	commits      map[string]github.Commit
 	pull         []github.Commit
 	lists, reads int
+	failRead     bool
 	err          error
 }
 
@@ -763,6 +764,9 @@ func (g *handoverGH) HandoverRefs(context.Context, string) ([]github.Ref, error)
 func (g *handoverGH) Commit(ctx context.Context, repo, sha string) (github.Commit, error) {
 	if v, ok := g.commits[sha]; ok {
 		g.reads++
+		if g.failRead {
+			return github.Commit{}, fmt.Errorf("duplicate read of %s", sha)
+		}
 		return v, nil
 	}
 	return g.workerGH.Commit(ctx, repo, sha)
@@ -819,13 +823,16 @@ func TestReapHandoverRequestsAndRecord(t *testing.T) {
 				g.pull = []github.Commit{g.commits["snap1"]}
 				ref = "refs/pull/40/head"
 			}
-			saved := map[string]any{"path": "notes", "sha256": "digest", "key": "key"}
+			saved := map[string]any{"path": "notes", "sha256": "digest", "attachment": "a"}
+			files := []any{saved, map[string]any{"path": "more", "sha256": "digest2", "attachment": "b"}}
 			h.onRemove = func(args map[string]any) {
 				if args["snapshot"] != nil {
 					h.removeOutcome = "removed"
 					h.removeExtra = map[string]any{"snapshot": "snap1"}
 					if !released {
-						h.removeExtra["saved"] = []any{saved}
+						h.removeExtra["saved"] = files
+						h.removeExtra["saved_total"] = 2
+						h.removeExtra["saved_document"] = "handover-untracked/first/sha256/list"
 					}
 				}
 			}
@@ -848,7 +855,13 @@ func TestReapHandoverRequestsAndRecord(t *testing.T) {
 					t.Fatal(r)
 				}
 			}
-			if released && rows[1]["saved_files"] != nil || !released && !reflect.DeepEqual(rows[1]["saved_files"], []any{saved}) {
+			if released {
+				for _, field := range []string{"saved_files", "saved_total", "saved_document"} {
+					if _, present := rows[1][field]; present {
+						t.Fatal(rows)
+					}
+				}
+			} else if !reflect.DeepEqual(rows[1]["saved_files"], files) || rows[1]["saved_total"] != float64(2) || rows[1]["saved_document"] != "handover-untracked/first/sha256/list" {
 				t.Fatal(rows)
 			}
 		})
@@ -922,7 +935,7 @@ func TestReapHandoverKeeps(t *testing.T) {
 				h.onRemove = func(args map[string]any) {
 					if args["snapshot"] != nil {
 						h.removeOutcome = tc.reason
-						h.removeExtra = map[string]any{"files": []string{"notes"}, "files_total": 1}
+						h.removeExtra = map[string]any{"files": []string{"notes"}, "files_total": 1, "reason": "too_large"}
 					}
 				}
 			}
@@ -952,7 +965,7 @@ func TestReapHandoverKeeps(t *testing.T) {
 			if tc.name == "github" && rows[0]["error"] == nil {
 				t.Fatal(rows)
 			}
-			if tc.name == "unsaved" && (rows[1]["snapshot"] != "snap1" || rows[1]["files_total"] != float64(1) || toStrings(rows[1]["files"])[0] != "notes") {
+			if tc.name == "unsaved" && (rows[1]["unsaved_reason"] != "too_large" || rows[1]["snapshot"] != "snap1" || rows[1]["files_total"] != float64(1) || toStrings(rows[1]["files"])[0] != "notes") {
 				t.Fatal(rows)
 			}
 		})
@@ -1200,5 +1213,61 @@ func TestReapHandoverMixedHistory(t *testing.T) {
 		if v["commit"] != sha || v["ref"] != ref {
 			t.Fatalf("calls %v", calls)
 		}
+	}
+}
+
+func TestReapHandoverReleasedHead(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprint("empty=", empty), func(t *testing.T) {
+			s, h, g := handoverFix(t)
+			g.refs = nil
+			pr := &g.closed[0]
+			pr.Head.SHA = "snap1"
+			v := g.commits["snap1"]
+			v.Commit.Message += "\n\n" + pr.Body
+			g.pull = []github.Commit{v}
+			if empty {
+				pr.Body = ""
+				g.failRead = true
+			}
+			rows := reapOnce(t, s, testRepo)
+			ops := h.ops("worktree.remove")
+			want := map[string]any{"commit": "snap1", "ref": "refs/pull/40/head", "job": "first", "task": float64(3074)}
+			if len(rows) != 2 || rows[1]["result"] != "removed" || len(ops) != 2 || !reflect.DeepEqual(ops[1]["snapshot"], want) || g.reads != 0 {
+				t.Fatalf("reads %d requests %v rows %v", g.reads, ops, rows)
+			}
+		})
+	}
+}
+
+func TestReapHandoverPullLimit(t *testing.T) {
+	s, h, g := handoverFix(t)
+	g.refs = nil
+	for i := range github.PullCommitsLimit {
+		v := g.commits["snap1"]
+		v.SHA = fmt.Sprint(i)
+		v.Parents = []github.Ref{{SHA: "other"}}
+		g.pull = append(g.pull, v)
+	}
+	rows := reapOnce(t, s, testRepo)
+	ops := h.ops("worktree.remove")
+	if len(rows) != 1 || rows[0]["reason"] != "dirty" || len(ops) != 1 || ops[0]["snapshot"] != nil || g.reads != 0 {
+		t.Fatalf("requests %v rows %v", ops, rows)
+	}
+}
+
+func TestReapHandoverNodeLost(t *testing.T) {
+	s, h, _ := handoverFix(t)
+	h.onRemove = func(args map[string]any) {
+		if args["snapshot"] != nil {
+			h.removeErr = "node_lost"
+			h.errStatus = map[string]int{"worktree.remove": 503}
+		}
+	}
+	err := s.Reap(context.Background(), testRepo, 0, Options{})
+	_, skips, kept := SplitReapRepoError(err)
+	rows := workerLogRows(t, s)
+	if !reflect.DeepEqual(skips, []HostSkip{{Host: "node", Reason: "node_lost"}}) || kept != nil || len(rows) != 2 || rows[1]["result"] != "error" {
+		t.Fatalf("skips %v err %v rows %v", skips, err, rows)
 	}
 }

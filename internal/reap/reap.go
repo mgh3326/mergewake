@@ -135,9 +135,12 @@ type Worktree struct {
 
 // WorktreeRemoveResult is the node's worktree.remove verdict.
 type WorktreeRemoveResult struct {
-	Snapshot string
-	Saved    []SavedFile
-	Outcome  string
+	Snapshot      string
+	Saved         []SavedFile
+	SavedTotal    int
+	SavedDocument string
+	Reason        string
+	Outcome       string
 	// Files are the paths a refusal names, and FilesTotal how many there are
 	// when the node counts them (a dirty answer to `expendable`).
 	Files      []string

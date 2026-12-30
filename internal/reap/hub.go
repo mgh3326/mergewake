@@ -686,9 +686,9 @@ type Snapshot struct {
 }
 
 type SavedFile struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-	Key    string `json:"key"`
+	Path       string `json:"path"`
+	SHA256     string `json:"sha256"`
+	Attachment string `json:"attachment"`
 }
 
 type SnapshotRemover interface {
@@ -705,16 +705,19 @@ func (h HubHost) WorktreeRemoveSnapshot(ctx context.Context, cwd, head, base str
 
 func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (WorktreeRemoveResult, error) {
 	var v struct {
-		Snapshot     string      `json:"snapshot"`
-		Saved        []SavedFile `json:"saved"`
-		Outcome      string      `json:"outcome"`
-		Files        []string    `json:"files"`
-		FilesTotal   int         `json:"files_total"`
-		Changed      []string    `json:"changed"`
-		ChangedTotal int         `json:"changed_total"`
-		RetryAfterS  int         `json:"retry_after_s"`
-		Detail       string      `json:"detail"`
-		Error        string      `json:"error"`
+		Snapshot      string      `json:"snapshot"`
+		Saved         []SavedFile `json:"saved"`
+		SavedTotal    int         `json:"saved_total"`
+		SavedDocument string      `json:"saved_document"`
+		Reason        string      `json:"reason"`
+		Outcome       string      `json:"outcome"`
+		Files         []string    `json:"files"`
+		FilesTotal    int         `json:"files_total"`
+		Changed       []string    `json:"changed"`
+		ChangedTotal  int         `json:"changed_total"`
+		RetryAfterS   int         `json:"retry_after_s"`
+		Detail        string      `json:"detail"`
+		Error         string      `json:"error"`
 	}
 	if err := h.Hub.Command(ctx, h.Machine, "worktree.remove", args, &v); err != nil {
 		return WorktreeRemoveResult{}, unreachableNode(h.Machine, err)
@@ -723,7 +726,9 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	if detail == "" {
 		detail = v.Error
 	}
-	return WorktreeRemoveResult{Snapshot: v.Snapshot, Saved: v.Saved, Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
+	return WorktreeRemoveResult{Snapshot: v.Snapshot, Saved: v.Saved,
+		SavedTotal: v.SavedTotal, SavedDocument: v.SavedDocument, Reason: v.Reason,
+		Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
 		Changed: v.Changed, ChangedTotal: v.ChangedTotal, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }
 
