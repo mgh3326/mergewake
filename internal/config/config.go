@@ -491,6 +491,7 @@ const WorkerUnboundAfterDefault = "72h"
 
 type Reap struct {
 	HandoverCheckouts bool   `yaml:"handover_checkouts"`
+	LeftoverEdits     bool   `yaml:"leftover_edits"`
 	Enabled           bool   `yaml:"enabled"`
 	Act               bool   `yaml:"act"`
 	RepoBudget        string `yaml:"repo_budget"`

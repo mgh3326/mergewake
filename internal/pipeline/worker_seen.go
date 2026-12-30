@@ -73,7 +73,7 @@ func workerDueAgeOf(reason string) time.Duration {
 		// A read, or a call of the node, that failed.
 		"ancestry-unread", "branch-head-unread", "verdict-unread", "open-pr-unread", "revert-check-failed", "merge-commit-unknown",
 		"merged-at-unknown", "job-unreadable", "job-binding-error", "status-check-failed", "git-failed",
-		"worktree-inspect-error", "guard-error", "snapshot-unread":
+		"worktree-inspect-error", "guard-error", "snapshot-unread", "leftovers-task-unread":
 		return workerRetryAge
 	}
 	return workerDueAge

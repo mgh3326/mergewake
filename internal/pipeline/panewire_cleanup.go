@@ -292,8 +292,11 @@ func (c *reviewerCleanup) removeWorktree(ctx context.Context, host reap.HubHost,
 		c.record("skipped", "worktree identity changed; not removed")
 		return
 	}
-	removed, err := host.WorktreeRemove(ctx, tree.Path, c.p.head, c.x.pr.Base.Ref, nil, true)
-	if reviewerBudgetCut(ctx, err) {
+	// The removal has its own time, not what is left of the cleanup's.
+	removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reap.RemovalTimeout)
+	defer cancel()
+	removed, err := host.WorktreeRemove(removeCtx, tree.Path, c.p.head, c.x.pr.Base.Ref, nil, true)
+	if reviewerBudgetCut(removeCtx, err) {
 		c.record("pending-cleanup", reviewerBudgetHold)
 		return
 	}
