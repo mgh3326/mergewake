@@ -15,7 +15,7 @@ func removedEndFix(t *testing.T, pr int, label, path string) *reviewerFix {
 	f := newReviewerFix(t)
 	f.s.Config.Hosts[0].WorkRoot = "/work"
 	host := f.s.Config.Hosts[0].Name
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host, Cwd: path}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host}
 	seedReapRows(t, f.s, testRepo.Name, removedStreamRows(pr, label, path, host)...)
 	return f
 }
@@ -256,7 +256,7 @@ func TestReapReviewerLegacyAbsentAnswerStandsForADay(t *testing.T) {
 	f := newReviewerFix(t)
 	f.s.Config.Hosts[0].WorkRoot = "/work"
 	host := f.s.Config.Hosts[0].Name
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host, Cwd: spec}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host}
 	seedReapRows(t, f.s, testRepo.Name, append(removedStreamRows(pr, label, spec, host)[:1],
 		reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: pr, Host: host, Label: label, Time: reviewerNow,
 			Worktree: legacy, Cwd: legacy, Result: "skipped", Reason: reviewerRemovedAbsentReason(reviewerNow)})...)
@@ -306,7 +306,7 @@ func TestReapReviewerRefusedRemovalFailingReinspectsSettle(t *testing.T) {
 	f := newReviewerFix(t)
 	f.s.Config.Hosts[0].WorkRoot = "/work"
 	host := f.s.Config.Hosts[0].Name
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host, Cwd: path}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host}
 	refusal := "hub guarded removal refused: worktree dirty (retry 1 of 3)"
 	seedReapRows(t, f.s, testRepo.Name, append(removedStreamRows(pr, label, path, host)[:1],
 		reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: pr, Host: host, Label: label, Worktree: path, Cwd: path,
@@ -347,7 +347,7 @@ func TestReapReviewerLegacyPathStepsOncePerVisit(t *testing.T) {
 	f := newReviewerFix(t)
 	f.s.Config.Hosts[0].WorkRoot = "/work"
 	host := f.s.Config.Hosts[0].Name
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host, Cwd: legacy}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host}
 	seedReapRows(t, f.s, testRepo.Name, append(removedStreamRows(pr, label, spec, host)[:1],
 		reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: pr, Host: host, Label: label, Time: reviewerNow.Add(-48 * time.Hour),
 			Worktree: spec, Cwd: spec, Result: "skipped", Reason: reviewerRemovedAbsentReason(reviewerNow.Add(-48 * time.Hour))})...)

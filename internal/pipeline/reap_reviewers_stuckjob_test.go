@@ -20,6 +20,7 @@ func newStuckJobFix(t *testing.T, age time.Duration, hosts ...reap.Host) *stuckF
 	f.s.GH = &stateGH{pull: github.Pull{Number: 12, State: "open", Head: github.Ref{SHA: headSHA}}}
 	f.addReviewer(f.label, "w1:p5")
 	f.setJob(func(j *integrations.JobRecord) { j.State, j.OwnerLane = "spawned", "lane-x" })
+	f.spawnRow(t, f.label, "w1:p5", "/repo/"+f.label)
 	return f
 }
 
@@ -47,6 +48,7 @@ func TestReapReviewerEndedJobGoneRemovesInPass(t *testing.T) {
 			f := newStuckFix(t)
 			f.addReviewer(f.label, "w1:p5")
 			f.setJob(func(j *integrations.JobRecord) { j.State = state })
+			f.spawnRow(t, f.label, "w1:p5", "/repo/"+f.label)
 			f.passAfter(t, 0)
 			f.clearPanes()
 			f.passAfter(t, 30*time.Minute)

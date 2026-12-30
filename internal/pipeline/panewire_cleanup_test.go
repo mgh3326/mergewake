@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,12 +82,16 @@ func runReviewerCleanup(t *testing.T, o cleanupOpts) cleanupResult {
 		if o.paneName != nil {
 			name = o.paneName(label)
 		}
-		job := integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`), Host: "node-a", PaneID: "w1:p1", Cwd: cwd}
+		job := integrations.JobRecord{State: "completed", Family: "openai", Result: json.RawMessage(`{"findings":[]}`), Host: "node-a", PaneID: "w1:p1"}
+		if !o.noPlacement {
+			// The spawn's own answer names the pane's directory.
+			runner.placement = " placement=" + base64.RawURLEncoding.EncodeToString([]byte(`{"chosen_host":"node-a","pane_id":"w1:p1","cwd":`+strconv.Quote(cwd)+`}`))
+		}
 		if o.jobState != "" {
 			job.State = o.jobState
 		}
 		if o.noJobPlacement {
-			job.Host, job.PaneID, job.Cwd = "", "", ""
+			job.Host, job.PaneID = "", ""
 		}
 		runner.sink.jobs[label] = job
 		if o.gonePane {
@@ -446,16 +451,16 @@ func TestReviewerCleanupPathsNameAVerifiedRemoteCwd(t *testing.T) {
 	x := &panewireExecutor{s: &Service{Config: config.Config{Hosts: []reap.Host{{Name: "local"}}}}}
 	label := reviewerLabelFor(12, time.Hour)
 	cwd := "/node/" + label + reviewerCheckoutSuffix
-	p := reviewerPane{label: label, placement: integrations.JobRecord{Host: "node-a", Cwd: cwd}}
+	p := reviewerPane{label: label, placement: panePlacement{Host: "node-a", Cwd: cwd}}
 	if worktree, remote := x.reviewerCleanupPaths(p); worktree != cwd || remote != cwd {
 		t.Fatalf("worktree=%q remote=%q, want both %q", worktree, remote, cwd)
 	}
 	local := "/work/" + label
-	p = reviewerPane{label: label, placement: integrations.JobRecord{Host: "local", Cwd: local}}
+	p = reviewerPane{label: label, placement: panePlacement{Host: "local", Cwd: local}}
 	if worktree, remote := x.reviewerCleanupPaths(p); worktree != local || remote != "" {
 		t.Fatalf("worktree=%q remote=%q, want the local path and no remote", worktree, remote)
 	}
-	p = reviewerPane{label: label, placement: integrations.JobRecord{Host: "node-a"}}
+	p = reviewerPane{label: label, placement: panePlacement{Host: "node-a"}}
 	if worktree, remote := x.reviewerCleanupPaths(p); worktree != label+reviewerCheckoutSuffix || remote != "" {
 		t.Fatalf("worktree=%q remote=%q, want the node's name and no remote", worktree, remote)
 	}

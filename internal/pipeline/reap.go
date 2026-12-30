@@ -50,7 +50,7 @@ type reapReceipt struct {
 	Open     []string  `json:"open,omitempty"`      // open PRs (owner/name#N) keeping a job's pane
 	Label    string    `json:"label,omitempty"`     // reviewer label of a reviewer-reap or reviewer-cleanup row
 	Head     string    `json:"head,omitempty"`      // checked-out commit of a legacy-sweep or orphan-worktree row
-	Source   string    `json:"source,omitempty"`    // what named a merged-PR worktree: pane, receipt or job-record
+	Source   string    `json:"source,omitempty"`    // what named a merged-PR worktree: pane or receipt
 	Kind     string    `json:"kind,omitempty"`      // orphan-worktree classification
 
 	Snapshot      string           `json:"snapshot,omitempty"`
@@ -289,7 +289,7 @@ func (hs *reapHost) readPanes(ctx context.Context, list func(context.Context, re
 		if p.Cwd != "" {
 			if _, ok := hs.trees[p.Cwd]; !ok {
 				// A failed inspect is not cached: a nil here would read as a
-				// proven-gone worktree to the job-record source.
+				// proven-gone worktree to a later reader.
 				if w, e := hs.ops.Inspect(ctx, p.Cwd); e == nil {
 					hs.trees[p.Cwd] = w
 				}
@@ -1076,13 +1076,10 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 	if end := run.scanHosts(ctx); end != nil {
 		return end.err
 	}
-	// One hk job record read per job per pass, and the job-record source's
-	// counters: the pane path and the worktree candidate source below share
-	// both.
+	// One hk job record read per job per pass, shared by the stages below.
 	if jobs, ok := s.Sink.(reapJobs); ok {
 		run.records = newPassJobRecords(reapTimedJobs{base: jobs, telemetry: telemetryFrom(ctx)})
 	}
-	run.reach = newReapJobReach()
 	// A call that wants only the reviewer sweep (the review path) never runs
 	// the merged-PR cleanup, even if the PR merged while the review ran: a held
 	// reviewer spawn must not remove the author's worktree, delete its branch
@@ -1116,14 +1113,10 @@ func (s *Service) Reap(ctx context.Context, r config.Repo, prNum int, o Options)
 		Held     int    `json:"held"`
 		Skipped  int    `json:"skipped"`
 		ErrCount int    `json:"errors"`
-		// JobRecords is what the third discovery source reached: the job
-		// records of the tasks of the merged PRs past worktree_after. A
-		// whole-repo pass counts no PR from a worker branch: it reads none.
-		JobRecords reapJobReach `json:"job_records"`
 		// ShareCut names the stage whose budget share ended before its work
 		// did while the pass still had budget; the pass itself completed.
 		ShareCut string `json:"share_cut,omitempty"`
-	}{"reap", r.Name, !run.acting, run.scanned, run.planned, run.removed, run.deleted, run.archived, run.held, run.skipped, len(run.errs), run.reach, passState.shareCut()}
+	}{"reap", r.Name, !run.acting, run.scanned, run.planned, run.removed, run.deleted, run.archived, run.held, run.skipped, len(run.errs), passState.shareCut()}
 	return errors.Join(append(run.errs, s.audit(r.Name, auditReap, result, o.DryRun))...)
 }
 
@@ -1384,12 +1377,9 @@ func (run *reapRun) sweepMerged(ctx context.Context, after time.Duration, receip
 		if run.p.MergedAt != nil {
 			mergedAt = parsedTime(*run.p.MergedAt)
 		}
-		// A PR bound to a job still resolves the binding here: the worktree
-		// candidate source below reads the bound job's host and cwd, which
-		// outlives any pane. A binding read error only loses that source
-		// this pass.
-		bound, bindErr := run.s.reapBind(ctx, run.r, run.p)
-		if bindErr != nil {
+		// The PR's task and bound job are resolved here, so a binding that
+		// cannot be read is reported by this stage.
+		if _, bindErr := run.s.reapBind(ctx, run.r, run.p); bindErr != nil {
 			run.errs = append(run.errs, fmt.Errorf("PR %d job binding: %s", run.p.Number, integrations.Detail(bindErr)))
 		}
 
@@ -1402,7 +1392,7 @@ func (run *reapRun) sweepMerged(ctx context.Context, after time.Duration, receip
 			continue
 		}
 
-		run.findCandidates(ctx, receipts, bound, bindErr)
+		run.findCandidates(ctx, receipts)
 		if !run.gateRemoval(ctx, mergedAt) {
 			continue
 		}
@@ -1418,9 +1408,8 @@ func (run *reapRun) sweepMerged(ctx context.Context, after time.Duration, receip
 	return nil
 }
 
-// findCandidates collects the PR's worktrees from the panes, the receipts and
-// the job record.
-func (run *reapRun) findCandidates(ctx context.Context, receipts []reapReceipt, bound reapBinding, bindErr error) {
+// findCandidates collects the PR's worktrees from the panes and the receipts.
+func (run *reapRun) findCandidates(ctx context.Context, receipts []reapReceipt) {
 	run.cands = nil
 	seen := map[string]bool{}
 	add := func(hs *reapHost, path, source string) {
@@ -1456,26 +1445,6 @@ func (run *reapRun) findCandidates(ctx context.Context, receipts []reapReceipt, 
 			continue
 		}
 		add(run.byName[rec.Host], path, "receipt")
-	}
-	// The job record is the third source: the task's bound job names the
-	// host and cwd panewire wrote at spawn, which outlives a pane that
-	// closed before reap saw it and a close row that recorded no cwd.
-	if run.records != nil {
-		settled := func(host, path string) bool {
-			return terminalWorktreeSig(run.h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: run.p.Number, Host: host, Worktree: path})])
-		}
-		found, e := run.s.reapJobCandidates(ctx, run.p, bound, bindErr, run.records, run.byName, &run.reach, settled)
-		if e != nil {
-			run.errs = append(run.errs, e)
-		}
-		for _, jc := range found {
-			// A removed or proven-gone worktree is terminal here too.
-			sig := run.h.lastRow[reapRowKey(reapReceipt{Action: "remove-worktree", PR: run.p.Number, Host: jc.host, Worktree: jc.path})]
-			if terminalWorktreeSig(sig) {
-				continue
-			}
-			add(run.byName[jc.host], jc.path, "job-record")
-		}
 	}
 }
 
@@ -1848,7 +1817,6 @@ type reapRun struct {
 	hosts   []*reapHost
 	byName  map[string]*reapHost
 	records *passJobRecords
-	reach   reapJobReach
 
 	// ancestry and ancestryFailed keep what matches asked GitHub in this pass.
 	ancestry       map[ancestryKey]bool

@@ -196,7 +196,7 @@ closes an ended job's pane after the `Mergewake-Task` hk task is moved to
 
 Worktree removal has further conditions. When `worktree_after` is positive, the
 merge must be older than it. The PR must name a candidate worktree on some
-host — a matching pane cwd, a prior receipt row or its task's job record —
+host — a matching pane cwd or a prior receipt row —
 before any per-PR row or GitHub call happens, so a busy repo's old merges stay silent. The list
 endpoint omits `merge_commit_sha`, resolved through the single-PR endpoint
 only for PRs with candidates. The watch role's recovery convention must show
@@ -219,9 +219,7 @@ On a hub host, the pane list from `GET /v1/nodes/agents` must be less than
 The branch must carry no unpushed commits — merged
 into the base or fully pushed. Removal is `git
 worktree remove` and `git branch -d`; the code has no force flags to reach
-for. Candidates come from live panes, from prior `reap.jsonl` rows and, for a
-PR with `Mergewake-Task`, from the record of the task's bound job, which names
-the host and cwd, so a worktree remains discoverable after its pane is gone. Anything unknown or
+for. Candidates come from live panes and from prior `reap.jsonl` rows. Anything unknown or
 ambiguous is skipped with a reason rather than deleted. A receipt-named PR stops being
 refetched once every worktree its rows named reached `removed` or
 `worktree-gone`; otherwise each refetch attempt stamps a `check-pr` row so

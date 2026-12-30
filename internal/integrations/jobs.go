@@ -43,10 +43,10 @@ type JobRecord struct {
 	Label     string `json:"label"`
 	OwnerLane string `json:"owner_lane"`
 	// Host is the panewire machine the job runs on and PaneID its herdr
-	// pane there, as panewire recorded them at spawn.
+	// pane there, as panewire recorded them at spawn. The record names no
+	// directory: a checkout is found on its host (hk 11905).
 	Host   string `json:"host"`
 	PaneID string `json:"pane_id"`
-	Cwd    string `json:"cwd"`
 	// TaskID is the hk task the job works for, and Worktree the checkout
 	// panewire recorded at spawn (origin, branch and head).
 	TaskID   *int64       `json:"task_id"`

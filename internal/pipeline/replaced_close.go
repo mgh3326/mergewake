@@ -79,7 +79,7 @@ func (x *panewireExecutor) settleReplaced(ctx context.Context, m replacedClose) 
 	if m.PaneOpen {
 		pane := reviewerPane{
 			label: m.Label, head: m.Head, pass: m.Pass, confirmed: true, force: true,
-			placement: integrations.JobRecord{Host: m.Host, PaneID: m.PaneID},
+			placement: panePlacement{Host: m.Host, PaneID: m.PaneID},
 		}
 		closed := x.closeReviewerPane(ctx, pane)
 		m.PaneOpen = !closed

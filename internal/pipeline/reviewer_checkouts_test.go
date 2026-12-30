@@ -28,7 +28,7 @@ func TestReviewerCheckoutKeptComposerRemovedOnceJobEnded(t *testing.T) {
 	}
 
 	f.hub.agents["agents"], f.hub.agents["panes"] = []any{}, []any{}
-	f.sink.recs[label] = integrations.JobRecord{State: "lost", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5", Cwd: "/repo/" + label}
+	f.sink.recs[label] = integrations.JobRecord{State: "lost", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5"}
 	if err := f.reap(t, 0, Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestReviewerCheckoutLivePaneKeptEveryPass(t *testing.T) {
 	f := newReviewerFix(t)
 	label := reviewerLabelFor(12, 25*time.Hour)
 	f.addReviewer(label, "w1:p5")
-	f.sink.recs[label] = integrations.JobRecord{State: "running", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5", Cwd: "/repo/" + label}
+	f.sink.recs[label] = integrations.JobRecord{State: "running", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5"}
 	for pass := 1; pass <= 3; pass++ {
 		if err := f.reap(t, 0, Options{}); err != nil {
 			t.Fatal(err)

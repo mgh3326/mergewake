@@ -96,8 +96,8 @@ type mergedStageFixture struct {
 }
 
 // newMergedStageFixture is one hub host whose worktree of merged PR 40, on
-// branch, is named by an agent pane, an earlier reap row and the job record of
-// the PR's task. The pane closes after the host scan read it, so nothing uses
+// branch, is named by an agent pane and an earlier reap row, and whose job
+// record names that branch. The pane closes after the host scan read it, so nothing uses
 // the worktree at removal. The PR's head is past the worktree's, its list body has no merge
 // commit and main's green head is past the merge: the merged-PR stage needs
 // every one of its GitHub reads to decide the worktree.
@@ -113,7 +113,7 @@ func newMergedStageFixture(t *testing.T, branch string) *mergedStageFixture {
 	hub.lists[workerCommon] = []map[string]any{listedRow("/work/project", "main"), listedRow(workerCwd, branch)}
 	sink := s.Sink.(*jobSink)
 	sink.jobs["3074"] = "job"
-	sink.recs["job"] = integrations.JobRecord{State: "completed", Host: "node-a", Cwd: workerCwd, Label: "job",
+	sink.recs["job"] = integrations.JobRecord{State: "completed", Host: "node-a", Label: "job",
 		Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: new(branch)}}
 	greenHead(t, s, testRepo, "later-green")
 
@@ -194,10 +194,8 @@ func TestReapMergedStageSkipsWorkerBranchPR(t *testing.T) {
 	if len(removes) != 1 || removes[0]["cwd"] != workerCwd {
 		t.Errorf("removes = %#v, want the worker stage's one of %s", removes, workerCwd)
 	}
-	summary := printedSummary(t, f.out)
-	worktrees, misses := jobReach(t, summary)
-	if summary["prs_scanned"] != float64(1) || summary["job_records"].(map[string]any)["prs"] != float64(0) || worktrees != 0 || len(misses) != 0 {
-		t.Errorf("reap line = %v, want prs_scanned 1 and empty job_records", summary)
+	if summary := printedSummary(t, f.out); summary["prs_scanned"] != float64(1) || summary["job_records"] != nil {
+		t.Errorf("reap line = %v, want prs_scanned 1 and no job_records", summary)
 	}
 }
 
@@ -210,7 +208,7 @@ func TestReapMergedStageKeepsOtherBranchPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Ancestor is asked for the worktree's head and for the watch verdict.
-	want := map[string]int{"TaskJob": 1, "Job": 1, "Ancestor": 2, "Pull": 1, "WatchRevert": 1, "inspect": 1}
+	want := map[string]int{"TaskJob": 1, "Ancestor": 2, "Pull": 1, "WatchRevert": 1, "inspect": 1}
 	if !maps.Equal(f.calls.counts, want) {
 		t.Errorf("merged-PR stage calls = %v, want %v", f.calls.counts, want)
 	}
@@ -222,10 +220,8 @@ func TestReapMergedStageKeepsOtherBranchPR(t *testing.T) {
 	if len(removes) != 1 || removes[0]["cwd"] != workerCwd {
 		t.Errorf("removes = %#v, want one of %s", removes, workerCwd)
 	}
-	summary := printedSummary(t, f.out)
-	worktrees, misses := jobReach(t, summary)
-	if summary["prs_scanned"] != float64(1) || summary["job_records"].(map[string]any)["prs"] != float64(1) || worktrees != 1 || len(misses) != 0 {
-		t.Errorf("reap line = %v", summary)
+	if summary := printedSummary(t, f.out); summary["prs_scanned"] != float64(1) || summary["job_records"] != nil {
+		t.Errorf("reap line = %v, want prs_scanned 1 and no job_records", summary)
 	}
 }
 

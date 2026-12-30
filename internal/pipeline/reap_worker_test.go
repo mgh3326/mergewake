@@ -110,7 +110,7 @@ func workerLogRows(t *testing.T, s *Service) []map[string]any {
 }
 
 func jobState(s *Service, job, state string) {
-	s.Sink.(*jobSink).recs[job] = integrations.JobRecord{State: state, Host: "node-a", Cwd: workerCwd, Label: job,
+	s.Sink.(*jobSink).recs[job] = integrations.JobRecord{State: state, Host: "node-a", Label: job,
 		Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: new("wk/job")}}
 }
 
@@ -438,7 +438,7 @@ func TestWorkerWorktreePerHostCap(t *testing.T) {
 	s.GH = &workerGH{legacyGH: legacyGH{}}
 	s.Sink = &jobSink{jobs: map[string]string{}, recs: map[string]integrations.JobRecord{}}
 	for _, job := range []string{"a", "b", "c"} {
-		s.Sink.(*jobSink).recs[job] = integrations.JobRecord{State: "completed", Host: "node-a", Cwd: "/work/" + job + ".wt"}
+		s.Sink.(*jobSink).recs[job] = integrations.JobRecord{State: "completed", Host: "node-a"}
 	}
 	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
 		t.Fatal(err)
@@ -898,9 +898,6 @@ func TestReapHandoverJobRecord(t *testing.T) {
 			s, h, _ := handoverFix(t)
 			jobs := s.Sink.(*jobSink).recs
 			job := jobs["first"]
-			if job.Cwd != "" {
-				t.Fatal(job)
-			}
 			tc.edit(&job)
 			jobs["first"] = job
 			rows := reapOnce(t, s, testRepo)

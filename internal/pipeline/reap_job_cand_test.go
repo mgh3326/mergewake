@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,9 +15,7 @@ import (
 	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
-// jobRecordPR is a merged PR whose body carries the task whose job record names
-// the worktree: no pane and no earlier reap row names it, so only the record
-// can lead reap to it.
+// jobRecordPR is a merged PR whose body carries a task bound to a job.
 var jobRecordPR = github.Pull{
 	Number: 12, State: "closed", Merged: true,
 	Body:     "Reap through the job record.\n\nMergewake-Task: 4669\n",
@@ -30,23 +30,9 @@ func (jobCandGH) MergedPulls(context.Context, string, string, time.Time) ([]gith
 	return []github.Pull{jobRecordPR}, nil
 }
 
-// candSink is the hk sink of the job-record source: it answers the task's bound
-// job and the job record, and can fail that record read.
-type candSink struct {
-	jobSink
-	jobErr error
-}
-
-func (s *candSink) Job(ctx context.Context, id string) (integrations.JobRecord, error) {
-	if s.jobErr != nil {
-		return integrations.JobRecord{}, s.jobErr
-	}
-	return s.jobSink.Job(ctx, id)
-}
-
-// jobCandFixture is a host with no pane and no reap row: the job record of the
-// task the merged PR carries is the only thing that can name the worktree.
-func jobCandFixture(t *testing.T, rec integrations.JobRecord) (*Service, *candSink, *scriptRunner, *bytes.Buffer) {
+// jobCandFixture is a local host with no pane and no reap row, and a merged PR
+// whose task is bound to job-a: nothing names a worktree until a test does.
+func jobCandFixture(t *testing.T) (*Service, *scriptRunner) {
 	t.Helper()
 	outs := map[string]string{}
 	for k, v := range worktreeOuts("/repo") {
@@ -55,15 +41,13 @@ func jobCandFixture(t *testing.T, rec integrations.JobRecord) (*Service, *candSi
 	outs[key("herdr", "agent", "list")] = `{"result":{"agents":[]}}`
 	outs[key("herdr", "pane", "list")] = `{"result":{"panes":[]}}`
 	run := &scriptRunner{outs: outs}
-	sink := &candSink{jobSink: jobSink{
-		jobs: map[string]string{"4669": "job-a"},
-		recs: map[string]integrations.JobRecord{"job-a": rec},
-	}}
 	s := svc(t, &jobCandGH{}, run)
-	s.Sink = sink
-	out := &bytes.Buffer{}
-	s.Out = out
-	return s, sink, run, out
+	s.Sink = &jobSink{
+		jobs: map[string]string{"4669": "job-a"},
+		recs: map[string]integrations.JobRecord{"job-a": {State: "completed", Host: "local"}},
+	}
+	s.Out = &bytes.Buffer{}
+	return s, run
 }
 
 // reapSummary is the pass summary the service printed: the last "reap" audit
@@ -96,141 +80,61 @@ func summaryCount(t *testing.T, out *bytes.Buffer, key string) int {
 	return int(n)
 }
 
-// jobReach is the summary's job-record source counters.
-func jobReach(t *testing.T, summary map[string]any) (worktrees int, misses map[string]int) {
-	t.Helper()
-	jr, ok := summary["job_records"].(map[string]any)
-	if !ok {
-		t.Fatalf("summary has no job_records: %v", summary)
-	}
-	n, _ := jr["worktrees"].(float64)
-	misses = map[string]int{}
-	raw, _ := jr["misses"].(map[string]any)
-	for k, v := range raw {
-		f, _ := v.(float64)
-		misses[k] = int(f)
-	}
-	return int(n), misses
-}
+// docsJobRecord is a worker's job record in the JSON shape of handoffkeep
+// docs/jobs.md. hk stores no absolute local path, so that shape names no
+// directory: the cwd key is added here so that a decode which still read one
+// would send a host a request for it.
+const docsJobRecord = `{"job_id":"job","task_id":3074,"host":"node-a","state":"completed",
+"role":"implementer","label":"job","family":"anthropic","profile":"sonnet@high","pool":"claude",
+"owner_lane":"desk","parent_lane":"desk","pane_id":"w3:p1",
+"worktree":{"origin":"git@github.com:example/project.git","branch":"wk/job","head":%q},
+"result":{},"owner_node":"","owner_epoch":0,"cwd":%q}`
 
-// Acceptance 1: a merged PR with no pane and no reap row, whose task's job
-// record names host local and cwd /repo.wt, is planned and then removed.
-func TestReapFindsWorktreeThroughJobRecord(t *testing.T) {
-	s, _, run, out := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
-	if err := s.Reap(context.Background(), testRepo, 0, Options{Shadow: true}); err != nil {
-		t.Fatal(err)
-	}
-	row := leadRow(t, s, "remove-worktree")
-	if row == nil || row["result"] != "would-remove" || row["host"] != "local" || row["worktree"] != "/repo.wt" || row["cwd"] != "/repo.wt" || row["source"] != "job-record" {
-		t.Fatalf("plan row: %v", reapLogRows(t, s, "example/project"))
-	}
-	if run.called("git\x00-C\x00/repo\x00worktree\x00remove") {
-		t.Fatal("shadow removed the worktree")
-	}
+// A merged PR's checkout known only from the worktree listing is judged and
+// removed, and no host is asked about a directory from the job record: not by a
+// whole-repo pass, and not by a --pr pass, whose merged-PR stage resolves the
+// PR's binding too and, as before, leaves a wk/ checkout to the whole-repo
+// pass. The pass record counts no job-record source.
+func TestReapJobRecordNamesNoDirectory(t *testing.T) {
+	const recordDir = "/record/job.wt"
+	for _, tc := range []struct {
+		name        string
+		pr, removes int
+	}{{"whole repo", 0, 1}, {"one PR", 40, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, hub, _ := workerFixture(t, workerPR(40, true, "abc123"))
+			var rec integrations.JobRecord
+			if err := json.Unmarshal(fmt.Appendf(nil, docsJobRecord, headSHA, recordDir), &rec); err != nil {
+				t.Fatal(err)
+			}
+			sink := s.Sink.(*jobSink)
+			sink.jobs["3074"], sink.recs["job"] = "job", rec
+			// A request for the record's directory would find a checkout there.
+			hub.wtPaths[recordDir], hub.branches[recordDir] = true, "wk/job"
 
-	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	if !run.called("git\x00-C\x00/repo\x00worktree\x00remove\x00/repo.wt") {
-		t.Fatalf("worktree never removed: %q", run.calls)
-	}
-	if row := leadRow(t, s, "remove-worktree"); row["result"] != "removed" || row["worktree"] != "/repo.wt" {
-		// The plan's own receipt now names the worktree too, so this pass may
-		// credit either source; the first pass is what proves the record did.
-		t.Fatalf("removal row: %v", row)
-	}
-	worktrees, misses := jobReach(t, reapSummary(t, out))
-	if worktrees != 1 || len(misses) != 0 {
-		t.Fatalf("reach = %d %v", worktrees, misses)
-	}
-}
-
-// Acceptance 2: a job record without a cwd is counted as job-without-cwd and
-// nothing is removed.
-func TestReapCountsJobWithoutCwd(t *testing.T) {
-	s, _, run, out := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local"})
-	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	worktrees, misses := jobReach(t, reapSummary(t, out))
-	if worktrees != 0 || misses["job-without-cwd"] != 1 {
-		t.Fatalf("reach = %d %v", worktrees, misses)
-	}
-	if run.called("git\x00-C\x00/repo\x00worktree\x00remove") || run.called("git\x00-C\x00/repo\x00branch\x00-d") {
-		t.Fatalf("removed without a cwd: %q", run.calls)
-	}
-	if row := leadRow(t, s, "remove-worktree"); row != nil {
-		t.Fatalf("remove-worktree row without a cwd: %v", row)
-	}
-}
-
-// Acceptance 3: an hk read error yields no candidate and is never counted as a
-// missing job; the error is reported.
-func TestReapJobRecordReadErrorIsNotAMiss(t *testing.T) {
-	s, sink, run, out := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
-	sink.jobErr = errors.New("hk jobs unreachable")
-	err := s.Reap(context.Background(), testRepo, 0, Options{})
-	if err == nil || !strings.Contains(err.Error(), "hk jobs unreachable") {
-		t.Fatalf("read error not reported: %v", err)
-	}
-	worktrees, misses := jobReach(t, reapSummary(t, out))
-	if worktrees != 0 || misses["job-read-error"] != 1 || misses["no-bound-job"] != 0 || misses["no-job-record"] != 0 {
-		t.Fatalf("reach = %d %v", worktrees, misses)
-	}
-	if run.called("git\x00-C\x00/repo\x00worktree\x00remove") {
-		t.Fatalf("removed on a failed read: %q", run.calls)
-	}
-}
-
-// siblingPR is a second merged PR of the same task, on its own branch: the job's
-// worktree is on feat/x, so this PR must not be offered it.
-var siblingPR = github.Pull{
-	Number: 13, State: "closed", Merged: true,
-	Body:     "Sibling of the same task.\n\nMergewake-Task: 4669\n",
-	Head:     github.Ref{Ref: "feat/y", SHA: "feedfeed"},
-	Base:     github.Ref{Ref: "main"},
-	MergedAt: rfc(time.Now().Add(-8 * 24 * time.Hour)), MergeCommitSHA: "def456",
-}
-
-// siblingGH lists jobRecordPR and its sibling, and counts the revert checks each
-// PR costs.
-type siblingGH struct {
-	jobCandGH
-	reverts map[int]int
-}
-
-func (g *siblingGH) MergedPulls(context.Context, string, string, time.Time) ([]github.Pull, error) {
-	return []github.Pull{jobRecordPR, siblingPR}, nil
-}
-
-func (g *siblingGH) WatchRevert(_ context.Context, _ string, n int, _ string) (*github.Pull, error) {
-	g.reverts[n]++
-	return nil, nil
-}
-
-// Acceptance 4: a job's worktree is offered only to the merged PR whose head
-// branch it is on; a sibling PR of the same task makes no revert check for it and
-// leaves no row.
-func TestReapOffersJobWorktreeOnlyToItsBranchPR(t *testing.T) {
-	s, _, _, out := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
-	gh := &siblingGH{reverts: map[int]int{}}
-	s.GH = gh
-	if err := s.Reap(context.Background(), testRepo, 0, Options{Shadow: true}); err != nil {
-		t.Fatal(err)
-	}
-	if gh.reverts[13] != 0 {
-		t.Fatalf("sibling PR 13 ran the revert check %d times", gh.reverts[13])
-	}
-	if gh.reverts[12] != 1 {
-		t.Fatalf("owner PR 12 revert checks = %d, want 1", gh.reverts[12])
-	}
-	for _, row := range reapLogRows(t, s, "example/project") {
-		if row["pr"] == float64(13) && row["worktree"] == "/repo.wt" {
-			t.Fatalf("sibling PR 13 got the job worktree: %v", row)
-		}
-	}
-	worktrees, misses := jobReach(t, reapSummary(t, out))
-	if worktrees != 1 || len(misses) != 0 {
-		t.Fatalf("reach = %d %v", worktrees, misses)
+			if err := s.Reap(context.Background(), testRepo, tc.pr, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			removes := hub.ops("worktree.remove")
+			if len(removes) != tc.removes || tc.removes == 1 && (removes[0]["cwd"] != workerCwd || removes[0]["expect_head"] != headSHA) {
+				t.Fatalf("removes: %#v", removes)
+			}
+			if rows := workerLogRows(t, s); len(rows) != tc.removes || tc.removes == 1 && (rows[0]["result"] != "removed" || rows[0]["worktree"] != workerCwd) {
+				t.Fatalf("rows: %v", rows)
+			}
+			for _, command := range hub.commands {
+				if sent := fmt.Sprint(command); strings.Contains(sent, recordDir) {
+					t.Fatalf("a host was asked about the record's directory: %s", sent)
+				}
+			}
+			records := auditRows(t, s, testRepo, auditReap)
+			if len(records) != 1 {
+				t.Fatalf("pass records: %v", records)
+			}
+			want := []string{"action", "branches_deleted", "errors", "held", "jobs_archived", "planned", "prs_scanned", "removed", "repo", "shadow", "skipped"}
+			if got := slices.Sorted(maps.Keys(records[0])); !slices.Equal(got, want) {
+				t.Fatalf("pass record fields = %v, want %v", got, want)
+			}
+		})
 	}
 }

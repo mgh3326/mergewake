@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
-	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 // A worktree a prior pass proved gone is recorded as skipped|worktree-gone.
@@ -35,21 +34,6 @@ func TestReapSkipsGoneWorktreeReceiptCandidate(t *testing.T) {
 	}
 }
 
-// The job-record source: the task's job record names /repo.wt, which a prior
-// pass already proved gone. It must not be inspected again.
-func TestReapSkipsGoneWorktreeJobRecordCandidate(t *testing.T) {
-	s, _, run, _ := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
-	seedReapRows(t, s, "example/project",
-		reapReceipt{Action: "remove-worktree", Repo: "example/project", PR: 12, Host: "local", Worktree: "/repo.wt", Cwd: "/repo.wt", Result: "skipped", Reason: "worktree-gone"},
-	)
-	if err := s.Reap(context.Background(), testRepo, 0, Options{Shadow: true}); err != nil {
-		t.Fatal(err)
-	}
-	if run.called("/repo.wt") {
-		t.Fatalf("job-record gone worktree inspected again: %q", run.calls)
-	}
-}
-
 // prDone: a PR whose only named worktree is proved gone is terminal, so the
 // pass must not refetch it from GitHub (the refetch would fail here).
 func TestReapSkipsGoneWorktreeTerminalPR(t *testing.T) {
@@ -67,7 +51,7 @@ func TestReapSkipsGoneWorktreeTerminalPR(t *testing.T) {
 }
 
 // settledLowPR is a merged PR of the same task numbered below jobRecordPR, so
-// reap resolves the shared job for it first. It is on another branch.
+// reap evaluates it first. It is on another branch.
 var settledLowPR = github.Pull{
 	Number: 11, State: "closed", Merged: true,
 	Body:     "Earlier PR of the same task.\n\nMergewake-Task: 4669\n",
@@ -76,24 +60,34 @@ var settledLowPR = github.Pull{
 	MergedAt: rfc(time.Now().Add(-8 * 24 * time.Hour)), MergeCommitSHA: "def456",
 }
 
-// settledLowGH lists settledLowPR beside the job's own PR.
-type settledLowGH struct{ siblingGH }
+// settledLowGH lists settledLowPR beside jobRecordPR, and counts the revert
+// checks each PR costs.
+type settledLowGH struct {
+	jobCandGH
+	reverts map[int]int
+}
 
 func (g *settledLowGH) MergedPulls(context.Context, string, string, time.Time) ([]github.Pull, error) {
 	return []github.Pull{jobRecordPR, settledLowPR}, nil
 }
 
+func (g *settledLowGH) WatchRevert(_ context.Context, _ string, n int, _ string) (*github.Pull, error) {
+	g.reverts[n]++
+	return nil, nil
+}
+
 // A terminal row is per PR. PR 11 already settled /repo.wt (and still has a
-// live receipt, so it is evaluated), but PR 12, whose branch the worktree is
-// on, has no such row: PR 11's settled result must not be reused for PR 12,
-// which still inspects the worktree and is offered it.
+// live receipt, so it is evaluated), but PR 12's own receipt of it is not
+// terminal: PR 11's settled result must not be reused for PR 12, which still
+// inspects the worktree and is offered it.
 func TestReapSettledJobWorktreeIsPerPR(t *testing.T) {
-	s, _, run, _ := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
-	gh := &settledLowGH{siblingGH{reverts: map[int]int{}}}
+	s, run := jobCandFixture(t)
+	gh := &settledLowGH{reverts: map[int]int{}}
 	s.GH = gh
 	seedReapRows(t, s, "example/project",
 		reapReceipt{Action: "remove-worktree", Repo: "example/project", PR: 11, Host: "local", Worktree: "/repo.wt", Cwd: "/repo.wt", Result: "skipped", Reason: "worktree-gone"},
 		reapReceipt{Action: "remove-worktree", Repo: "example/project", PR: 11, Host: "local", Worktree: "/live.wt", Cwd: "/live.wt", Result: "skipped", Reason: "pane-in-use"},
+		reapReceipt{Action: "remove-worktree", Repo: "example/project", PR: 12, Host: "local", Worktree: "/repo.wt", Cwd: "/repo.wt", Result: "skipped", Reason: "pane-in-use"},
 	)
 	if err := s.Reap(context.Background(), testRepo, 0, Options{Shadow: true}); err != nil {
 		t.Fatal(err)

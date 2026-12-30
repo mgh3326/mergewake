@@ -64,15 +64,15 @@ func (f *shareFix) add(host, job, state string) string {
 	path, common := h.root+"/"+job+".wt", h.root+"/project/.git"
 	f.hub.wtPaths[path], f.hub.branches[path], f.hub.commons[path] = true, "wk/"+job, common
 	f.hub.lists[common] = append(f.hub.lists[common], listedRow(path, "wk/"+job))
-	f.sink.recs[job] = integrations.JobRecord{State: state, Host: h.machine, Cwd: path, Label: job}
+	f.sink.recs[job] = integrations.JobRecord{State: state, Host: h.machine, Label: job}
 	return path
 }
 
-// asHKRecord gives job's record the shape hk returns: its task and its
-// checkout's origin and branch, and no directory.
+// asHKRecord gives job's record the shape hk returns for a worker: its task and
+// its checkout's origin and branch.
 func (f *shareFix) asHKRecord(job string) {
 	rec := f.sink.recs[job]
-	rec.Cwd, rec.TaskID = "", new(int64(3074))
+	rec.TaskID = new(int64(3074))
 	rec.Worktree = &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: new("wk/" + job)}
 	f.sink.recs[job] = rec
 }

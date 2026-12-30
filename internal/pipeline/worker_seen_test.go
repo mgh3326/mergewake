@@ -321,7 +321,7 @@ func TestWorkerSeenIncompletePaneScan(t *testing.T) {
 				f.hub.wtPaths[path], f.hub.branches[path], f.hub.commons[path] = true, branch, common
 				f.hub.lists[common] = append(f.hub.lists[common], listedRow(path, branch))
 			}
-			f.sink.recs["c1"] = integrations.JobRecord{State: "claimed", Host: "node-a", Cwd: checkout, Label: "c1"}
+			f.sink.recs["c1"] = integrations.JobRecord{State: "claimed", Host: "node-a", Label: "c1"}
 			// pass runs the stage over a scan that may report errors.
 			pass := func(n, scanFails int) (workerSeenHost, time.Time) {
 				now := f.at(n)

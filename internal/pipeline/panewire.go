@@ -1713,7 +1713,7 @@ func (run *passRun) acceptResult(ctx context.Context, skip func(format string, a
 		// The replacement gets its own finish grace and nudge.
 		run.rj.NudgedAt, run.rj.FinishedSeenAt, run.rj.GoneSeenAt = nil, nil, nil
 		if next.Host != "" || next.PaneID != "" {
-			run.rj.Spawned = fmt.Sprintf("OK pane=%s host=%s cwd=%s", next.PaneID, next.Host, next.Cwd)
+			run.rj.Spawned = fmt.Sprintf("OK pane=%s host=%s", next.PaneID, next.Host)
 		}
 		if err := run.x.saveReviewerJob(run.rj); err != nil {
 			return endPass(run.out, err)
@@ -1918,7 +1918,7 @@ type passRun struct {
 	waitEnd     time.Time
 	spawnErr    error
 	waited      syncWait
-	placement   integrations.JobRecord
+	placement   panePlacement
 	pane        reviewerPane
 	cleanupPane bool
 	keepJob     bool
@@ -2215,7 +2215,7 @@ func (x *panewireExecutor) awaitSyncReviewer(ctx context.Context, plan *passPlan
 		}
 	}
 	if _, placed := spawnPlacement(string(receipt)); !placed && named.PaneID != "" {
-		w.receipt = fmt.Appendf(nil, "OK pane=%s host=%s cwd=%s\n", named.PaneID, named.Host, named.Cwd)
+		w.receipt = fmt.Appendf(nil, "OK pane=%s host=%s\n", named.PaneID, named.Host)
 	}
 	return w, nil
 }

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/mgh3326/mergewake/internal/github"
-	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 // pullLog records every PR a pass asks GitHub for by number. It answers with
@@ -128,12 +127,15 @@ func (g *unlistedPullGH) Pull(ctx context.Context, repo string, pr int) (github.
 
 // Acceptance (hk 6987 rule 2): a merged PR beyond the listing horizon, named by
 // an ordinary reviewer-cleanup row (not a hold), is fetched on the first pass
-// so its bound job's worktree is offered and removed. The stamp it writes keeps
-// the next pass inside the backoff.
+// so its worktree, which a pane names, is offered, and removed once the pane is
+// gone. The stamp the fetch writes keeps the next pass inside the backoff.
 func TestReapReviewerOrdinaryRowFetchesBoundWorktree(t *testing.T) {
-	s, _, run, _ := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
+	s, run := jobCandFixture(t)
 	gh := &unlistedPullGH{}
 	s.GH = gh
+	agents, panes := run.outs[key("herdr", "agent", "list")], run.outs[key("herdr", "pane", "list")]
+	run.outs[key("herdr", "agent", "list")] = `{"result":{"agents":[{"pane_id":"w1:p2","agent_status":"working","cwd":"/repo.wt"}]}}`
+	run.outs[key("herdr", "pane", "list")] = `{"result":{"panes":[{"pane_id":"w1:p2","cwd":"/repo.wt"}]}}`
 	seedReapRows(t, s, testRepo.Name, reapReceipt{Action: "reviewer-cleanup", Repo: testRepo.Name,
 		PR: jobRecordPR.Number, Host: "local", Label: "rv-12", Worktree: "/work/rv-12" + reviewerCheckoutSuffix,
 		Result: "removed", Reason: "pane gone", Time: time.Now().Add(-25 * time.Hour).UTC()})
@@ -143,8 +145,8 @@ func TestReapReviewerOrdinaryRowFetchesBoundWorktree(t *testing.T) {
 	if !gh.fetched(jobRecordPR.Number) {
 		t.Fatalf("ordinary reviewer row's merged PR was not fetched; fetched %v", gh.prs)
 	}
-	if !run.called("git\x00-C\x00/repo\x00worktree\x00remove\x00/repo.wt") {
-		t.Fatalf("bound job's worktree never offered for removal: %q", run.calls)
+	if row := leadRow(t, s, "remove-worktree"); row == nil || row["worktree"] != "/repo.wt" || row["reason"] != "pane-in-use" {
+		t.Fatalf("the merged PR's worktree was never offered: %v", row)
 	}
 	gh.prs = nil
 	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
@@ -152,6 +154,14 @@ func TestReapReviewerOrdinaryRowFetchesBoundWorktree(t *testing.T) {
 	}
 	if gh.fetched(jobRecordPR.Number) {
 		t.Fatalf("PR refetched again inside the backoff; fetched %v", gh.prs)
+	}
+	run.outs[key("herdr", "agent", "list")], run.outs[key("herdr", "pane", "list")] = agents, panes
+	s.Now = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if !run.called("git\x00-C\x00/repo\x00worktree\x00remove\x00/repo.wt") {
+		t.Fatalf("the merged PR's worktree was never removed: %q", run.calls)
 	}
 }
 

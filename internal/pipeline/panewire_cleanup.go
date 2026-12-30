@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/mgh3326/mergewake/internal/fleetevent"
-	"github.com/mgh3326/mergewake/internal/integrations"
 	"github.com/mgh3326/mergewake/internal/reap"
 )
 
@@ -16,17 +15,23 @@ import (
 // the pass must still confirm before its checkout is released.
 type reviewerPane struct {
 	label     string
-	checkout  string                 // local PR-head checkout the spawn named; empty for a spec-placed reviewer
-	head      string                 // PR head the pass reviewed
-	pass      int                    // review pass number
-	placement integrations.JobRecord // host and pane id from this spawn's OK line
-	confirmed bool                   // the OK line named a host and a pane
-	hold      string                 // why the checkout stays; empty when the pass is terminal
+	checkout  string        // local PR-head checkout the spawn named; empty for a spec-placed reviewer
+	head      string        // PR head the pass reviewed
+	pass      int           // review pass number
+	placement panePlacement // where this spawn's OK line says the pane is
+	confirmed bool          // the OK line named a host and a pane
+	hold      string        // why the checkout stays; empty when the pass is terminal
 	// force marks a reviewer its pass replaced (lost result, timeout, or moved
 	// head). The pane is still never closed here: panewire's node owns that.
 	force bool
 	// keepLocalCheckout is set while a pane may still run in the checkout.
 	keepLocalCheckout *bool
+}
+
+// panePlacement is where a spawn put its pane, as the spawn's own answer says
+// it; Cwd and Profile are empty when the answer named none.
+type panePlacement struct {
+	Host, PaneID, Cwd, Profile string
 }
 
 // reviewerPanes is the pane surface the cleanup and the review path read;
@@ -54,7 +59,7 @@ type reviewerCleanup struct {
 // cwd is available in stdout on versions that report it directly. A spawn the
 // hub coordinator placed reports `SPAWNED job=<id> host=<h> profile=<p>
 // pane=<id>` instead, with "none" for a value it does not know.
-func spawnPlacement(stdout string) (integrations.JobRecord, bool) {
+func spawnPlacement(stdout string) (panePlacement, bool) {
 	if v, ok := spawnedPlacement(stdout); ok {
 		return v, true
 	}
@@ -63,7 +68,7 @@ func spawnPlacement(stdout string) (integrations.JobRecord, bool) {
 		if len(fields) < 2 || fields[0] != "OK" || !strings.HasPrefix(fields[1], "pane=") {
 			continue
 		}
-		v := integrations.JobRecord{PaneID: strings.TrimPrefix(fields[1], "pane=")}
+		v := panePlacement{PaneID: strings.TrimPrefix(fields[1], "pane=")}
 		for _, field := range fields[2:] {
 			switch {
 			case strings.HasPrefix(field, "host="):
@@ -99,20 +104,20 @@ func spawnPlacement(stdout string) (integrations.JobRecord, bool) {
 		}
 		return v, v.Host != "" && v.PaneID != ""
 	}
-	return integrations.JobRecord{}, false
+	return panePlacement{}, false
 }
 
 // spawnedPlacement reads the hub coordinator's SPAWNED line. The last such line
 // wins, and a host or pane of "none" is not a placement.
-func spawnedPlacement(stdout string) (integrations.JobRecord, bool) {
-	var v integrations.JobRecord
+func spawnedPlacement(stdout string) (panePlacement, bool) {
+	var v panePlacement
 	found := false
 	for _, line := range strings.Split(stdout, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || fields[0] != "SPAWNED" || !strings.HasPrefix(fields[1], "job=") {
 			continue
 		}
-		v, found = integrations.JobRecord{}, true
+		v, found = panePlacement{}, true
 		for _, field := range fields[2:] {
 			key, value, _ := strings.Cut(field, "=")
 			if value == "none" {
@@ -163,7 +168,7 @@ func (x *panewireExecutor) closeReviewerPane(parent context.Context, p reviewerP
 			c.record("pending-cleanup", "spawn named no host and pane; checkout kept")
 			return
 		}
-		p.placement, p.confirmed = job, true
+		p.placement, p.confirmed = panePlacement{Host: job.Host, PaneID: job.PaneID}, true
 		c.p = p
 		c.row.Host, c.row.Pane = job.Host, job.PaneID
 	}
@@ -177,9 +182,6 @@ func (x *panewireExecutor) closeReviewerPane(parent context.Context, p reviewerP
 		if job.Host != "" && job.Host != p.placement.Host || job.PaneID != "" && job.PaneID != p.placement.PaneID {
 			c.record("kept", "job record and spawn placement disagree")
 			return
-		}
-		if job.Host == p.placement.Host && job.PaneID == p.placement.PaneID && job.Cwd != "" {
-			c.p.placement.Cwd = job.Cwd
 		}
 	}
 	if c.local {
