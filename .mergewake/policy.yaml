@@ -12,6 +12,8 @@ any_ref_workflow: ci-any-ref.yml
 blocking:
   - paths: [internal/reap/**, internal/pipeline/reap*.go]
     reason: Reap closes live panes; a wrong close loses a worker's context that git revert cannot restore
+  - paths: [internal/archive/**, internal/pipeline/archive*.go]
+    reason: The archive deletes a job's source folder after its copy is checked; a wrong check loses the only copy, which git revert cannot restore
   - paths: [internal/policy/**, .mergewake/**, .github/workflows/**]
     reason: Verification controls can admit unsafe actions before recovery
   - paths: [internal/pipeline/watch*.go]
