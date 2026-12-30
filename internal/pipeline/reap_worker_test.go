@@ -809,6 +809,13 @@ func TestReapHandoverRequestsAndRecord(t *testing.T) {
 			ref := g.refs[0].Ref
 			if released {
 				g.refs = nil
+				// Another checkout kept its ref at the very same parent.
+				g.add("foreign", "elsewhere", 2)
+				jobState(s, "foreign", "completed")
+				jobs := s.Sink.(*jobSink).recs
+				other := jobs["foreign"]
+				other.Cwd += "/elsewhere"
+				jobs["foreign"] = other
 				g.pull = []github.Commit{g.commits["snap1"]}
 				ref = "refs/pull/40/head"
 			}
@@ -923,6 +930,17 @@ func TestReapHandoverKeeps(t *testing.T) {
 			if tc.name == "missing" {
 				delete(jobs, "first")
 			}
+			// A released snapshot must not override a refusal for this checkout.
+			switch tc.name {
+			case "active", "task", "absent", "hk":
+				g.add("other", "released", 3)
+				g.refs = g.refs[:1]
+				g.pull = []github.Commit{g.commits["released"]}
+				other := jobs["first"]
+				other.State = "completed"
+				other.TaskID = new(int64(3074))
+				jobs["other"] = other
+			}
 			rows := reapOnce(t, s, testRepo)
 			calls := h.ops("worktree.remove")
 			if len(rows) == 0 || rows[len(rows)-1]["reason"] != tc.reason || len(calls) != tc.calls || g.lists != tc.lists {
@@ -993,13 +1011,22 @@ func TestReapHandoverRetry(t *testing.T) {
 					if len(tried) == 2 {
 						h.removeOutcome = last
 					}
-					h.removeExtra = map[string]any{"snapshot": sha}
+					h.removeExtra = map[string]any{"snapshot": sha, "files": []string{sha + ".txt"}, "files_total": 1}
 				}
 			}
 			rows := reapOnce(t, s, testRepo)
 			want := []string{"snap4", "snap3"}
 			if last == "snapshot-mismatch" {
 				want = append(want, "snap2")
+			}
+			for i, sha := range want[:len(want)-1] {
+				if len(rows) <= 2*i+1 {
+					t.Fatal(rows)
+				}
+				row := rows[2*i+1]
+				if row["snapshot"] != sha || row["reason"] != "snapshot-mismatch" || !reflect.DeepEqual(row["files"], []any{sha + ".txt"}) {
+					t.Fatalf("missing refusal for %s: %v", sha, rows)
+				}
 			}
 			if !reflect.DeepEqual(want, tried) || rows[len(rows)-1]["snapshot"] != want[len(want)-1] {
 				t.Fatalf("%v %v", tried, rows)
@@ -1053,5 +1080,51 @@ func TestReapHandoverShadow(t *testing.T) {
 	rows := reapOnce(t, s, testRepo)
 	if g.lists != 0 || len(h.ops("worktree.remove")) != 0 || len(rows) != 1 || rows[0]["result"] != "would-remove" {
 		t.Fatal(rows)
+	}
+}
+
+func TestReapHandoverRetryRefreshesJob(t *testing.T) {
+	for _, tc := range []struct{ change, reason string }{
+		{"restart", "snapshot-job-active:running"},
+		{"host", "dirty"},
+		{"cwd", "dirty"},
+		{"task", "snapshot-task-mismatch"},
+		{"missing", "dirty"},
+		{"read", "snapshot-unread"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			s, h, g := handoverFix(t)
+			g.add("first", "snap2", 2)
+			sink := s.Sink.(*jobSink)
+			failures := map[string]error{}
+			s.Sink = jobReadErrs{jobSink: sink, errs: failures}
+			h.onRemove = func(args map[string]any) {
+				if args["snapshot"] == nil {
+					return
+				}
+				h.removeOutcome = "snapshot-mismatch"
+				job := sink.recs["first"]
+				switch tc.change {
+				case "restart":
+					job.State = "running"
+				case "host":
+					job.Host = "node-b"
+				case "cwd":
+					job.Cwd += "/other"
+				case "task":
+					job.TaskID = new(int64(8))
+				case "read":
+					failures["first"] = fmt.Errorf("job read failed")
+				}
+				sink.recs["first"] = job
+				if tc.change == "missing" {
+					delete(sink.recs, "first")
+				}
+			}
+			rows := reapOnce(t, s, testRepo)
+			if calls := h.ops("worktree.remove"); len(calls) != 2 || len(rows) != 3 || rows[2]["reason"] != tc.reason || rows[2]["snapshot"] != "snap1" {
+				t.Fatalf("requests %v rows %v", calls, rows)
+			}
+		})
 	}
 }
