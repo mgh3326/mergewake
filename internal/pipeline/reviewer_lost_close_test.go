@@ -121,10 +121,12 @@ func TestLostOverdueReviewerGonePaneCountsAsClosed(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	old := readReviewerJob(t, s, r, 1)
 	hub := lostPaneHub(t, s, runner, old, "working")
-	// The job record still names the pane's cwd, but nothing lists the pane.
-	rec := runner.sink.jobs[old.Label]
-	rec.Cwd = "/repo/" + old.Label
-	runner.sink.jobs[old.Label] = rec
+	// The spawn's answer names the pane's cwd, but nothing lists the pane.
+	old.Spawned = "OK pane=p1 host=node-a cwd=/repo/" + old.Label
+	x := &panewireExecutor{s: s, repo: r, pr: g.pull}
+	if err := x.saveReviewerJob(old); err != nil {
+		t.Fatal(err)
+	}
 	hub.agents["agents"] = []any{}
 	hub.agents["panes"] = []any{}
 	// The pass's detached checkout is still on the node at the reviewed head.

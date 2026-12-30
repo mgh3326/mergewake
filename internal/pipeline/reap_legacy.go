@@ -25,17 +25,17 @@ import (
 // reap.legacy_every per repo (ReapLegacyScheduled); `mergewake reap --legacy`
 // runs one pass by hand.
 //
-// Candidates come from two sources, merged by worktree path. The node's
-// worktree.list names every worktree of a common git dir: the common dirs are
-// those of the worktrees reap already inspects on the host (pane cwds and job
-// cwds) whose origin is the configured repo. The binding reap's job path
-// already uses is the second source: every closed PR of the repo (all time) →
-// its Mergewake-Task → the bound job → the job record's host and cwd. Anything
-// the binding cannot reach (a PR with no trailer, a task with no job, a job
-// with no record) is counted per repo. Removal goes only through the node's
-// guarded worktree.remove: the node decides cleanliness, ignored files and
-// identity at the moment of removal. The listed status only adds two cheap
-// pre-checks, so a dry run never probes the guard.
+// Candidates come from the node's worktree.list, which names every worktree of
+// a common git dir: the common dirs are those of the worktrees reap already
+// inspects on the host (pane cwds) whose origin is the configured repo. The
+// binding reap's job path already uses names no worktree: every closed PR of
+// the repo (all time) → its Mergewake-Task → the bound job → the job record,
+// which lets an unmerged branch find its hk task. Anything the binding cannot
+// reach (a PR with no trailer, a task with no job, a job with no record) is
+// counted per repo. Removal goes only through the node's guarded
+// worktree.remove: the node decides cleanliness, ignored files and identity at
+// the moment of removal. The listed status only adds two cheap pre-checks, so a
+// dry run never probes the guard.
 
 const (
 	legacyAction = "legacy-sweep"
@@ -66,25 +66,19 @@ type legacyTaskReader interface {
 	Task(context.Context, string) (client.Task, error)
 }
 
-// legacyCand is one worktree path on one host: one that some PR's bound job
-// worked in, one the node listed, or both.
+// legacyCand is one worktree the node listed on one host.
 type legacyCand struct {
 	host   string // configured host name
 	cwd    string
-	job    string
-	task   string
-	listed *reap.ListedWorktree // the node's row, nil when only a job reached it
+	listed *reap.ListedWorktree // the node's row
 	main   bool                 // the listed row is its common's main checkout
 }
 
 // legacyReach counts what the binding could not reach, per repo.
 type legacyReach struct {
-	ClosedPRs    int            `json:"closed_prs"`
-	Reached      int            `json:"reached_prs"`
-	Unreachable  map[string]int `json:"unreachable"`
-	BoundJobsBy  map[string]int `json:"bound_jobs_by_host"`
-	Worktrees    int            `json:"worktrees"`
-	boundJobSeen map[string]bool
+	ClosedPRs   int            `json:"closed_prs"`
+	Reached     int            `json:"reached_prs"` // PRs whose bound job has a record
+	Unreachable map[string]int `json:"unreachable"`
 }
 
 func (g *legacyReach) miss(reason string) { g.Unreachable[reason]++ }
@@ -186,7 +180,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 	lastRow := map[string]legacyLast{}
 	for _, rec := range receipts {
 		if legacyRow(rec) {
-			lastRow[legacyKey(rec.Host, filepath.Clean(rec.Worktree))] = legacyLast{sig: withReceiptError(rec.Result+"|"+rec.Reason, rec.Error), result: rec.Result, branch: rec.Branch, head: rec.Head}
+			lastRow[legacyKey(rec.Host, rec.Worktree)] = legacyLast{sig: withReceiptError(rec.Result+"|"+rec.Reason, rec.Error), result: rec.Result, branch: rec.Branch, head: rec.Head}
 		}
 	}
 
@@ -210,8 +204,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 	}
 
 	var errs []error
-	reach := legacyReach{ClosedPRs: len(closed), Unreachable: map[string]int{}, BoundJobsBy: map[string]int{}, boundJobSeen: map[string]bool{}}
-	byHost := map[string]map[string]*legacyCand{} // host name → cwd → candidate
+	reach := legacyReach{ClosedPRs: len(closed), Unreachable: map[string]int{}}
 	records := map[string]*integrations.JobRecord{}
 	bindings := map[int]reapBinding{}
 	jobTasks := map[string]string{}
@@ -253,34 +246,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 			continue
 		}
 		jobTasks[b.Job] = b.Task
-		if rec.Cwd == "" {
-			reach.miss("job-without-cwd")
-			continue
-		}
-		var hostName string
-		for _, h := range s.Config.Hosts {
-			if rec.Host != "" && (h.Name == rec.Host || h.MachineID() == rec.Host) {
-				hostName = h.Name
-			}
-		}
-		if hostName == "" {
-			reach.miss("job-host-unconfigured")
-			continue
-		}
 		reach.Reached++
-		if !reach.boundJobSeen[hostName+"\x00"+b.Job] {
-			reach.boundJobSeen[hostName+"\x00"+b.Job] = true
-			reach.BoundJobsBy[hostName]++
-		}
-		if byHost[hostName] == nil {
-			byHost[hostName] = map[string]*legacyCand{}
-		}
-		c := byHost[hostName][rec.Cwd]
-		if c == nil {
-			c = &legacyCand{host: hostName, cwd: rec.Cwd, job: b.Job, task: b.Task}
-			byHost[hostName][rec.Cwd] = c
-			reach.Worktrees++
-		}
 	}
 	if e := s.Print(map[string]any{"action": legacyAction + "-reach", "repo": r.Name, "reach": reach}); e != nil {
 		errs = append(errs, e)
@@ -300,7 +266,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 		tally := legacyTally{}
 		hs, hostErrs := s.reapScanHost(ctx, hub, h)
 		errs = append(errs, hostErrs...)
-		items, found := sweep.enumerate(ctx, hs, byHost[h.Name], &errs)
+		items, found := sweep.enumerate(ctx, hs, &errs)
 		paths := make([]string, 0, len(items))
 		for p := range items {
 			paths = append(paths, p)
@@ -314,7 +280,7 @@ func (s *Service) ReapLegacy(ctx context.Context, r config.Repo, host string, o 
 		}
 		found.Candidates = len(items) - tally.count("out-of-scope")
 		summary := map[string]any{"action": legacyAction + "-summary", "repo": r.Name, "host": h.Name, "apply": acting,
-			"worktrees": len(byHost[h.Name]), "bound_jobs": reach.BoundJobsBy[h.Name], "results": tally,
+			"results": tally,
 			"listing": found.Listing, "commons": found.Commons, "commons_not_found": found.NotFound, "listed": found.Listed,
 			"candidates": found.Candidates, "would_remove": tally.count("would-remove"), "kept_by_reason": tally["kept"]}
 		if e := s.Print(summary); e != nil {
@@ -342,38 +308,9 @@ func openBranches(open []github.Pull, repo string) map[string]bool {
 	return out
 }
 
-func legacyKey(host, path string) string { return host + "\x00" + path }
-
-// receiptPath is the one normalization every legacy-sweep receipt key goes
-// through: receipts are keyed by legacyKey(host, receiptPath(...)). The path
-// is the worktree root when it is known — an inspected wt.Path or a listed
-// row. gone reports a path inspection found missing, reachable only through a
-// job cwd that may sit inside the worktree: it resolves to the nearest
-// ancestor whose newest receipt is terminal — the finished worktree root
-// earlier sweeps saw. A nearer row that is not terminal means the path sits
-// under a live worktree's subtree, so the gone row keys the path itself
-// rather than overwriting that worktree's signature. A known root never
-// resolves to an ancestor: a fresh checkout must not inherit the rows of a
-// worktree above it.
-func (w *legacySweep) receiptPath(host, path string, gone bool) string {
-	p := filepath.Clean(path)
-	if gone {
-		for q := filepath.Dir(p); ; {
-			if l, ok := w.lastRow[legacyKey(host, q)]; ok {
-				if l.result == "removed" || l.result == "refused" {
-					return q
-				}
-				break
-			}
-			parent := filepath.Dir(q)
-			if parent == q {
-				break
-			}
-			q = parent
-		}
-	}
-	return p
-}
+// legacyKey keys one worktree's receipts: the host and the cleaned worktree
+// root, as the node listed or inspected it.
+func legacyKey(host, path string) string { return host + "\x00" + filepath.Clean(path) }
 
 // checkoutField reports whether a receipt's recorded branch or head matches
 // the candidate's. A receipt that never recorded the field is a wildcard —
@@ -434,44 +371,18 @@ type legacyFound struct {
 	Candidates int    // worktrees evaluated, out-of-scope ones excluded
 }
 
-// enumerate merges the host's two candidate sources by worktree path: the
-// job-bound cwds, and every worktree worktree.list names under the common git
-// dirs of the configured repo that reap sees on the host. A job cwd inside a
-// worktree is keyed by the worktree root the node reports.
-func (w *legacySweep) enumerate(ctx context.Context, hs *reapHost, bound map[string]*legacyCand, errs *[]error) (map[string]*legacyCand, legacyFound) {
+// enumerate lists the host's candidates: every worktree worktree.list names
+// under the common git dirs of the configured repo that reap sees on the host.
+func (w *legacySweep) enumerate(ctx context.Context, hs *reapHost, errs *[]error) (map[string]*legacyCand, legacyFound) {
 	found := legacyFound{Listing: "unavailable"}
 	items := map[string]*legacyCand{}
 	if hs == nil || hs.failed {
-		for cwd, c := range bound {
-			items[cwd] = c
-		}
 		return items, found
 	}
 	commons := map[string]bool{}
-	note := func(t *reap.Worktree) {
+	for _, t := range hs.trees {
 		if t != nil && t.Common != "" && strings.EqualFold(t.Repo, w.r.Name) {
 			commons[t.Common] = true
-		}
-	}
-	for _, t := range hs.trees {
-		note(t)
-	}
-	cwds := make([]string, 0, len(bound))
-	for cwd := range bound {
-		cwds = append(cwds, cwd)
-	}
-	sort.Strings(cwds)
-	for _, cwd := range cwds {
-		c := bound[cwd]
-		t, e := hs.ops.Inspect(ctx, cwd)
-		if e != nil || t == nil {
-			items[cwd] = c // evaluate reports it
-			continue
-		}
-		note(t)
-		if prev := items[t.Path]; prev == nil {
-			c.cwd = t.Path
-			items[t.Path] = c
 		}
 	}
 	found.Commons = len(commons)
@@ -518,14 +429,10 @@ func (w *legacySweep) candidate(ctx context.Context, hs *reapHost, c *legacyCand
 	// own: neither is inspected again — but only for the checkout the terminal
 	// row names. The listed row carries branch and head, so a replacement at
 	// the same path falls through to evaluate, which inspects and repeats the
-	// check by the worktree root, which is what rows are keyed by when the cwd
-	// sits inside the worktree. Without a listed row the identity is unknown
-	// and evaluate decides after inspecting.
-	if c.listed != nil {
-		if prior := w.prior(c.host, c.cwd, c.listed.Branch, c.listed.Head); prior != "" {
-			tally.add("already-"+prior, "")
-			return nil
-		}
+	// check by the worktree root the node reports.
+	if prior := w.prior(c.host, c.cwd, c.listed.Branch, c.listed.Head); prior != "" {
+		tally.add("already-"+prior, "")
+		return nil
 	}
 	// The main checkout and reviewer checkouts are never this sweep's, and a
 	// worker worktree (wk/<job>) belongs to the worker-worktree pass: its
@@ -534,14 +441,14 @@ func (w *legacySweep) candidate(ctx context.Context, hs *reapHost, c *legacyCand
 	case c.main:
 		tally.add("out-of-scope", "main-checkout")
 		return nil
-	case c.listed != nil && strings.HasPrefix(filepath.Base(c.cwd), "mwr-"):
+	case strings.HasPrefix(filepath.Base(c.cwd), "mwr-"):
 		tally.add("out-of-scope", "reviewer-checkout")
 		return nil
-	case c.listed != nil && strings.HasPrefix(c.listed.Branch, workerBranchPrefix):
+	case strings.HasPrefix(c.listed.Branch, workerBranchPrefix):
 		tally.add("out-of-scope", "worker-worktree")
 		return nil
 	}
-	rec := reapReceipt{Action: legacyAction, Repo: w.r.Name, Host: c.host, Cwd: c.cwd, Worktree: c.cwd, Job: c.job, Task: c.task}
+	rec := reapReceipt{Action: legacyAction, Repo: w.r.Name, Host: c.host, Cwd: c.cwd, Worktree: c.cwd}
 	var errs []error
 	switch skip := w.evaluate(ctx, hs, c, &rec, &errs); skip {
 	case "":
@@ -559,21 +466,6 @@ func (w *legacySweep) candidate(ctx context.Context, hs *reapHost, c *legacyCand
 	return errs
 }
 
-// terminal is "removed" or "refused" when the path's newest row is final for
-// the path itself, whatever checkout it named. It is the gone case's
-// suppression: a path an earlier sweep finished cannot be listed any more, and
-// inspection of it has no branch or head to bind a row to — but a bound job's
-// cwd can still reach it, so a remove that was recorded once must not be
-// re-recorded as kept/gone on every sweep. path is already a receipt key:
-// evaluate resolves a gone job cwd to its worktree root before calling.
-func (w *legacySweep) terminal(host, path string) string {
-	switch l := w.lastRow[legacyKey(host, w.receiptPath(host, path, false))]; l.result {
-	case "removed", "refused":
-		return l.result
-	}
-	return ""
-}
-
 // prior is "removed" or "refused" when the worktree's newest row is final for
 // this checkout: a terminal row suppresses only the branch and head it
 // recorded, so a different checkout at the same path is evaluated again. A
@@ -582,7 +474,7 @@ func (w *legacySweep) terminal(host, path string) string {
 // once; a candidate with an empty field is a different checkout, not a
 // wildcard.
 func (w *legacySweep) prior(host, path, branch, head string) string {
-	l, ok := w.lastRow[legacyKey(host, w.receiptPath(host, path, false))]
+	l, ok := w.lastRow[legacyKey(host, path)]
 	if !ok || (l.result != "removed" && l.result != "refused") {
 		return ""
 	}
@@ -602,7 +494,7 @@ func (w *legacySweep) prior(host, path, branch, head string) string {
 // the operator reviews before the apply.
 func (w *legacySweep) note(v reapReceipt) error {
 	v.Time = w.s.now().UTC()
-	key, sig := legacyKey(v.Host, w.receiptPath(v.Host, v.Worktree, false)), withReceiptError(v.Result+"|"+v.Reason, v.Error)
+	key, sig := legacyKey(v.Host, v.Worktree), withReceiptError(v.Result+"|"+v.Reason, v.Error)
 	prev := w.lastRow[key]
 	repeat := prev.sig == sig && checkoutField(prev.branch, v.Branch) && checkoutField(prev.head, v.Head)
 	w.lastRow[key] = legacyLast{sig: sig, result: v.Result, branch: v.Branch, head: v.Head}
@@ -623,14 +515,9 @@ func (w *legacySweep) note(v reapReceipt) error {
 // cheap rules come before GitHub calls and the node is asked last. It returns
 // a non-empty skip for a worktree that gets no row: "reviewer-checkout" is out
 // of scope, "already-removed" and "already-refused" are final rows of an
-// earlier run found under the inspected worktree root, or — when inspection
-// reports a path gone, so there is no identity to compare — at the path itself.
+// earlier run found under the inspected worktree root.
 func (w *legacySweep) evaluate(ctx context.Context, hs *reapHost, c *legacyCand, rec *reapReceipt, errs *[]error) (skip string) {
 	keep := func(reason string) { rec.Result, rec.Reason = "kept", reason }
-	if hs == nil || hs.failed {
-		keep("host-unreadable")
-		return ""
-	}
 	wt, e := hs.ops.Inspect(ctx, c.cwd)
 	switch {
 	case e != nil:
@@ -639,22 +526,9 @@ func (w *legacySweep) evaluate(ctx context.Context, hs *reapHost, c *legacyCand,
 		*errs = append(*errs, hostUnreachableFailure(c.host, fmt.Errorf("%s %s: %w", c.host, c.cwd, e)))
 		return ""
 	case wt == nil:
-		// Inspection has no identity to bind a row to. The candidate's path
-		// may be a job cwd inside the gone worktree, so the receipt key is the
-		// nearest ancestor whose newest row is terminal — the worktree root
-		// earlier sweeps saw. A path an earlier sweep finished, reached again
-		// only through a stale job cwd, is quiet: it is tallied, not
-		// re-recorded, on every sweep. A listed path was already matched
-		// against its listed identity by candidate. A gone row names the
-		// path, not a checkout, so it carries no branch or head. A listed
-		// path is a known worktree root and keys itself; only an unlisted
-		// job cwd may resolve to an ancestor's receipt.
-		rec.Worktree = w.receiptPath(c.host, c.cwd, c.listed == nil)
-		if c.listed == nil {
-			if prior := w.terminal(c.host, rec.Worktree); prior != "" {
-				return "already-" + prior
-			}
-		}
+		// Inspection has no identity to bind a row to: a gone row names the
+		// path, not a checkout, so it carries no branch or head.
+		rec.Worktree = filepath.Clean(c.cwd)
 		rec.Branch, rec.Head = "", ""
 		keep("gone")
 		return ""
@@ -667,8 +541,7 @@ func (w *legacySweep) evaluate(ctx context.Context, hs *reapHost, c *legacyCand,
 		return "worker-worktree"
 	}
 	rec.Worktree, rec.Branch, rec.Head = wt.Path, wt.Branch, wt.Head
-	// Rows are keyed by the worktree root the node reported, which differs from
-	// the job's cwd when the job worked in a subdirectory.
+	// Rows are keyed by the worktree root the node reported.
 	if prior := w.prior(c.host, wt.Path, wt.Branch, wt.Head); prior != "" {
 		return "already-" + prior
 	}
@@ -723,15 +596,13 @@ func (w *legacySweep) merged(ctx context.Context, hs *reapHost, l *reap.ListedWo
 	keep := func(reason string) { rec.Result, rec.Reason = "kept", reason }
 	// The node's listed status is a cheap pre-check before any GitHub call; the
 	// guarded removal still decides at the moment of removal.
-	if l != nil {
-		switch {
-		case l.Status.Error != "":
-			keep("status-error")
-			return
-		case l.Status.Dirty || l.Status.Untracked > 0:
-			keep("dirty")
-			return
-		}
+	switch {
+	case l.Status.Error != "":
+		keep("status-error")
+		return
+	case l.Status.Dirty || l.Status.Untracked > 0:
+		keep("dirty")
+		return
 	}
 	// Every commit in the worktree must already be in the merged PR or in the
 	// base: the PR head itself, or an ancestor of it or of the base.
@@ -878,17 +749,15 @@ func (w *legacySweep) unmerged(ctx context.Context, hs *reapHost, c *legacyCand,
 	keep := func(reason string) { rec.Result, rec.Reason = "kept", reason }
 	// The node's listed status is a cheap pre-check before any hk read; the
 	// guarded removal still decides at the moment of removal.
-	if l := c.listed; l != nil {
-		switch {
-		case l.Status.Error != "":
-			keep("status-error")
-			return
-		case l.Status.Dirty || l.Status.Untracked > 0:
-			keep("local-only")
-			return
-		}
+	switch l := c.listed; {
+	case l.Status.Error != "":
+		keep("status-error")
+		return
+	case l.Status.Dirty || l.Status.Untracked > 0:
+		keep("local-only")
+		return
 	}
-	id := w.taskFor(hs.host, c, wt, p)
+	id := w.taskFor(hs.host, wt, p)
 	if id == "" {
 		keep("no-task")
 		return
@@ -958,11 +827,11 @@ func (w *legacySweep) unmerged(ctx context.Context, hs *reapHost, c *legacyCand,
 
 // taskFor names the hk task a worktree belongs to on host. Every positive
 // identification counts — the closed PR's Mergewake-Task trailer, a bound
-// job's trailer task, and each job record whose worktree or cwd is this path
+// job's trailer task, and each job record whose recorded worktree is this one
 // on this host (its own task_id or the task that bound it this pass). It
 // returns "" unless all of them name exactly one task: no identification, or
 // identifications that disagree, keep the worktree.
-func (w *legacySweep) taskFor(host reap.Host, c *legacyCand, wt *reap.Worktree, p *github.Pull) string {
+func (w *legacySweep) taskFor(host reap.Host, wt *reap.Worktree, p *github.Pull) string {
 	var ids []string
 	seen := map[string]bool{}
 	addID := func(id string) {
@@ -993,11 +862,8 @@ func (w *legacySweep) taskFor(host reap.Host, c *legacyCand, wt *reap.Worktree, 
 		boundJob = b.Job
 		addJob(b.Job)
 	}
-	if c.job != "" {
-		addJob(c.job)
-	}
 	for _, job := range sortedJobIDs(w.jobRecs) {
-		if job != c.job && job != boundJob {
+		if job != boundJob {
 			addJob(job)
 		}
 	}
@@ -1007,36 +873,21 @@ func (w *legacySweep) taskFor(host reap.Host, c *legacyCand, wt *reap.Worktree, 
 	return ""
 }
 
-// jobRecordNames reports whether the job record's cwd or recorded worktree is
-// this worktree on this host: the record must name the host the job ran on —
-// absolute paths and branch-head pairs collide across hosts. A record that
-// carries a recorded worktree must agree with it on branch and repo before
-// its cwd may name the path: worktree paths get reused, and a record from a
-// checkout that has since moved to another branch or repo is not this
-// worktree's. The recorded head is spawn-time and legitimately advances as
-// the job commits, so it confirms a match but never vetoes one.
+// jobRecordNames reports whether the job record's recorded worktree is this
+// worktree on this host: the record must name the host the job ran on —
+// branch-head pairs collide across hosts — and its recorded worktree must
+// agree on branch, repo and head. The recorded head is spawn-time, so a record
+// whose job has committed since no longer names the worktree.
 func jobRecordNames(rec *integrations.JobRecord, wt *reap.Worktree, host reap.Host) bool {
 	if rec.Host == "" || (rec.Host != host.Name && rec.Host != host.MachineID()) {
 		return false
 	}
-	cwdMatch := func() bool {
-		if rec.Cwd == "" {
-			return false
-		}
-		cwd, path := filepath.Clean(rec.Cwd), filepath.Clean(wt.Path)
-		return cwd == path || strings.HasPrefix(cwd, path+string(filepath.Separator))
+	jw := rec.Worktree
+	if jw == nil || jw.Branch == nil || *jw.Branch == "" || *jw.Branch != wt.Branch {
+		return false
 	}
-	if jw := rec.Worktree; jw != nil {
-		if jw.Branch == nil || *jw.Branch == "" || *jw.Branch != wt.Branch {
-			return false
-		}
-		origin := reap.RepoFromRemote(jw.Origin)
-		if origin == "" || !strings.EqualFold(origin, wt.Repo) {
-			return false
-		}
-		return cwdMatch() || (jw.Head != "" && jw.Head == wt.Head)
-	}
-	return cwdMatch()
+	origin := reap.RepoFromRemote(jw.Origin)
+	return origin != "" && strings.EqualFold(origin, wt.Repo) && jw.Head != "" && jw.Head == wt.Head
 }
 
 func sortedJobIDs(recs map[string]*integrations.JobRecord) []string {

@@ -177,7 +177,7 @@ func TestReapReviewerFinal_F_TerminalLabelLocalCheckout(t *testing.T) {
 				f.run.outs[key("git", "-C", path, "status", "--porcelain")] = " M tool.go\n"
 			}
 			f.hub.detached[cwd] = true
-			f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5", Cwd: cwd}
+			f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5"}
 			old := reviewerNow.Add(-4 * 24 * time.Hour)
 			seedReapRows(t, f.s, testRepo.Name,
 				reapReceipt{Time: old, Action: "reviewer-reap", Repo: testRepo.Name, PR: 12, Label: label, Host: "node", Result: "skipped", Reason: "pane already gone"},

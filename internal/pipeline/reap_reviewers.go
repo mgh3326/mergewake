@@ -1520,8 +1520,8 @@ func (w *reviewerSweep) visit(ctx context.Context, c reviewerCandidate) {
 			}
 		}
 	}
-	cwd := job.Cwd
-	if cwd == "" && hs != nil {
+	var cwd string
+	if hs != nil {
 		cwd = w.remote[l.name][hs.host.Name]
 		if cwd == "" {
 			cwd = w.remote[l.name][hs.host.MachineID()]

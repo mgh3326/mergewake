@@ -199,7 +199,7 @@ func TestReapJobBoundLeadKeepsWorktreeCleanup(t *testing.T) {
 	s := svc(t, gh, r)
 	s.Sink = &jobSink{
 		jobs: map[string]string{"2497": "wk-7"},
-		recs: map[string]integrations.JobRecord{"wk-7": {State: "spawned", Label: "wk-7", Host: "local", PaneID: "w1:p1", Cwd: "/repo.wt"}},
+		recs: map[string]integrations.JobRecord{"wk-7": {State: "spawned", Label: "wk-7", Host: "local", PaneID: "w1:p1"}},
 	}
 	merged := *parsedTime(*pr.MergedAt)
 	s.Now = func() time.Time { return merged.Add(time.Hour) }

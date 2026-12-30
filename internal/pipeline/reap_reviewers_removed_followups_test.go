@@ -97,7 +97,7 @@ func TestReapReviewerRemovedProbesStayWithinHostAllowance(t *testing.T) {
 		label := reviewerLabelFor(100+i, time.Hour)
 		path := "/work/" + label + reviewerCheckoutSuffix
 		paths[path] = true
-		f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host, Cwd: path}
+		f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: host}
 		rows = append(rows,
 			reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: 100 + i, Host: host, Label: label, Result: "abandoned", Reason: "abandoned by the sweep"},
 			reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: 100 + i, Host: host, Label: label, Worktree: path, Cwd: path, Result: "removed"},

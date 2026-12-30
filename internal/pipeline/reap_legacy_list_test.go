@@ -233,23 +233,8 @@ func TestLegacyListApplyRemovesOnlyThroughGuardedRemove(t *testing.T) {
 	}
 }
 
-// A worktree both source reach is one candidate: the listed row and the job
-// binding merge by path, and the receipt keeps the job.
-func TestLegacyListMergesWithJobBoundCandidate(t *testing.T) {
-	s, hub, _ := legacyFixture(t)
-	hub.lists = map[string][]map[string]any{listCommon: {listedRow(legacyCwd, "feat/x")}}
-	if err := s.ReapLegacy(context.Background(), testRepo, "", plan()); err != nil {
-		t.Fatal(err)
-	}
-	row := legacyOnly(t, s)
-	wantRow(t, row, "would-remove", legacyGuardNote)
-	if row["job"] != "job-a" || row["task"] != "3074" {
-		t.Fatalf("lost the job binding: %v", row)
-	}
-}
-
-// A common the node does not accept is counted, not an error, and the job
-// binding still finds its worktree.
+// A common the node does not accept is counted, not an error, and none of its
+// worktrees is a candidate.
 func TestLegacyListCountsCommonNotFound(t *testing.T) {
 	s, hub, _ := legacyFixture(t)
 	hub.listErr = map[string]string{listCommon: "invalid_args"}
@@ -258,7 +243,9 @@ func TestLegacyListCountsCommonNotFound(t *testing.T) {
 	if err := s.ReapLegacy(context.Background(), testRepo, "", plan()); err != nil {
 		t.Fatal(err)
 	}
-	wantRow(t, legacyOnly(t, s), "would-remove", legacyGuardNote)
+	if rows := legacyRows(t, s); len(rows) != 0 {
+		t.Fatalf("rows for an unlisted common: %v", rows)
+	}
 	if sum := summaryOf(t, out.String()); sum["commons"] != float64(1) || sum["commons_not_found"] != float64(1) || sum["listed"] != float64(0) {
 		t.Fatalf("summary: %v", sum)
 	}

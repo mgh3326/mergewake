@@ -47,7 +47,7 @@ func budgetWorkerFix(t *testing.T, workers int, budget string, step time.Duratio
 		path := "/work/" + job + ".wt"
 		hub.wtPaths[path], hub.branches[path], hub.commons[path] = true, "wk/"+job, common
 		rows = append(rows, listedRow(path, "wk/"+job))
-		f.sink.recs[job] = integrations.JobRecord{State: "claimed", Host: "node-a", Cwd: path, Label: job}
+		f.sink.recs[job] = integrations.JobRecord{State: "claimed", Host: "node-a", Label: job}
 	}
 	hub.lists = map[string][]map[string]any{common: rows}
 	f.s.Config.Hosts[0].WorkRoot = "/work"

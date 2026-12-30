@@ -5,8 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/mgh3326/mergewake/internal/integrations"
 )
 
 // sshTransport is what the runner returns when ssh itself fails (exit 255): git
@@ -57,19 +55,5 @@ func TestReapTransientInspectIsRetriedNotGone(t *testing.T) {
 	}
 	if countCalls(r, revParseOf("/live.wt")) <= first {
 		t.Fatalf("worktree not inspected again on the next pass: %q", r.calls)
-	}
-}
-
-// A pane scan whose inspect fails must not cache a nil that the job-record
-// source reads as job-worktree-gone: the job's worktree is still unknown, so
-// the pass reports the failure instead of treating the worktree as gone.
-func TestJobRecordAfterFailedScanIsNotGone(t *testing.T) {
-	s, _, run, _ := jobCandFixture(t, integrations.JobRecord{State: "completed", Host: "local", Cwd: "/repo.wt"})
-	_, panes := paneJSON("/repo")
-	run.outs[key("herdr", "pane", "list")] = panes
-	run.errs = map[string]error{revParseOf("/repo.wt"): sshTransport}
-	err := s.Reap(context.Background(), testRepo, 0, Options{Shadow: true})
-	if err == nil || !strings.Contains(err.Error(), "worktree /repo.wt") {
-		t.Fatalf("job worktree after a failed scan = %v, want a job-worktree error", err)
 	}
 }

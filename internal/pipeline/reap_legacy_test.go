@@ -3,7 +3,10 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,11 +86,14 @@ func legacyPR(number int, daysAgo int, merged bool) github.Pull {
 
 // legacyFixture is a hub host node-a holding one linked worktree of the repo at
 // legacyCwd, on branch feat/x at headSHA, with no pane in it, and PR 40 merged
-// 20 days ago; hk binds task 3074 to job job-a, which ran in that worktree.
+// 20 days ago; hk binds task 3074 to job job-a, whose record names that
+// worktree's branch and head. The node lists the worktree: the one pane sits in
+// /repo.wt, another worktree of the repo, so the sweep sees their common.
 func legacyFixture(t *testing.T) (*Service, *fakeReapHub, *legacyGH) {
 	t.Helper()
 	hub := newFakeReapHub()
-	hub.agents = map[string]any{"machine_id": "node-a", "state": "connected", "agents": []any{}, "panes": []any{}, "panes_ok": true}
+	hub.agents = map[string]any{"machine_id": "node-a", "state": "connected", "agents": []any{}, "panes": []any{map[string]any{"pane_id": "w1:p1", "agent_status": "idle", "cwd": "/repo.wt"}}, "panes_ok": true}
+	hub.lists = map[string][]map[string]any{listCommon: {listedRow(legacyCwd, "feat/x")}}
 	hub.wtPaths = map[string]bool{legacyCwd: true}
 	hub.branches = map[string]string{legacyCwd: "feat/x"}
 	s, _ := hubSvc(t, hub, &scriptRunner{})
@@ -95,9 +101,24 @@ func legacyFixture(t *testing.T) (*Service, *fakeReapHub, *legacyGH) {
 	s.GH = gh
 	s.Sink = &jobSink{
 		jobs: map[string]string{"3074": "job-a"},
-		recs: map[string]integrations.JobRecord{"job-a": {State: "completed", Host: "node-a", Cwd: legacyCwd, Label: "job-a"}},
+		recs: map[string]integrations.JobRecord{"job-a": {State: "completed", Host: "node-a", Label: "job-a",
+			Worktree: recordedAt("feat/x")}},
 	}
 	return s, hub, gh
+}
+
+// recordedAt is the checkout a job record names: the repo's origin, a branch
+// and headSHA.
+func recordedAt(branch string) *integrations.JobWorktree {
+	return &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: &branch, Head: headSHA}
+}
+
+// relist makes the node list legacyCwd at branch and head, as it does once the
+// checkout there changes.
+func relist(hub *fakeReapHub, branch, head string) {
+	row := listedRow(legacyCwd, branch)
+	row["head"], row["detached"] = head, branch == ""
+	hub.lists[listCommon] = []map[string]any{row}
 }
 
 // legacyRows are the legacy-sweep rows of reap.jsonl.
@@ -334,6 +355,7 @@ func TestLegacySweepTerminalReceiptBindsCheckoutIdentity(t *testing.T) {
 	// A replacement on another branch at the same path is evaluated: its row
 	// says kept/no-task, not already-removed.
 	hub.branches = map[string]string{legacyCwd: "feat/y"}
+	relist(hub, "feat/y", headSHA)
 	if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
 		t.Fatal(err)
 	}
@@ -354,6 +376,7 @@ func TestLegacySweepTerminalReceiptBindsCheckoutIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub2.wtHead = "ffff9999"
+	relist(hub2, "feat/x", "ffff9999")
 	if err := s2.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
 		t.Fatal(err)
 	}
@@ -385,87 +408,6 @@ func TestLegacySweepTerminalReceiptWithoutHeadStillMatches(t *testing.T) {
 	}
 	if n := len(hub.ops("worktree.remove")); n != 0 {
 		t.Fatalf("worktree.remove calls: %d", n)
-	}
-}
-
-// A path an earlier sweep removed is quiet on later sweeps even though a bound
-// job's cwd still reaches it: the worktree is no longer listed and inspection
-// reports it gone, so there is nothing new to journal.
-func TestLegacySweepGonePathReachedByJobCwdWritesNoRow(t *testing.T) {
-	s, hub, _ := legacyFixture(t)
-	// A pane outside the worktree makes its common discoverable, so the first
-	// sweep lists the worktree; the later ones find it gone and unlisted.
-	hub.wtPaths["/repo.wt"] = true
-	pane := []any{map[string]any{"pane_id": "w3:p1", "agent_status": "idle", "cwd": "/repo.wt"}}
-	hub.agents["panes"], hub.agents["agents"] = pane, pane
-	hub.lists = map[string][]map[string]any{listCommon: {listedRow(legacyCwd, "feat/x")}}
-	if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
-		t.Fatal(err)
-	}
-	wantRow(t, legacyOnly(t, s), "removed", "")
-	if n := len(hub.ops("worktree.remove")); n != 1 {
-		t.Fatalf("worktree.remove calls: %d", n)
-	}
-	// The node removed it: it is no longer listed and no longer inspects,
-	// while the finished job's cwd still names the path.
-	delete(hub.wtPaths, legacyCwd)
-	hub.lists[listCommon] = nil
-	for i := 0; i < 2; i++ {
-		var out strings.Builder
-		s.Out = &out
-		if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
-			t.Fatal(err)
-		}
-		if rows := legacyRows(t, s); len(rows) != 1 {
-			t.Fatalf("sweep %d wrote a row for a removed path: %v", i+2, rows)
-		}
-		results, _ := summaryOf(t, out.String())["results"].(map[string]any)
-		if _, ok := results["already-removed"].(map[string]any); !ok {
-			t.Fatalf("sweep %d did not tally the gone path as already-removed: %s", i+2, out.String())
-		}
-	}
-	if n := len(hub.ops("worktree.remove")); n != 1 {
-		t.Fatalf("worktree.remove calls after reruns: %d", n)
-	}
-}
-
-// A bound job's cwd inside a removed worktree resolves to the worktree root's
-// receipt: once the node removes it, the gone subdirectory path is tallied
-// already-removed and no kept/gone row is journaled, on every sweep.
-func TestLegacySweepGoneSubdirectoryJobCwdStaysQuiet(t *testing.T) {
-	s, hub, _ := legacyFixture(t)
-	sub := legacyCwd + "/sub"
-	hub.wtPaths[sub] = true
-	hub.tops = map[string]string{sub: legacyCwd}
-	s.Sink.(*jobSink).recs["job-a"] = integrations.JobRecord{Host: "node-a", Cwd: sub, Label: "job-a"}
-	if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
-		t.Fatal(err)
-	}
-	wantRow(t, legacyOnly(t, s), "removed", "")
-	if n := len(hub.ops("worktree.remove")); n != 1 {
-		t.Fatalf("worktree.remove calls: %d", n)
-	}
-	// The node removed the worktree: neither the root nor the job's cwd
-	// inside it inspects any more, while the finished job's cwd still names
-	// the subdirectory.
-	delete(hub.wtPaths, legacyCwd)
-	delete(hub.wtPaths, sub)
-	for i := 0; i < 2; i++ {
-		var out strings.Builder
-		s.Out = &out
-		if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
-			t.Fatal(err)
-		}
-		if rows := legacyRows(t, s); len(rows) != 1 {
-			t.Fatalf("sweep %d wrote a row for a removed path: %v", i+2, rows)
-		}
-		results, _ := summaryOf(t, out.String())["results"].(map[string]any)
-		if _, ok := results["already-removed"].(map[string]any); !ok {
-			t.Fatalf("sweep %d did not tally the gone path as already-removed: %s", i+2, out.String())
-		}
-	}
-	if n := len(hub.ops("worktree.remove")); n != 1 {
-		t.Fatalf("worktree.remove calls after reruns: %d", n)
 	}
 }
 
@@ -532,6 +474,7 @@ func TestLegacySweepDetachedCheckoutAtTerminalPathIsEvaluated(t *testing.T) {
 	wantRow(t, legacyOnly(t, s), "removed", "")
 	// The path now holds a detached checkout: no branch, same head.
 	hub.detached = map[string]bool{legacyCwd: true}
+	relist(hub, "", headSHA)
 	if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
 		t.Fatal(err)
 	}
@@ -540,44 +483,6 @@ func TestLegacySweepDetachedCheckoutAtTerminalPathIsEvaluated(t *testing.T) {
 		t.Fatalf("detached checkout suppressed or unrecorded: %v", rows)
 	}
 	wantRow(t, rows[1], "kept", "detached")
-}
-
-// A gone job cwd under a worktree whose newest row is not terminal keys
-// itself: it must not resolve to the live ancestor and overwrite that
-// worktree's signature, or the two candidates would journal rows every
-// sweep and the ancestor would be falsely recorded as gone.
-func TestLegacySweepGoneJobCwdUnderKeptWorktreeKeysItself(t *testing.T) {
-	s, hub, _ := legacyFixture(t)
-	sub := legacyCwd + "/sub"
-	s.Sink.(*jobSink).recs["job-a"] = integrations.JobRecord{Host: "node-a", Cwd: sub, Label: "job-a"}
-	// A pane outside the worktree makes its common discoverable, so
-	// worktree.list answers the dirty row for the candidate.
-	pane := []any{map[string]any{"pane_id": "w3:p1", "agent_status": "idle", "cwd": "/repo.wt"}}
-	hub.agents["panes"], hub.agents["agents"] = pane, pane
-	// The worktree itself stays listed and dirty — a kept, non-terminal row —
-	// while the job's cwd inside it no longer inspects.
-	hub.lists = map[string][]map[string]any{listCommon: {
-		withStatus(listedRow(legacyCwd, "feat/x"), map[string]any{"dirty": true, "untracked": 0, "ignored": 0}),
-	}}
-	for i := 0; i < 3; i++ {
-		if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rows := legacyRows(t, s)
-	if len(rows) != 2 {
-		t.Fatalf("rows: %v", rows)
-	}
-	wantRow(t, rows[0], "kept", "dirty")
-	wantRow(t, rows[1], "kept", "gone")
-	if rows[1]["worktree"] != sub {
-		t.Fatalf("gone row keyed to %v, want the job cwd itself %s", rows[1]["worktree"], sub)
-	}
-	for _, r := range rows {
-		if r["worktree"] == legacyCwd && r["reason"] == "gone" {
-			t.Fatalf("live worktree journaled as gone: %v", rows)
-		}
-	}
 }
 
 // Worktrees of another repository and detached ones are listed, never removed;
@@ -598,7 +503,11 @@ func TestLegacySweepKeepsForeignDetachedAndSkipsReviewerCheckouts(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			s, hub, _ := legacyFixture(t)
 			tc.setup(hub)
-			s.Sink.(*jobSink).recs["job-a"] = integrations.JobRecord{Host: "node-a", Cwd: tc.cwd}
+			row := listedRow(tc.cwd, "feat/x")
+			if hub.detached[tc.cwd] {
+				row["branch"], row["detached"] = "", true
+			}
+			hub.lists[listCommon] = []map[string]any{row}
 			if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
 				t.Fatal(err)
 			}
@@ -708,29 +617,6 @@ func TestLegacySweepOpenPRsMatchBySourceRepository(t *testing.T) {
 	wantRow(t, legacyOnly(t, s2), "kept", "open-pr")
 	if n := len(hub2.ops("worktree.remove")); n != 0 {
 		t.Fatalf("removed a branch with an open PR %d times", n)
-	}
-}
-
-// A job whose cwd is inside the worktree finds its own refusal: rows are keyed
-// by the worktree root the node reported.
-func TestLegacySweepRefusalFoundByWorktreeRoot(t *testing.T) {
-	s, hub, _ := legacyFixture(t)
-	sub := legacyCwd + "/sub"
-	hub.wtPaths[sub] = true
-	hub.tops = map[string]string{sub: legacyCwd}
-	hub.removeOutcome = "ignored-files"
-	s.Sink.(*jobSink).recs["job-a"] = integrations.JobRecord{Host: "node-a", Cwd: sub}
-	for i := 0; i < 2; i++ {
-		if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if n := len(hub.ops("worktree.remove")); n != 1 {
-		t.Fatalf("rerun retried a refusal found under the root: %d calls", n)
-	}
-	row := legacyOnly(t, s)
-	if row["result"] != "refused" || row["worktree"] != legacyCwd {
-		t.Fatalf("row: %v", row)
 	}
 }
 
@@ -865,7 +751,7 @@ func TestLegacySweepRemovesDroppedTaskWorktree(t *testing.T) {
 }
 
 // A branch with no PR at all resolves its task through the job record whose
-// cwd is the worktree, and a dropped task removes it the same way.
+// recorded worktree is this one, and a dropped task removes it the same way.
 func TestLegacySweepRemovesNoPRDroppedTaskWorktree(t *testing.T) {
 	s, hub, gh := legacyFixture(t)
 	p := legacyPR(40, 20, true)
@@ -986,7 +872,7 @@ func TestLegacySweepKeepsAmbiguousTaskMapping(t *testing.T) {
 	p2.Body = "Work.\n\nMergewake-Task: 9999\n"
 	gh.closed = []github.Pull{p1, p2}
 	s.Sink.(*jobSink).jobs["9999"] = "job-b"
-	s.Sink.(*jobSink).recs["job-b"] = integrations.JobRecord{State: "completed", Host: "node-a", Cwd: legacyCwd, Label: "job-b"}
+	s.Sink.(*jobSink).recs["job-b"] = integrations.JobRecord{State: "completed", Host: "node-a", Label: "job-b", Worktree: recordedAt("feat/x")}
 	s.Sink.(*jobSink).tasks = map[string]client.Task{
 		"3074": {State: "dropped", UpdatedAt: time.Now().Add(-20 * 24 * time.Hour)},
 		"9999": {State: "dropped", UpdatedAt: time.Now().Add(-20 * 24 * time.Hour)},
@@ -1009,7 +895,7 @@ func TestLegacySweepForeignHostJobRecordKeepsNoTask(t *testing.T) {
 	s, hub := listFixture(t, []map[string]any{listedRow("/b.wt", "feat/b")}, pr)
 	sink := s.Sink.(*jobSink)
 	sink.jobs["9999"] = "job-b"
-	sink.recs["job-b"] = integrations.JobRecord{State: "completed", Host: "node-b", Cwd: "/b.wt", Label: "job-b"}
+	sink.recs["job-b"] = integrations.JobRecord{State: "completed", Host: "node-b", Label: "job-b", Worktree: recordedAt("feat/b")}
 	sink.tasks = map[string]client.Task{"9999": {State: "dropped", UpdatedAt: time.Now().Add(-20 * 24 * time.Hour)}}
 	if err := s.ReapLegacy(context.Background(), testRepo, "", apply()); err != nil {
 		t.Fatal(err)
@@ -1038,10 +924,79 @@ func TestLegacySweepKeepsWhenNewestPRBindingFails(t *testing.T) {
 	}
 }
 
+// The written records count what the binding reached and what it could not:
+// reached_prs is every PR whose bound job has a record, whatever host or
+// directory, and neither the reach nor the host summary counts job worktrees.
+func TestLegacySweepWrittenCounters(t *testing.T) {
+	s, _, gh := legacyFixture(t)
+	bound := func(number int, task, sha string) github.Pull {
+		p := legacyPR(number, 20, true)
+		p.Head.Ref, p.Head.SHA = "feat/"+sha, sha
+		p.Body = "Work.\n"
+		if task != "" {
+			p.Body += "\nMergewake-Task: " + task + "\n"
+		}
+		return p
+	}
+	gh.closed = append(gh.closed,
+		bound(41, "", "aaaa0041"),     // no trailer
+		bound(42, "5555", "aaaa0042"), // no bound job
+		bound(43, "6666", "aaaa0043"), // no job record
+		bound(44, "", "aaaa0044"),     // binding fails
+		bound(45, "7777", "aaaa0045")) // a record on a host that is not configured
+	gh.commitErr = map[string]error{"aaaa0044": errors.New("commit read failed")}
+	sink := s.Sink.(*jobSink)
+	sink.jobs["6666"], sink.jobs["7777"] = "job-gone", "job-z"
+	sink.recs["job-z"] = integrations.JobRecord{State: "completed", Host: "node-z", Label: "job-z"}
+	var out strings.Builder
+	s.Out = &out
+	if err := s.ReapLegacy(context.Background(), testRepo, "", plan()); err == nil || !strings.Contains(err.Error(), "PR 44 job binding") {
+		t.Fatalf("want the binding error reported, got %v", err)
+	}
+	records := auditRows(t, s, testRepo, auditReapLegacy)
+	if len(records) != 1 {
+		t.Fatalf("sweep records: %v", records)
+	}
+	want := map[string]any{"closed_prs": float64(6), "reached_prs": float64(2), "unreachable": map[string]any{
+		"binding-error": float64(1), "no-task-trailer": float64(1), "no-bound-job": float64(1), "no-job-record": float64(1)}}
+	if got := records[0]["reach"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reach = %v, want %v", got, want)
+	}
+	fields := []string{"action", "apply", "candidates", "commons", "commons_not_found", "host", "kept_by_reason", "listed", "listing", "repo", "results", "would_remove"}
+	if got := slices.Sorted(maps.Keys(summaryOf(t, out.String()))); !slices.Equal(got, fields) {
+		t.Fatalf("summary fields = %v, want %v", got, fields)
+	}
+}
+
+// failingJobSink fails every job record read.
+type failingJobSink struct{ *jobSink }
+
+func (failingJobSink) Job(context.Context, string) (integrations.JobRecord, error) {
+	return integrations.JobRecord{}, errors.New("hk jobs unreachable")
+}
+
+// A job record that cannot be read ends the sweep in an error and is never
+// counted as a missing record.
+func TestLegacySweepReportsJobReadError(t *testing.T) {
+	s, _, _ := legacyFixture(t)
+	s.Sink = failingJobSink{s.Sink.(*jobSink)}
+	if err := s.ReapLegacy(context.Background(), testRepo, "", plan()); err == nil || !strings.Contains(err.Error(), "job job-a: hk jobs unreachable") {
+		t.Fatalf("want the job read error reported, got %v", err)
+	}
+	records := auditRows(t, s, testRepo, auditReapLegacy)
+	if len(records) != 1 {
+		t.Fatalf("sweep records: %v", records)
+	}
+	want := map[string]any{"closed_prs": float64(1), "reached_prs": float64(0), "unreachable": map[string]any{}}
+	if got := records[0]["reach"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reach = %v, want %v", got, want)
+	}
+}
+
 // jobRecordNames matches a record to a worktree only on the host the job ran
-// on; a recorded worktree that disagrees on branch or repo vetoes the cwd
-// match (paths get reused), and an origin that does not parse to owner/name
-// never matches — head and branch alone are not enough across repos.
+// on, by the record's worktree: branch, repo and head must all agree, and an
+// origin that does not parse to owner/name never matches — head and branch
+// alone are not enough across repos.
 func TestJobRecordNamesHostAndOrigin(t *testing.T) {
 	host := reap.Host{Name: "node", Machine: "node-a"}
 	branch := "feat/b"
@@ -1052,20 +1007,17 @@ func TestJobRecordNamesHostAndOrigin(t *testing.T) {
 		rec  *integrations.JobRecord
 		want bool
 	}{
-		{"cwd on machine id", &integrations.JobRecord{Host: "node-a", Cwd: "/b.wt"}, true},
-		{"cwd on host name", &integrations.JobRecord{Host: "node", Cwd: "/b.wt"}, true},
-		{"cwd in a subdirectory", &integrations.JobRecord{Host: "node-a", Cwd: "/b.wt/sub"}, true},
-		{"cwd foreign host", &integrations.JobRecord{Host: "node-b", Cwd: "/b.wt"}, false},
-		{"cwd no host", &integrations.JobRecord{Cwd: "/b.wt"}, false},
+		{"host by name", &integrations.JobRecord{Host: "node", Worktree: recordedAt("feat/b")}, true},
+		{"no host", &integrations.JobRecord{Worktree: recordedAt("feat/b")}, false},
+		{"no recorded worktree", &integrations.JobRecord{Host: "node-a"}, false},
 		{"worktree same repo", &integrations.JobRecord{Host: "node-a", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: &branch, Head: headSHA}}, true},
 		{"worktree https origin", &integrations.JobRecord{Host: "node-a", Worktree: &integrations.JobWorktree{Origin: "https://github.com/example/project", Branch: &branch, Head: headSHA}}, true},
 		{"worktree local origin", &integrations.JobRecord{Host: "node-a", Worktree: &integrations.JobWorktree{Origin: "/src/project", Branch: &branch, Head: headSHA}}, false},
 		{"worktree other repo", &integrations.JobRecord{Host: "node-a", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/other.git", Branch: &branch, Head: headSHA}}, false},
 		{"worktree detached record", &integrations.JobRecord{Host: "node-a", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Head: headSHA}}, false},
 		{"worktree foreign host", &integrations.JobRecord{Host: "node-b", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: &branch, Head: headSHA}}, false},
-		{"reused path other branch", &integrations.JobRecord{Host: "node-a", Cwd: "/b.wt", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: &oldBranch, Head: "cccc3333"}}, false},
-		{"reused path other repo", &integrations.JobRecord{Host: "node-a", Cwd: "/b.wt", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/other.git", Branch: &branch, Head: headSHA}}, false},
-		{"advanced head same branch", &integrations.JobRecord{Host: "node-a", Cwd: "/b.wt", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: &branch, Head: "spawn1111"}}, true},
+		{"other branch", &integrations.JobRecord{Host: "node-a", Worktree: recordedAt(oldBranch)}, false},
+		{"other head", &integrations.JobRecord{Host: "node-a", Worktree: &integrations.JobWorktree{Origin: "git@github.com:example/project.git", Branch: &branch, Head: "spawn1111"}}, false},
 	} {
 		if got := jobRecordNames(tc.rec, wt, host); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)

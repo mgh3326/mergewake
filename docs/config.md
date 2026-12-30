@@ -119,13 +119,14 @@ worktrees whose PR merged at least 14 days ago, however long ago (the daemon
 only sees merges inside `scan_after`; this ignores that window). A worker
 worktree (`wk/<job>`) is out of its scope: the worker-worktree pass above owns
 it on every reap pass, so this sweep's 14-day floor never delays or blocks
-one. Candidates come from two sources merged
-by worktree path. On each host the sweep takes the common git dirs of the
-worktrees reap already inspects (pane cwds and job cwds) whose origin is the
-configured repo, and pages the node's `worktree.list` for each; every listed
-worktree except the main checkout and `mwr-*` checkouts is a candidate. It also
-reads every closed PR of the repo and follows `Mergewake-Task` → hk task →
-bound job → the job record's host and cwd. A listed dirty or untracked worktree
+one. Candidates come from the node's
+own listing. On each host the sweep takes the common git dirs of the
+worktrees reap already inspects (pane cwds) whose origin is the configured
+repo, and pages the node's `worktree.list` for each; every listed worktree
+except the main checkout and `mwr-*` checkouts is a candidate. It also reads
+every closed PR of the repo and follows `Mergewake-Task` → hk task → bound job
+→ the job record, which names no directory and serves only to find a
+worktree's task. A listed dirty or untracked worktree
 is kept `dirty` and one whose status could not be read is kept `status-error`,
 before any GitHub call. The sweep asks the node about each worktree
 (`worktree.inspect`) and removes the worktree only
@@ -136,7 +137,8 @@ finds it clean. A worktree whose branch has no PR, or whose newest closed PR
 did not merge, is removed the same way only when hk positively names its task
 `dropped` or `duplicate`, last updated at least 14 days ago (hk exposes no
 separate close time). The task comes from the PR's `Mergewake-Task` trailer
-and from the job records whose cwd or recorded worktree is the path; every
+and from the job records on that host whose recorded worktree has its repo,
+branch and head; every
 identification must agree on one task, a task read that fails or a task in any
 other state keeps the worktree (`no-task`, `task-read-error`, `task-<state>`,
 `task-too-young`), and the same ancestry, pane and node-guard checks apply.
@@ -154,13 +156,12 @@ an open PR or the checkout changed. Only PRs whose head is in the repo itself
 count: a fork's branch of the same name neither blocks nor selects a worktree.
 The newest closed PR of the branch decides, bound to a job or not. Every worktree gets one `legacy-sweep` row in `reap.jsonl` (plans too),
 except a row that repeats the path's newest outcome for the same branch and head: a replacement checkout at that path — another
-branch, or the same branch at another head — is always written, so the newest row names the checkout that was removed. A row for a
-path an earlier sweep finished (removed or refused), reached again only through a stale job cwd and reported gone by inspection, is
-tallied as already-removed and not written again. Each host ends with a summary of counts by result and reason, plus `listed`,
+branch, or the same branch at another head — is always written, so the newest row names the checkout that was removed. Each host ends with a summary of counts by result and reason, plus `listed`,
 `candidates`, `would_remove`, `kept_by_reason`, `commons` and `commons_not_found`
-(commons the node refused to list). PRs with no
-trailer, no bound job or no job record cannot be reached this way and are only
-counted. Only panewire-hub hosts can be swept. The daemon's reap ignores
+(commons the node refused to list). The reach line
+counts `closed_prs`, `reached_prs` (PRs whose bound job has a record) and, under
+`unreachable`, those with a binding that could not be read, no trailer, no bound
+job or no job record. Only panewire-hub hosts can be swept. The daemon's reap ignores
 `legacy-sweep` rows.
 
 The daemon runs the sweep from its reap role, at most once per repo per
@@ -276,17 +277,13 @@ next pass.
 
 #### Job-bound leads
 
-A merged PR whose body or head commit carries `Mergewake-Task: <id>` is
-reaped through its job as well as its worktree: the same binding the findings
-router uses — hk task → bound job (`refs.job_id`) → the job record panewire
-wrote at spawn (`host`, `cwd`). The binding is read once per merged PR per
-daemon process (a task with no job yet is asked again each pass; a whole-repo
-pass reads none here for a `wk/` head branch) and names a
-third worktree source beside live panes and prior `reap.jsonl` rows: the
-record's host (mapped to a configured host by `name` or `machine`) and cwd,
-which outlive any pane. A PR without the trailer, or whose task has no bound
-job, keeps the worktree match; an hk read error only loses that source
-that pass.
+A merged PR whose body or head commit carries `Mergewake-Task: <id>` has a job
+as well as a worktree: the same binding the findings router uses — hk task →
+bound job (`refs.job_id`). The binding is read once per merged PR per daemon
+process (a task with no job yet is asked again each pass; a whole-repo pass
+reads none here for a `wk/` head branch), and a binding that cannot be read is
+reported. The job's record names no directory, so it names no worktree: a merged
+PR's worktree is found from live panes and prior `reap.jsonl` rows.
 
 Enabling reap (the desk): run `mergewake reap --repo <repo> --dry-run`
 once per configured repo and compare the planned `would-remove` rows with the
@@ -302,22 +299,10 @@ own merge is covered by a healthy verdict. A revert is opened from main through
 GitHub's API (`internal/github/recovery.go`), never from the worker's
 worktree, so the worktree is not needed to undo a merge. Removal only runs for
 PRs that name a candidate worktree on some configured host (a matching pane
-cwd, a prior `reap.jsonl` row, or the job record of the task the PR carries)
-or for a `wk/<job>` worktree the host's own worktree list names; a merged PR
-with nothing to reap produces no rows and no follow-up GitHub calls. The third source reads the record of the task's bound
-job — the binding the job path above already made, so no extra task read and no
-GitHub call — and takes its `host` and `cwd`, mapped to a configured host by
-name or machine id. It reaches a worktree whose pane panewire's node closed
-before reap looked at it; the `remove-worktree` row's `source`
-says which of the three named it. Only the task's bound job is read: a
-hand-over's earlier attempts are not, so their worktrees still need a pane or a
-receipt. A record that cannot be read yields no candidate and is reported, and
-never counts as a missing job; the pass summary's `job_records` counts what the
-source reached (`prs`, `worktrees`) and what it could not (`no-task-trailer`,
-`no-bound-job`, `no-job-record`, `job-without-cwd`, `job-host-unconfigured`,
-`binding-error`, `job-read-error`), for merged PRs past `worktree_after` whose
-job record this cleanup reads: a whole-repo pass reads none for a `wk/` head
-branch, so those PRs are in none of these counts.
+cwd or a prior `reap.jsonl` row) or for a `wk/<job>` worktree the host's own
+worktree list names; a merged PR with nothing to reap produces no rows and no
+follow-up GitHub calls. The `remove-worktree` row's `source` says whether a pane
+or a receipt named the worktree.
 The API version the client sends carries no `merge_commit_sha` on REST pull
 objects, so when candidates do exist it is resolved from GraphQL for that PR
 before the revert check. The
@@ -338,9 +323,8 @@ into the base branch (remote-tracking `origin/<branch>` first, then local) or
 be fully pushed upstream. Anything dirty, unknown or ambiguous is skipped with
 the reason recorded; removal is `git worktree remove` without `--force` and the
 local branch is deleted with `git branch -d`, never `-D`. The remote branch
-stays. Worktrees are found from the panes, from prior `reap.jsonl` rows and from
-the job record of the PR's task, so a worktree whose pane panewire already
-closed still gets cleaned. A `wk/` worktree is not this path's: it is skipped
+stays. Worktrees are found from the panes and from prior `reap.jsonl` rows.
+A `wk/` worktree is not this path's: it is skipped
 here and left to the worker-worktree pass below. On a local or ssh host this
 path checks the machine's processes immediately before its `git worktree
 remove` and keeps a checkout a process holds (a process scan that cannot read

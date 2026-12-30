@@ -57,7 +57,7 @@ func TestSpecPlacedSpawnWithoutPaneResultIsReaped(t *testing.T) {
 
 	// The job ends on its own clock; the sweep then removes the node worktree.
 	cwd := "/node/" + label + reviewerCheckoutSuffix
-	runner.sink.jobs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", Cwd: cwd}
+	runner.sink.jobs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a"}
 	hub := newFakeReapHub()
 	hub.agents["agents"], hub.agents["panes"] = []any{}, []any{}
 	hub.detached, hub.wtHead = map[string]bool{cwd: true}, shaA

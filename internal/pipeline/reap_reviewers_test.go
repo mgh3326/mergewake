@@ -60,7 +60,7 @@ func (f *reviewerFix) addReviewer(label, pane string) {
 	cwd := "/repo/" + label
 	f.addPane(pane, label, cwd)
 	f.hub.detached[cwd] = true
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: pane, Cwd: cwd}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: pane}
 }
 
 // acts counts the hub ops that read a composer, close a pane or remove a
@@ -583,7 +583,7 @@ func TestReapReviewer_L1_UnknownRemotePathDoesNotBlockLocalRemoval(t *testing.T)
 func TestReapReviewer_L2_RefusedRemoteStopsBeforeLocalRemoval(t *testing.T) {
 	f, label, path := unknownPathFix(t)
 	cwd := "/repo/" + label
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5", Cwd: cwd}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5"}
 	f.hub.detached[cwd] = true
 	f.hub.removeOutcome = "dirty"
 	if err := f.reap(t, 0, Options{}); err != nil {
@@ -741,7 +741,7 @@ func TestReapReviewer_J_I1_I10_LeavesAuthorPanes(t *testing.T) {
 			id := "w1:" + name
 			f.addPane(id, name, "/repo/"+name)
 			f.hub.detached["/repo/"+name] = true
-			f.sink.recs[name] = integrations.JobRecord{State: "completed", Role: "worker", Label: name, Host: "node-a", PaneID: id, Cwd: "/repo/" + name}
+			f.sink.recs[name] = integrations.JobRecord{State: "completed", Role: "worker", Label: name, Host: "node-a", PaneID: id}
 		}
 		if err := f.reap(t, 0, Options{}); err != nil {
 			t.Fatal(err)

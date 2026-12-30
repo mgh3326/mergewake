@@ -211,7 +211,7 @@ func TestReapReviewerRemovesSpecPlacedNodeCheckout(t *testing.T) {
 	cwd := "/repo/" + label + "-checkout"
 	f.addPane("w1:p5", label, cwd)
 	f.hub.detached[cwd] = true
-	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5", Cwd: cwd}
+	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5"}
 	if err := f.reap(t, 0, Options{}); err != nil {
 		t.Fatal(err)
 	}
