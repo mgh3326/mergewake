@@ -271,7 +271,7 @@ func TestReapReviewer_C_I3_LeavesYoungLabel(t *testing.T) {
 }
 
 // (d) The pane id or the host differs from the job record: kept. A pane whose
-// cwd is not the job's cwd does not block the job's own worktree.
+// cwd is not the job's own worktree does not block that worktree.
 func TestReapReviewer_D_I4_KeepsPaneTheJobDoesNotName(t *testing.T) {
 	for _, test := range []struct {
 		name   string
