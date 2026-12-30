@@ -1113,3 +1113,103 @@ func TestWorkerLateRemovalSuccessIsRemoved(t *testing.T) {
 		t.Fatalf("no removed row for %s: rows %v, errs %v", a, rows, errs)
 	})
 }
+
+// Slow repository-wide reads get the stage deadline. A checkout-specific PR
+// read waits for the first host's share to end.
+type handoverBudgetGH struct {
+	*handoverGH
+	stage    time.Time
+	deadline time.Time
+	delay    time.Duration
+}
+
+func (g *handoverBudgetGH) HandoverRefs(ctx context.Context, repo string) ([]github.Ref, error) {
+	g.deadline, _ = ctx.Deadline()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(g.delay):
+	}
+	return g.handoverGH.HandoverRefs(ctx, repo)
+}
+
+func (g *handoverBudgetGH) PullCommits(ctx context.Context, _ string, n int) ([]github.Commit, error) {
+	if n == 41 && g.delay < time.Second {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if n == 41 {
+		return []github.Commit{g.commits["node-snap"]}, nil
+	}
+	return []github.Commit{g.commits["second-snap"]}, nil
+}
+
+func TestReapHandoverHostBudget(t *testing.T) {
+	for _, mode := range []string{"inventory", "dirty", "unpushed"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				useInProcessHub(t)
+				f := newShareFix(t)
+				f.s.Config.Reap.HandoverCheckouts = true
+				gh := &handoverBudgetGH{handoverGH: &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}}
+				gh.delay = 100 * time.Millisecond
+				if mode == "inventory" {
+					gh.delay = 3200 * time.Millisecond
+				}
+				f.s.GH = gh
+				if mode == "unpushed" {
+					f.s.GH = &localBudgetGH{gh}
+				}
+				for i, host := range []string{"node", "second"} {
+					name := host + "-job"
+					f.add(host, name, "completed")
+					prHead := headSHA
+					if mode == "unpushed" {
+						prHead = "other"
+					}
+					f.merged(41+i, name, prHead, mergedPull.MergeCommitSHA)
+					job := f.sink.recs[name]
+					job.TaskID = new(int64(3074))
+					f.sink.recs[name] = job
+					gh.add(name, host+"-snap", int64(i))
+				}
+				gh.refs = nil
+				f.hub.removeOutcome = "dirty"
+				f.hub.onRemove = func(args map[string]any) {
+					if args["snapshot"] == nil {
+						f.hub.removeOutcome = "dirty"
+					} else {
+						f.hub.removeOutcome = "removed"
+						f.hub.removeExtra = map[string]any{"snapshot": args["snapshot"].(map[string]any)["commit"]}
+					}
+				}
+				if mode == "inventory" {
+					for pass := 1; pass <= 2; pass++ {
+						hosts := f.scan(t)
+						ctx := budgetCtx(t, 4*time.Second)
+						gh.stage, _ = ctx.Deadline()
+						rows, errs := f.run(ctx, hosts, false)
+						if len(errs) != 0 || len(rows) != 4 || rows[1].Host != "node" || rows[1].Result != "removed" || rows[3].Host != "second" || rows[3].Result != "removed" || gh.lists != pass || !gh.deadline.Equal(gh.stage) {
+							t.Fatalf("pass %d lists %d rows %v errors %v", pass, gh.lists, rows, errs)
+						}
+					}
+					return
+				}
+				hosts := f.scan(t)
+				ctx := budgetCtx(t, 4*time.Second)
+				gh.stage, _ = ctx.Deadline()
+				rows, errs := f.run(ctx, hosts, true)
+				if !gh.deadline.Equal(gh.stage) || gh.lists != 1 || !errors.Is(errors.Join(errs...), ErrReapRepoBudget) || len(rows) != 2 || rows[1].Host != "second" || rows[1].Result != "removed" || f.cursorEntries(t)["node"] != "/work/node-job.wt" {
+					t.Fatalf("stage %v listing %v lists %d errors %v rows %v cursor %v", gh.stage, gh.deadline, gh.lists, errs, rows, f.cursorEntries(t))
+				}
+			})
+		})
+	}
+}
+
+type localBudgetGH struct{ *handoverBudgetGH }
+
+func (*localBudgetGH) Ancestor(_ context.Context, _, older, _ string) (bool, error) {
+	return older != headSHA, nil
+}
+func (*localBudgetGH) Head(context.Context, string, string) (string, error) { return "other", nil }

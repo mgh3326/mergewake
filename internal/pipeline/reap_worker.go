@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -242,6 +243,25 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []worke
 	w.seen[hs.host.Name] = sight
 	w.workerGoneRows(hs, sight, &errs)
 
+	// Both PR and snapshot inventories run against the stage. Restore the
+	// unused host share even if its timer fired during the inventory read.
+	refund := func(started time.Time) {
+		if !deadline.IsZero() {
+			deadline = deadline.Add(time.Since(started))
+			cancel()
+			hostCtx, cancel = reapStageUntil(ctx, deadline)
+		}
+	}
+	w.handovers = func() (context.Context, []handoverCommit, error) {
+		if !w.listedOnce {
+			started := time.Now()
+			w.listed, w.listingErr = w.listedSnapshots(ctx)
+			w.listedOnce = true
+			refund(started)
+		}
+		return hostCtx, w.listed, w.listingErr
+	}
+	defer func() { w.handovers = nil }()
 	var inv *workerInventory
 	if len(found.cands) > 0 {
 		// The inventories are the stage's read, not this host's: they run on
@@ -251,10 +271,7 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []worke
 		if inv, e = w.inventory(ctx, &errs); e != nil {
 			errs = append(errs, e)
 		}
-		if !deadline.IsZero() {
-			cancel()
-			hostCtx, cancel = reapStageUntil(ctx, deadline.Add(time.Since(started)))
-		}
+		refund(started)
 		if inv == nil {
 			return rows, errs
 		}
@@ -379,6 +396,12 @@ func workerHostOrder(c config.Config, hosts []*reapHost) []*reapHost {
 // workerPass is one repo's pass state: the ancestry and watch-verdict answers
 // it reads at most once each.
 type workerPass struct {
+	// The inventory is shared by the stage, but the first reader resumes
+	// with a new host deadline that excludes the shared read.
+	handovers    func() (context.Context, []handoverCommit, error)
+	listed       []handoverCommit
+	listingErr   error
+	listedOnce   bool
 	s            *Service
 	r            config.Repo
 	records      *passJobRecords
@@ -439,11 +462,14 @@ type workerClone struct {
 
 // workerCand is one listed worktree on a worker branch.
 type workerCand struct {
-	path   string
-	branch string
-	head   string
-	job    string
-	common string // the clone's git common dir
+	retryDirty bool
+	snapshots  []handoverCommit
+	snapshot   *reap.Snapshot
+	path       string
+	branch     string
+	head       string
+	job        string
+	common     string // the clone's git common dir
 	// expendable are the changed-path globs this judgment lets the removal
 	// delete, empty unless the merged rule passed it (evaluate).
 	expendable []string
@@ -699,7 +725,12 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 		return keep("open-pr")
 	case p != nil && (p.Merged || p.MergedAt != nil):
 		asMerged := false
-		reason, cut := w.merged(ctx, hs, c, p, &asMerged, errs)
+		reason, cut := w.merged(ctx, hs, &c, p, &asMerged, func() (context.Context, string, bool) {
+			var reason string
+			var cut bool
+			ctx, reason, cut = w.findSnapshots(hs, &c, p, &rec, errs)
+			return ctx, reason, cut
+		}, errs)
 		if cut {
 			return nil
 		}
@@ -733,7 +764,23 @@ func (w *workerPass) evaluate(ctx context.Context, hs *reapHost, c workerCand, n
 		return keep(reason)
 	}
 	if unbound == "" {
-		return w.remove(ctx, hs, c, &rec, errs)
+		if len(c.snapshots) > 0 {
+			return w.removeSnapshots(ctx, hs, c, rec, "unpushed", errs)
+		}
+		out := w.remove(ctx, hs, c, &rec, errs)
+		if !c.retryDirty || out == nil || out.Result != "skipped" || (out.Reason != "dirty" && out.Reason != "unpushed") {
+			return out
+		}
+		ctx, why, cut := w.findSnapshots(hs, &c, p, out, errs)
+		if cut {
+			return nil
+		} else if why != "" {
+			return keep(why)
+		}
+		if len(c.snapshots) == 0 {
+			return out
+		}
+		return w.removeSnapshots(ctx, hs, c, *out, out.Reason, errs)
 	}
 	// Read last: it is the dearest check, and a pass that does not act reads it
 	// too, so a would-remove row is true to the rule.
@@ -801,7 +848,7 @@ func paneUse(hs *reapHost, path string) string {
 // read, so there is no reason to give. asMerged is set when the merged PR's
 // head contains the checkout's commit and the revert watch answers no merged
 // revert of the PR.
-func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *github.Pull, asMerged *bool, errs *[]error) (reason string, cut bool) {
+func (w *workerPass) merged(ctx context.Context, hs *reapHost, c *workerCand, p *github.Pull, asMerged *bool, find func() (context.Context, string, bool), errs *[]error) (reason string, cut bool) {
 	var mergedAt *time.Time
 	if p.MergedAt != nil {
 		mergedAt = parsedTime(*p.MergedAt)
@@ -819,7 +866,7 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 	}
 	// A head that the merged PR and the base do not contain, and that is not
 	// its branch's head either, is local work GitHub never got; it must never be
-	// removed, and the reason says so.
+	// removed without independent snapshot proof.
 	inPR := p.Head.SHA != "" && c.head == p.Head.SHA
 	if p.Head.SHA != "" && c.head != p.Head.SHA {
 		ok, e := w.ancestor(ctx, c.head, p.Head.SHA, errs)
@@ -833,8 +880,18 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		case e != nil:
 			return unreadAnswer(e, "ancestry-unread")
 		case !ok:
-			if reason, cut := w.onItsBranch(ctx, c, errs); cut || reason != "" {
-				return reason, cut
+			if reason, cut := w.onItsBranch(ctx, *c, errs); cut || reason != "" {
+				if cut || reason != "unpushed" || !w.handoverEnabled(hs) {
+					return reason, cut
+				}
+				var why string
+				ctx, why, cut = find()
+				if cut || why != "" {
+					return why, cut
+				}
+				if len(c.snapshots) == 0 {
+					return reason, false
+				}
 			}
 		}
 	}
@@ -867,6 +924,10 @@ func (w *workerPass) merged(ctx context.Context, hs *reapHost, c workerCand, p *
 		*errs = append(*errs, fmt.Errorf("PR %d revert check: %w", p.Number, e))
 		return "revert-check-failed", false
 	}
+	if len(c.snapshots) > 0 && recovery != nil && (recovery.Merged || recovery.MergedAt != nil) {
+		return "reverted", false
+	}
+	c.retryDirty = len(c.snapshots) == 0 && w.handoverEnabled(hs) && (recovery == nil || (!recovery.Merged && recovery.MergedAt == nil))
 	*asMerged = inPR && (recovery == nil || recovery.MergedAt == nil)
 	if recovery != nil {
 		if recovery.MergedAt != nil {
@@ -1122,6 +1183,278 @@ func terminalJobState(state string) bool {
 	return false
 }
 
+// A listed ref names a job and an immutable commit. Only the ref inventory
+// expires at the end of a pass. Failed reads never enter the commit cache.
+type handoverParent struct {
+	head string
+	date time.Time
+}
+
+type handoverCommit struct {
+	handoverParent
+	snapshot reap.Snapshot
+}
+
+func (w *workerPass) handoverEnabled(hs *reapHost) bool {
+	return w.acting && hs.viaHub && w.s.Config.Reap.HandoverCheckouts
+}
+
+func (w *workerPass) listedSnapshots(ctx context.Context) ([]handoverCommit, error) {
+	reader, ok := w.s.GH.(interface {
+		HandoverRefs(context.Context, string) ([]github.Ref, error)
+	})
+	if !ok {
+		return nil, errors.New("handover refs unavailable")
+	}
+	refs, err := reader.HandoverRefs(ctx, w.r.Name)
+	if err != nil {
+		return nil, err
+	}
+	var out []handoverCommit
+	for _, r := range refs {
+		name, found := strings.CutPrefix(r.Ref, "refs/panewire/handover/")
+		job, sha, _ := strings.Cut(name, "/")
+		if r.SHA == "" {
+			return nil, fmt.Errorf("missing commit for %s", r.Ref)
+		}
+		if !found || !reap.ValidJobName(job) || sha == "" || sha != r.SHA || strings.Contains(sha, "/") {
+			continue
+		}
+		commit, e := w.s.reapCommit(ctx, w.r, sha)
+		if e != nil {
+			return nil, e
+		}
+		if commit.SHA != sha {
+			return nil, fmt.Errorf("unexpected handover commit %q for %s", commit.SHA, sha)
+		}
+		if len(commit.Parents) != 1 {
+			continue
+		}
+		meta := handoverParent{commit.Parents[0].SHA, commit.Commit.Committer.Date}
+		out = append(out, handoverCommit{meta, reap.Snapshot{Commit: sha, Ref: r.Ref, Job: job}})
+	}
+	return out, nil
+}
+
+func snapshotUnread(ctx context.Context, err error, rec *reapReceipt, errs *[]error) (string, bool) {
+	if cutRead(ctx, err, rec.Worktree, "snapshot read", errs) {
+		return "", true
+	}
+	rec.Error = receiptError(err)
+	return "snapshot-unread", false
+}
+
+func (w *workerPass) findSnapshots(hs *reapHost, c *workerCand, p *github.Pull, rec *reapReceipt, errs *[]error) (context.Context, string, bool) {
+	ctx, listed, err := w.handovers()
+	if cutRead(ctx, ctx.Err(), c.path, "snapshot inventory", errs) {
+		return ctx, "", true
+	}
+	if err != nil {
+		reason, cut := snapshotUnread(ctx, err, rec, errs)
+		return ctx, reason, cut
+	}
+	reason, cut := w.matchSnapshots(ctx, hs, c, p, rec, listed, errs)
+	return ctx, reason, cut
+}
+
+func (w *workerPass) matchSnapshots(ctx context.Context, hs *reapHost, c *workerCand, p *github.Pull, rec *reapReceipt, listed []handoverCommit, errs *[]error) (string, bool) {
+	var matches []handoverCommit
+	for _, v := range listed {
+		if v.head != "" && v.head == c.head {
+			matches = append(matches, v)
+		}
+	}
+	// A shared parent only identifies a possible snapshot. Foreign or missing
+	// jobs leave the PR fallback available. A refusal for this folder is final.
+	if reason, cut := w.selectSnapshots(ctx, hs, c, p, rec, matches, errs); cut || reason != "" {
+		return reason, cut
+	}
+	// A kept job may have newer snapshots released into the PR. Prefer
+	// its retained ref if both routes name the same immutable commit.
+	seen := map[string]bool{}
+	for _, v := range c.snapshots {
+		seen[v.snapshot.Commit] = true
+	}
+	matches = nil
+	commits, e := w.s.GH.PullCommits(ctx, w.r.Name, p.Number)
+	if e != nil {
+		return snapshotUnread(ctx, e, rec, errs)
+	}
+	for _, v := range commits {
+		job, ok := strings.CutPrefix(strings.TrimRight(v.Commit.Message, "\r\n"), "panewire hand-over snapshot of ")
+		if !ok || !reap.ValidJobName(job) || v.SHA == "" || seen[v.SHA] || len(v.Parents) != 1 || v.Parents[0].SHA != c.head {
+			continue
+		}
+		seen[v.SHA] = true
+		matches = append(matches, handoverCommit{handoverParent{c.head, v.Commit.Committer.Date}, reap.Snapshot{
+			Commit: v.SHA, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number), Job: job}})
+	}
+
+	if reason, cut := w.selectSnapshots(ctx, hs, c, p, rec, matches, errs); cut || reason != "" {
+		return reason, cut
+	}
+	if len(c.snapshots) > 0 {
+		slices.SortStableFunc(c.snapshots, newestSnapshot)
+		first := c.snapshots[0].snapshot
+		rec.Snapshot, rec.SnapshotRef = first.Commit, first.Ref
+	}
+	return "", false
+}
+
+func newestSnapshot(a, b handoverCommit) int { return b.date.Compare(a.date) }
+
+func (w *workerPass) selectSnapshots(ctx context.Context, hs *reapHost, c *workerCand, p *github.Pull, rec *reapReceipt, matches []handoverCommit, errs *[]error) (string, bool) {
+	slices.SortStableFunc(matches, newestSnapshot)
+	// Once hk identifies the folder's job, retries may use only that job.
+	for _, v := range matches {
+		snap := v.snapshot
+		if len(c.snapshots) > 0 {
+			if snap.Job == c.snapshots[0].snapshot.Job {
+				snap.Task = c.snapshots[0].snapshot.Task
+				v.snapshot = snap
+				c.snapshots = append(c.snapshots, v)
+			}
+			continue
+		}
+		found, reason, cut := w.snapshotJob(ctx, hs, c.path, &snap, rec, errs)
+		if cut || reason != "" {
+			return reason, cut
+		}
+		if !found {
+			continue
+		}
+		task, e := w.s.prTask(ctx, w.r, *p)
+		if e != nil {
+			return snapshotUnread(ctx, e, rec, errs)
+		}
+		if task != rec.Task {
+			return "snapshot-task-mismatch", false
+		}
+		v.snapshot = snap
+		c.snapshots = append(c.snapshots, v)
+	}
+	return "", false
+}
+
+// snapshotJob refreshes ownership on discovery and before every attempt.
+// A retry is bound to the task already proved against the merged PR.
+func (w *workerPass) snapshotJob(ctx context.Context, hs *reapHost, path string, snap *reap.Snapshot, rec *reapReceipt, errs *[]error) (found bool, reason string, cut bool) {
+	if w.records == nil || w.records.jobs == nil {
+		reason, cut = snapshotUnread(ctx, errors.New("hk job reader unavailable"), rec, errs)
+		return false, reason, cut
+	}
+	job, e := w.records.fresh(ctx, snap.Job)
+	if errors.Is(e, integrations.ErrJobNotFound) {
+		return false, "", false
+	}
+	if e != nil {
+		reason, cut = snapshotUnread(ctx, e, rec, errs)
+		return false, reason, cut
+	}
+	if (job.Host != hs.host.Name && job.Host != hs.host.MachineID()) || job.Cwd != path {
+		return false, "", false
+	}
+	rec.Snapshot, rec.SnapshotRef, rec.Job = snap.Commit, snap.Ref, snap.Job
+	if !terminalJobState(job.State) {
+		return true, "snapshot-job-active:" + job.State, false
+	}
+	if job.TaskID == nil || *job.TaskID <= 0 || (snap.Task != 0 && *job.TaskID != snap.Task) {
+		return true, "snapshot-task-mismatch", false
+	}
+	snap.Task = *job.TaskID
+	rec.Task = strconv.FormatInt(snap.Task, 10)
+	return true, "", false
+}
+
+func snapshotPanes(ctx context.Context, ops reap.Ops) ([]reap.Pane, error) {
+	if reader, ok := ops.(interface {
+		SnapshotPanes(context.Context) ([]reap.Pane, error)
+	}); ok {
+		return reader.SnapshotPanes(ctx)
+	}
+	return ops.AllPanes(ctx)
+}
+
+func (w *workerPass) removeSnapshots(ctx context.Context, hs *reapHost, c workerCand, rec reapReceipt, original string, errs *[]error) *reapReceipt {
+	var out *reapReceipt
+	attempts := c.snapshots[:min(3, len(c.snapshots))]
+	for i, v := range attempts {
+		snap := v.snapshot
+		// The unpushed path just checked the branch, after finding its snapshots.
+		if i > 0 || c.retryDirty {
+			if reason, cut := w.openSince(ctx, c.branch, errs); cut {
+				return nil
+			} else if reason != "" {
+				rec.Result, rec.Reason = "skipped", reason
+				return &rec
+			}
+		}
+		attempt := rec
+		attempt.Snapshot, attempt.SnapshotRef = snap.Commit, snap.Ref
+		attempt.Reason = original
+		found, reason, cut := w.snapshotJob(ctx, hs, c.path, &snap, &attempt, errs)
+		if cut {
+			return nil
+		}
+		if reason != "" {
+			attempt.Reason = reason
+		}
+		if !found || reason != "" {
+			attempt.Result = "skipped"
+			return &attempt
+		}
+		c.snapshot = &snap
+		out = w.remove(ctx, hs, c, &attempt, errs)
+		if out == nil || out.Reason != "snapshot-mismatch" || i+1 == len(attempts) {
+			return out
+		}
+		// The next attempt has its own beforeRemoval row. Finish this one first.
+		if e := w.noteErr(*out); e != nil {
+			*errs = append(*errs, e)
+			return out
+		}
+	}
+	return out
+}
+
+func (w *workerPass) requestSnapshot(ctx context.Context, hs *reapHost, c workerCand, rec *reapReceipt, errs *[]error) *reapReceipt {
+	remover, ok := hs.ops.(reap.SnapshotRemover)
+	rec.Result = "skipped"
+	if !ok {
+		return rec
+	}
+	planned := *rec
+	planned.Files, planned.FilesTotal, planned.Error = nil, 0, ""
+	planned.Result, planned.Reason, planned.beforeRemoval = "would-remove", "", true
+	if err := w.noteErr(planned); err != nil {
+		*errs = append(*errs, err)
+		rec.Reason, rec.Error = "snapshot-record-failed", receiptError(err)
+		return rec
+	}
+	answer, err := remover.WorktreeRemoveSnapshot(ctx, c.path, c.head, w.r.Branch, w.s.Config.ReapRegenerable(w.r), *c.snapshot)
+	if ctx.Err() != nil {
+		w.overran = true
+	}
+	if reap.UnsupportedArg(err) || answer.Outcome == "invalid_args" {
+		return rec
+	}
+	rec.Files, rec.FilesTotal, rec.Error = nil, 0, ""
+	if err == nil && (answer.Outcome == "" || (answer.Outcome == "removed" && answer.Snapshot != rec.Snapshot)) {
+		err = errors.New("missing outcome or inconsistent snapshot in worktree.remove answer")
+	}
+	if err != nil {
+		rec.Result, rec.Reason, rec.Error = "error", "guard-error", receiptError(err)
+		return rec
+	}
+	rec.Reason = answer.Outcome
+	rec.Files, rec.FilesTotal = answer.Files, answer.FilesTotal
+	rec.Error = boundReceiptError(answer.Detail)
+	if answer.Outcome == "removed" {
+		rec.Result, rec.Reason, rec.SavedFiles = "removed", "", answer.Saved
+	}
+	return rec
+}
+
 // remove is the one removal path: re-read the pane list, revalidate the whole
 // candidate identity through the node, then ask the node's guarded removal
 // with the disposable list and the candidate's expendable globs. A refusal is
@@ -1145,7 +1478,11 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	}
 	// The pane list is a stale snapshot by now; a worker spawned into the
 	// checkout after discovery must stop the removal.
-	if e := hs.refreshPanes(ctx); e != nil {
+	list := freshAllPanes
+	if c.snapshot != nil {
+		list = snapshotPanes
+	}
+	if e := hs.readPanes(ctx, list); e != nil {
 		if cutRead(ctx, e, hs.host.Name+" pane list", "pane list", errs) {
 			return nil
 		}
@@ -1172,6 +1509,9 @@ func (w *workerPass) remove(ctx context.Context, hs *reapHost, c workerCand, rec
 	case wt.Path != c.path || wt.Branch != c.branch || wt.Head != c.head ||
 		filepath.Clean(wt.Common) != c.common || !strings.EqualFold(wt.Repo, w.r.Name):
 		return keep("worktree-changed")
+	}
+	if c.snapshot != nil {
+		return w.requestSnapshot(ctx, hs, c, rec, errs)
 	}
 	result, e := remover.WorktreeRemoveDisposable(ctx, c.path, c.head, w.r.Branch,
 		w.s.Config.ReapRegenerable(w.r), w.s.Config.Reap.Disposable, c.expendable, false)

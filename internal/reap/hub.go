@@ -460,6 +460,11 @@ func (h HubHost) FreshAllPanes(ctx context.Context) ([]Pane, error) {
 	return fullPanes(h.Hub.inventory(ctx, false).machine(h.Machine))
 }
 
+// SnapshotPanes must observe panes opened since the ordinary refusal.
+func (h HubHost) SnapshotPanes(ctx context.Context) ([]Pane, error) {
+	return fullPanes(h.Hub.readInventory(ctx).machine(h.Machine))
+}
+
 func fullPanes(row hubNodeAgents, err error) ([]Pane, error) {
 	if err != nil {
 		return nil, err
@@ -672,16 +677,44 @@ func (h HubHost) WorktreeRemoveUntouched(ctx context.Context, cwd, expectHead, b
 		"regenerable": regenerable, "detached": true, "untouched_s": untouchedS})
 }
 
+// Snapshot binds a branch removal to a remotely recoverable hand-over.
+type Snapshot struct {
+	Commit string `json:"commit"`
+	Ref    string `json:"ref"`
+	Job    string `json:"job"`
+	Task   int64  `json:"task"`
+}
+
+type SavedFile struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Key    string `json:"key"`
+}
+
+type SnapshotRemover interface {
+	WorktreeRemoveSnapshot(context.Context, string, string, string, []string, Snapshot) (WorktreeRemoveResult, error)
+}
+
+// WorktreeRemoveSnapshot never relaxes the content check or retries without it.
+func (h HubHost) WorktreeRemoveSnapshot(ctx context.Context, cwd, head, base string, regenerable []string, snapshot Snapshot) (WorktreeRemoveResult, error) {
+	if regenerable == nil {
+		regenerable = []string{}
+	}
+	return h.removeCommand(ctx, map[string]any{"cwd": cwd, "expect_head": head, "base": base, "regenerable": regenerable, "snapshot": snapshot})
+}
+
 func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (WorktreeRemoveResult, error) {
 	var v struct {
-		Outcome      string   `json:"outcome"`
-		Files        []string `json:"files"`
-		FilesTotal   int      `json:"files_total"`
-		Changed      []string `json:"changed"`
-		ChangedTotal int      `json:"changed_total"`
-		RetryAfterS  int      `json:"retry_after_s"`
-		Detail       string   `json:"detail"`
-		Error        string   `json:"error"`
+		Snapshot     string      `json:"snapshot"`
+		Saved        []SavedFile `json:"saved"`
+		Outcome      string      `json:"outcome"`
+		Files        []string    `json:"files"`
+		FilesTotal   int         `json:"files_total"`
+		Changed      []string    `json:"changed"`
+		ChangedTotal int         `json:"changed_total"`
+		RetryAfterS  int         `json:"retry_after_s"`
+		Detail       string      `json:"detail"`
+		Error        string      `json:"error"`
 	}
 	if err := h.Hub.Command(ctx, h.Machine, "worktree.remove", args, &v); err != nil {
 		return WorktreeRemoveResult{}, unreachableNode(h.Machine, err)
@@ -690,7 +723,7 @@ func (h HubHost) removeCommand(ctx context.Context, args map[string]any) (Worktr
 	if detail == "" {
 		detail = v.Error
 	}
-	return WorktreeRemoveResult{Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
+	return WorktreeRemoveResult{Snapshot: v.Snapshot, Saved: v.Saved, Outcome: v.Outcome, Files: v.Files, FilesTotal: v.FilesTotal,
 		Changed: v.Changed, ChangedTotal: v.ChangedTotal, RetryAfterS: v.RetryAfterS, Detail: detail}, nil
 }
 

@@ -50,6 +50,10 @@ type reapReceipt struct {
 	Source   string    `json:"source,omitempty"`    // what named a merged-PR worktree: pane, receipt or job-record
 	Kind     string    `json:"kind,omitempty"`      // orphan-worktree classification
 
+	Snapshot    string           `json:"snapshot,omitempty"`
+	SnapshotRef string           `json:"snapshot_ref,omitempty"`
+	SavedFiles  []reap.SavedFile `json:"saved_files,omitempty"`
+
 	// beforeRemoval marks the row that records a commit ahead of its checkout's
 	// removal. It is always appended, and the row after the removal is the one
 	// the pass counts. Never persisted.
@@ -138,24 +142,26 @@ func worktreeRemoveVerdict(v reap.WorktreeRemoveResult) (result, reason string) 
 	}
 }
 
-// reapHeadCommits memoises a head commit for the process: a commit's message
-// never changes, so the trailer lookup (prTrailer) reads it once per head.
-// It is keyed by state dir so two services never share an answer; a read error
-// is not cached.
+// PR trailers and kept snapshots share the immutable commit read. Scope
+// by repository within a state directory. Read failures remain retryable.
 var (
 	reapHeadMu      sync.Mutex
 	reapHeadCommits = map[string]github.Commit{}
 )
 
 func (s *Service) headCommit(ctx context.Context, r config.Repo, p github.Pull) (github.Commit, error) {
-	k := fmt.Sprintf("%s\x00%d\x00%s", s.state(r.Name), p.Number, p.Head.SHA)
+	return s.reapCommit(ctx, r, p.Head.SHA)
+}
+
+func (s *Service) reapCommit(ctx context.Context, r config.Repo, sha string) (github.Commit, error) {
+	k := s.state(r.Name) + "\x00" + sha
 	reapHeadMu.Lock()
 	c, ok := reapHeadCommits[k]
 	reapHeadMu.Unlock()
 	if ok {
 		return c, nil
 	}
-	c, e := s.GH.Commit(ctx, r.Name, p.Head.SHA)
+	c, e := s.GH.Commit(ctx, r.Name, sha)
 	if e != nil {
 		return c, e
 	}
@@ -239,7 +245,11 @@ func freshAllPanes(ctx context.Context, ops reap.Ops) ([]reap.Pane, error) {
 
 // refreshPanes checks the full pane list before removal and inspects new cwds.
 func (hs *reapHost) refreshPanes(ctx context.Context) error {
-	all, err := freshAllPanes(ctx, hs.ops)
+	return hs.readPanes(ctx, freshAllPanes)
+}
+
+func (hs *reapHost) readPanes(ctx context.Context, list func(context.Context, reap.Ops) ([]reap.Pane, error)) error {
+	all, err := list(ctx, hs.ops)
 	if err != nil {
 		return err
 	}

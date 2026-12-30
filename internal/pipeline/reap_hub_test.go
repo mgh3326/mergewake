@@ -39,6 +39,7 @@ type fakeReapHub struct {
 	// removeOutcome is worktree.remove's answer; "removed" when empty.
 	// removeDetail is the detail that answer carries beside its outcome, and
 	// removeErr makes worktree.remove answer a node error code instead.
+	onRemove      func(map[string]any)
 	removeOutcome string
 	removeDetail  string
 	removeErr     string
@@ -353,6 +354,9 @@ func (h *fakeReapHub) handler(t *testing.T) http.Handler {
 				}
 			}
 		case "worktree.remove":
+			if h.onRemove != nil {
+				h.onRemove(body["args"].(map[string]any))
+			}
 			// The hub validates strictly: a null regenerable list is
 			// invalid_request (panewire node_command.go worktree.remove).
 			if _, ok := body["args"].(map[string]any)["regenerable"].([]any); !ok {

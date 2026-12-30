@@ -490,10 +490,11 @@ const RepoBudgetDefault = "3m"
 const WorkerUnboundAfterDefault = "72h"
 
 type Reap struct {
-	Enabled       bool   `yaml:"enabled"`
-	Act           bool   `yaml:"act"`
-	RepoBudget    string `yaml:"repo_budget"`
-	WorktreeAfter string `yaml:"worktree_after"`
+	HandoverCheckouts bool   `yaml:"handover_checkouts"`
+	Enabled           bool   `yaml:"enabled"`
+	Act               bool   `yaml:"act"`
+	RepoBudget        string `yaml:"repo_budget"`
+	WorktreeAfter     string `yaml:"worktree_after"`
 	// WorkerUnboundAfter is how long a wk/ worktree with no live owning job
 	// must be untouched before the unbound-worker rule may remove it. Empty
 	// means 72h; "0" or "off" disables the rule.
