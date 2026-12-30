@@ -722,6 +722,7 @@ func (g *takenOverGH) Pull(ctx context.Context, repo string, n int) (github.Pull
 	}
 	return g.pull, g.pullErr
 }
+
 func (g *takenOverGH) WatchRevert(ctx context.Context, repo string, n int, sha string) (*github.Pull, error) {
 	if n != 72 || sha != "merge72" {
 		return nil, errors.New("wrong recovery lookup")
@@ -742,7 +743,7 @@ func takeoverRecord(t *testing.T, task int, reason string) integrations.JobRecor
 func TestTakenOver(t *testing.T) {
 	for _, name := range []string{
 		"same task", "closed", "other host", "handover", "superseded", "two successors",
-		"missing", "foreign", "branch", "active", "same job", "foreign PR", "open", "wrong base",
+		"invalid name", "missing", "foreign", "branch", "active", "same job", "foreign PR", "open", "wrong base",
 		"no link", "cycle", "limit", "reverted", "finisher active", "record error",
 		"task error", "pull error", "revert error", "budget", "open since", "pane", "moved", "record failed", "old node", "off", "ordinary refusal",
 	} {
@@ -761,6 +762,12 @@ func TestTakenOver(t *testing.T) {
 			want := "dirty"
 			var pr float64
 			switch name {
+			case "invalid name":
+				s.Config.Reap.WorkerUnboundAfter = ""
+				s.Now = func() time.Time { return unboundNow }
+				h.evidence = map[string]map[string]any{workerCwd: idleEvidence(100 * time.Hour)}
+				h.branches[workerCwd] = "wk/invalid/name"
+				h.lists[workerCommon][1] = listedRow(workerCwd, "wk/invalid/name")
 			case "same task":
 				want = "removed"
 			case "closed":
@@ -818,8 +825,7 @@ func TestTakenOver(t *testing.T) {
 				live.State = "working"
 				jobs.recs["finish"] = live
 				want = "job-active:working"
-			case "record error",
-				"task error", "pull error", "revert error":
+			case "record error", "task error", "pull error", "revert error":
 				want = "taken-over-unread"
 				e := errors.New("unavailable")
 				switch name {
@@ -884,7 +890,7 @@ func TestTakenOver(t *testing.T) {
 			err := s.Reap(context.Background(), testRepo, 0, Options{})
 			requests := leftoverRequests(h)
 			if name == "record failed" {
-				if err == nil || len(requests) != 0 {
+				if g.reads == 0 || err == nil || len(requests) != 0 {
 					t.Fatalf("%v %v", err, requests)
 				}
 				return
@@ -897,6 +903,9 @@ func TestTakenOver(t *testing.T) {
 				return
 			}
 			if want != "removed" && name != "old node" {
+				if name == "off" && g.reads != 0 {
+					t.Fatal("read with leftovers disabled")
+				}
 				keptFor(t, h, rows, want, 1)
 				return
 			}
