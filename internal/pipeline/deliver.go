@@ -476,7 +476,11 @@ func mustFix(s string) bool {
 // prTask reads the first Mergewake-Task trailer: PR body first, then the head
 // commit. Later task lines and Closes hk references do not change it.
 func (s *Service) prTask(ctx context.Context, r config.Repo, pr github.Pull) (string, error) {
-	tasks, err := s.prTaskTrailers(ctx, r, pr)
+	return s.prTaskWithCommits(ctx, r, pr, nil)
+}
+
+func (s *Service) prTaskWithCommits(ctx context.Context, r config.Repo, pr github.Pull, bySHA map[string]*github.Commit) (string, error) {
+	tasks, err := s.prTaskTrailers(ctx, r, pr, bySHA)
 	if err != nil || len(tasks) == 0 {
 		return "", err
 	}

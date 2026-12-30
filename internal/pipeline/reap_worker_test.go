@@ -753,6 +753,7 @@ type handoverGH struct {
 	commits      map[string]github.Commit
 	pull         []github.Commit
 	lists, reads int
+	pullCalls    int
 	failRead     bool
 	err          error
 }
@@ -772,6 +773,7 @@ func (g *handoverGH) Commit(ctx context.Context, repo, sha string) (github.Commi
 	return g.workerGH.Commit(ctx, repo, sha)
 }
 func (g *handoverGH) PullCommits(context.Context, string, int) ([]github.Commit, error) {
+	g.pullCalls++
 	return g.pull, nil
 }
 
@@ -1237,6 +1239,54 @@ func TestReapHandoverReleasedHead(t *testing.T) {
 				t.Fatalf("reads %d requests %v rows %v", g.reads, ops, rows)
 			}
 		})
+	}
+}
+
+func TestReapHandoverPullCacheLifetime(t *testing.T) {
+	s, _, g := handoverFix(t)
+	cacheSize := func() int {
+		reapHeadMu.Lock()
+		defer reapHeadMu.Unlock()
+		return len(reapHeadCommits)
+	}
+	// Warm the ordinary PR head and retained ref once. No snapshot fits.
+	ref := g.commits["snap1"]
+	ref.Parents = []github.Ref{{SHA: "other"}}
+	g.commits["snap1"] = ref
+	var want int
+	for pass := range 3 {
+		g.closed[0].Number = 40 + pass
+		g.pull = nil
+		for i := range github.PullCommitsLimit {
+			v := ref
+			v.SHA = fmt.Sprintf("%d-%d", pass, i)
+			g.pull = append(g.pull, v)
+		}
+		rows := reapOnce(t, s, testRepo)
+		if len(rows) != pass+1 || rows[pass]["reason"] != "dirty" || g.pullCalls != pass+1 {
+			t.Fatalf("pass %d: pull calls %d rows %v", pass, g.pullCalls, rows)
+		}
+		if pass == 0 {
+			want = cacheSize()
+		} else if got := cacheSize(); got != want {
+			t.Errorf("pass %d: process cache has %d entries, want %d", pass, got, want)
+		}
+	}
+}
+
+func TestReapHandoverSharesPullAcrossCheckouts(t *testing.T) {
+	useInProcessHub(t)
+	f := newShareFix(t)
+	f.s.Config.Reap.HandoverCheckouts = true
+	f.add("node", "job", "completed")
+	f.add("second", "job", "completed")
+	f.merged(40, "job", headSHA, mergedPull.MergeCommitSHA)
+	g := &handoverGH{workerGH: f.gh}
+	f.s.GH = g
+	f.hub.removeOutcome = "dirty"
+	rows, errs := f.stage(t, 5*time.Second)
+	if len(errs) != 0 || len(rows) != 2 || rows[0].Reason != "dirty" || rows[1].Reason != "dirty" || g.pullCalls != 1 {
+		t.Fatalf("pull calls %d, want 1 for two dirty checkouts, got %d rows, errors %v", g.pullCalls, len(rows), errs)
 	}
 }
 

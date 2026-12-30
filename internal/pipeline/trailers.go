@@ -36,9 +36,13 @@ func (s *Service) prTrailer(ctx context.Context, r config.Repo, pr github.Pull, 
 // prTaskTrailers reads every Mergewake-Task line a PR carries: all valid lines
 // of the PR body, or all valid lines of the head commit when the body has
 // none. The order is the order the lines appear.
-func (s *Service) prTaskTrailers(ctx context.Context, r config.Repo, pr github.Pull) ([]string, error) {
+func (s *Service) prTaskTrailers(ctx context.Context, r config.Repo, pr github.Pull, bySHA map[string]*github.Commit) ([]string, error) {
 	if tasks := taskIDs(trailerValues(pr.Body, "Mergewake-Task")); len(tasks) > 0 {
 		return tasks, nil
+	}
+	if head := bySHA[pr.Head.SHA]; head != nil {
+		rememberReapCommit(s.reapCommitKey(r, pr.Head.SHA), *head)
+		return taskIDs(trailerValues(head.Commit.Message, "Mergewake-Task")), nil
 	}
 	c, err := s.headCommit(ctx, r, pr)
 	if err != nil {
@@ -50,7 +54,7 @@ func (s *Service) prTaskTrailers(ctx context.Context, r config.Repo, pr github.P
 // prTasks is the delivered-task list: the task trailers above plus every
 // Closes hk reference in the PR body, deduplicated in first-seen order.
 func (s *Service) prTasks(ctx context.Context, r config.Repo, pr github.Pull) ([]string, error) {
-	tasks, err := s.prTaskTrailers(ctx, r, pr)
+	tasks, err := s.prTaskTrailers(ctx, r, pr, nil)
 	if err != nil {
 		return nil, err
 	}

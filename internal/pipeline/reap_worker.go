@@ -403,6 +403,10 @@ func workerHostOrder(c config.Config, hosts []*reapHost) []*reapHost {
 // workerPass is one repo's pass state: the ancestry and watch-verdict answers
 // it reads at most once each.
 type workerPass struct {
+	// One repository per pass. Share even empty lists and errors by PR,
+	// and index their commits by SHA for hand-over task reads.
+	pulls map[int]pullCommitList
+	bySHA map[string]*github.Commit
 	// The inventory is shared by the stage, but the first reader resumes
 	// with a new host deadline that excludes the shared read.
 	handovers    func() (context.Context, []handoverCommit, error)
@@ -1264,6 +1268,31 @@ func (w *workerPass) findSnapshots(hs *reapHost, c *workerCand, p *github.Pull, 
 	return ctx, reason, cut
 }
 
+type pullCommitList struct {
+	commits []github.Commit
+	err     error
+}
+
+func (w *workerPass) pullCommits(ctx context.Context, number int) ([]github.Commit, error) {
+	if list, ok := w.pulls[number]; ok {
+		return list.commits, list.err
+	}
+	if w.pulls == nil {
+		w.pulls = make(map[int]pullCommitList)
+		w.bySHA = make(map[string]*github.Commit)
+	}
+	commits, err := w.s.GH.PullCommits(ctx, w.r.Name, number)
+	w.pulls[number] = pullCommitList{commits, err}
+	if err == nil {
+		for i := range commits {
+			if sha := commits[i].SHA; sha != "" {
+				w.bySHA[sha] = &commits[i]
+			}
+		}
+	}
+	return commits, err
+}
+
 func (w *workerPass) matchSnapshots(ctx context.Context, hs *reapHost, c *workerCand, p *github.Pull, rec *reapReceipt, listed []handoverCommit, errs *[]error) (string, bool) {
 	var matches []handoverCommit
 	for _, v := range listed {
@@ -1283,7 +1312,7 @@ func (w *workerPass) matchSnapshots(ctx context.Context, hs *reapHost, c *worker
 		seen[v.snapshot.Commit] = true
 	}
 	matches = nil
-	commits, e := w.s.GH.PullCommits(ctx, w.r.Name, p.Number)
+	commits, e := w.pullCommits(ctx, p.Number)
 	if e != nil {
 		return snapshotUnread(ctx, e, rec, errs)
 	}
@@ -1291,7 +1320,6 @@ func (w *workerPass) matchSnapshots(ctx context.Context, hs *reapHost, c *worker
 		if v.SHA == "" {
 			continue
 		}
-		rememberReapCommit(w.s.reapCommitKey(w.r, v.SHA), v)
 		subject, _, _ := strings.Cut(v.Commit.Message, "\n")
 		job, ok := strings.CutPrefix(strings.TrimSuffix(subject, "\r"), "panewire hand-over snapshot of ")
 		if !ok || !reap.ValidJobName(job) || seen[v.SHA] || len(v.Parents) != 1 || v.Parents[0].SHA != c.head {
@@ -1335,7 +1363,7 @@ func (w *workerPass) selectSnapshots(ctx context.Context, hs *reapHost, c *worke
 		if !found {
 			continue
 		}
-		task, e := w.s.prTask(ctx, w.r, *p)
+		task, e := w.s.prTaskWithCommits(ctx, w.r, *p, w.bySHA)
 		if e != nil {
 			return snapshotUnread(ctx, e, rec, errs)
 		}
