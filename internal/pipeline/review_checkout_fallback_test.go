@@ -44,7 +44,7 @@ func TestSpecPlacedSpawnWithoutPaneResultIsReaped(t *testing.T) {
 	label := arg(runner.spawns[0], "-l")
 	// The node prepares <label>-checkout; no local checkout is named, so the
 	// receipt names the node worktree by label and the sweep resolves its host
-	// and path from the job record.
+	// from the job record and its path from the host's work root.
 	var cleanups []reapReceipt
 	for _, row := range reviewReceipts(t, s, r) {
 		if row.Action == "reviewer-cleanup" {
@@ -71,7 +71,7 @@ func TestSpecPlacedSpawnWithoutPaneResultIsReaped(t *testing.T) {
 	s.Config.Reap.Enabled, s.Config.Reap.Act = true, true
 	s.Config.Reap.WorktreeAfter, s.Config.Reap.ScanAfter = "168h", "720h"
 	s.Config.Review.Timeout = "10m"
-	s.Config.Hosts = []reap.Host{{Name: "node", SSH: "ops@node.example", Machine: "node-a"}}
+	s.Config.Hosts = []reap.Host{{Name: "node", SSH: "ops@node.example", Machine: "node-a", WorkRoot: "/node"}}
 	// A pass that spawned the label may still be waiting on it for one review
 	// timeout; the sweep visits it once that has gone.
 	reviewed, ok := parseReviewerLabel(label)

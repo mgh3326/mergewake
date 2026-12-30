@@ -114,19 +114,15 @@ func TestLostOverdueReviewerCaptureNeverRuns(t *testing.T) {
 	}
 }
 
-// (f) A pane panewire's node already closed counts as gone: no pane is left,
-// so both the guarded remote worktree removal and the local mirror checkout
-// removal run.
+// (f) A pane panewire's node already closed counts as gone: the local mirror
+// checkout removal runs and no close is recorded as skipped. The replaced
+// reviewer's close knows its host and pane only, so no remote directory is
+// guessed: the node's worktree is left to the reviewer sweep.
 func TestLostOverdueReviewerGonePaneCountsAsClosed(t *testing.T) {
 	s, g, r, runner, c := interruptedReviewer(t)
 	old := readReviewerJob(t, s, r, 1)
 	hub := lostPaneHub(t, s, runner, old, "working")
-	// The spawn's answer names the pane's cwd, but nothing lists the pane.
-	old.Spawned = "OK pane=p1 host=node-a cwd=/repo/" + old.Label
-	x := &panewireExecutor{s: s, repo: r, pr: g.pull}
-	if err := x.saveReviewerJob(old); err != nil {
-		t.Fatal(err)
-	}
+	// Nothing lists the pane.
 	hub.agents["agents"] = []any{}
 	hub.agents["panes"] = []any{}
 	// The pass's detached checkout is still on the node at the reviewed head.
@@ -149,18 +145,17 @@ func TestLostOverdueReviewerGonePaneCountsAsClosed(t *testing.T) {
 	if err := s.Review(context.Background(), r, 7, "", Options{}); err != nil {
 		t.Fatal(err)
 	}
-	removes := hub.ops("worktree.remove")
-	if len(removes) != 1 || removes[0]["cwd"] != "/repo/"+old.Label || removes[0]["detached"] != true {
+	if removes := hub.ops("worktree.remove"); len(removes) != 0 {
 		t.Fatalf("worktree.remove = %v", removes)
 	}
 	if !mirror {
 		t.Fatalf("the local mirror checkout was still there before the replacement: git %v", gitCalls(runner, r.Root))
 	}
-	var removed bool
+	var gone bool
 	for _, row := range auditRows(t, s, r, "reviewer-cleanup") {
-		removed = removed || row["result"] == "removed"
+		gone = gone || row["label"] == old.Label && row["result"] == "skipped" && row["reason"] == "pane gone; remote cwd unavailable or mismatched"
 	}
-	if !removed {
+	if !gone {
 		t.Fatalf("reviewer-cleanup = %v", auditRows(t, s, r, "reviewer-cleanup"))
 	}
 	if rows := auditRows(t, s, r, "reviewer-close-skipped"); len(rows) != 0 {

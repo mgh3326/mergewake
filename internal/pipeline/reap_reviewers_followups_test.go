@@ -37,6 +37,7 @@ func TestReapReviewerAgedJobUnknownAfterBackoffStillReleasesCheckout(t *testing.
 	// A kept refusal whose backoff has passed, read by a fresh process: no
 	// in-memory backoff is left, so the aged label's close is retried.
 	seedReapRows(t, f.s, testRepo.Name, reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: 12, Label: f.label, Result: "kept", Reason: reviewerNotClosable, RetryAfter: reviewerNow.Add(time.Hour)})
+	f.spawnRow(t, f.label, "w1:p5", "/repo/"+f.label)
 	f.clearPanes()
 	f.passAfter(t, 3*time.Hour)
 	if n := len(f.jobCloses()); n != 1 {

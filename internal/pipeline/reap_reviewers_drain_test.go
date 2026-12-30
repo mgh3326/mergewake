@@ -64,11 +64,13 @@ func TestReapReviewerSpecCheckoutRowIsACandidateWithoutItsPane(t *testing.T) {
 
 // A label the receipts never named survives in decisions.jsonl: a reviewer
 // audit row, here with no host, is a candidate, the job record names the host
-// and cwd, and the guarded path removes it.
+// and the host's work root the directory, and the guarded path removes it.
 func TestReapReviewerLeakedLabelFromAuditRowIsRemoved(t *testing.T) {
 	f := newReviewerFix(t)
 	label := reviewerLabelFor(31, 5*24*time.Hour)
-	cwd := "/repo/" + label
+	// The journal names no directory: the host's work root does.
+	f.s.Config.Hosts[0].WorkRoot = "/repo"
+	cwd := "/repo/" + label + reviewerCheckoutSuffix
 	f.hub.detached[cwd] = true
 	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a"}
 	seedDecisionRows(t, f.s, testRepo.Name, map[string]any{"command": "reviewer-cleanup", "value": map[string]any{
@@ -927,7 +929,9 @@ func TestReapReviewerNewCleanupRowWorktreeIsARemotePath(t *testing.T) {
 func TestReapReviewerAuditLabelWithALivePaneKeepsTheWindow(t *testing.T) {
 	f := newReviewerFix(t)
 	label := reviewerLabelFor(83, 5*time.Minute)
-	cwd := "/repo/" + label
+	// The journal names no directory: the host's work root does.
+	f.s.Config.Hosts[0].WorkRoot = "/repo"
+	cwd := "/repo/" + label + reviewerCheckoutSuffix
 	f.addPane("w1:p9", label, cwd)
 	f.hub.detached[cwd] = true
 	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a"}
@@ -1109,7 +1113,9 @@ func TestReapReviewerDrainedHostDoesNotSpendTheAuditAllowance(t *testing.T) {
 func TestReapReviewerErrorRowDoesNotBlockTheJournalCheckpoint(t *testing.T) {
 	f := newReviewerFix(t)
 	label := reviewerLabelFor(601, time.Hour)
-	cwd := "/repo/" + label
+	// The journal names no directory: the host's work root does.
+	f.s.Config.Hosts[0].WorkRoot = "/repo"
+	cwd := "/repo/" + label + reviewerCheckoutSuffix
 	f.hub.detached[cwd] = true
 	f.hub.forbid = map[string]bool{"worktree.remove": true}
 	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a"}

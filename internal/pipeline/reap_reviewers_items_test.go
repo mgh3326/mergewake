@@ -104,6 +104,7 @@ func TestReapReviewerClosedReceiptBeforeCleanupStillRemovesWorktree(t *testing.T
 	f.setJob(func(j *integrations.JobRecord) { j.State = "completed" })
 	f.clearPanes()
 	seedReapRows(t, f.s, testRepo.Name, reapReceipt{Action: "reviewer-reap", Repo: testRepo.Name, PR: 12, Label: f.label, Host: "node-a", Result: "closed", Reason: reviewerAlreadyClosed})
+	f.spawnRow(t, f.label, "w1:p5", "/repo/"+f.label)
 	f.passAfter(t, 30*time.Minute)
 	if n := len(f.hub.ops("worktree.remove")); n != 1 {
 		t.Fatalf("worktree.remove=%d, want the stranded checkout removed: %v", n, rowSummary(f.rows(t)))

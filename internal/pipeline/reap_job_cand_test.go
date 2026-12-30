@@ -80,11 +80,11 @@ func summaryCount(t *testing.T, out *bytes.Buffer, key string) int {
 	return int(n)
 }
 
-// hkJobRecord is a worker's job record in the JSON shape of handoffkeep
+// docsJobRecord is a worker's job record in the JSON shape of handoffkeep
 // docs/jobs.md. hk stores no absolute local path, so that shape names no
 // directory: the cwd key is added here so that a decode which still read one
 // would send a host a request for it.
-const hkJobRecord = `{"job_id":"job","task_id":3074,"host":"node-a","state":"completed",
+const docsJobRecord = `{"job_id":"job","task_id":3074,"host":"node-a","state":"completed",
 "role":"implementer","label":"job","family":"anthropic","profile":"sonnet@high","pool":"claude",
 "owner_lane":"desk","parent_lane":"desk","pane_id":"w3:p1",
 "worktree":{"origin":"git@github.com:example/project.git","branch":"wk/job","head":%q},
@@ -93,14 +93,18 @@ const hkJobRecord = `{"job_id":"job","task_id":3074,"host":"node-a","state":"com
 // A merged PR's checkout known only from the worktree listing is judged and
 // removed, and no host is asked about a directory from the job record: not by a
 // whole-repo pass, and not by a --pr pass, whose merged-PR stage resolves the
-// PR's binding too. The pass record counts no job-record source.
+// PR's binding too and, as before, leaves a wk/ checkout to the whole-repo
+// pass. The pass record counts no job-record source.
 func TestReapJobRecordNamesNoDirectory(t *testing.T) {
 	const recordDir = "/record/job.wt"
-	for name, pr := range map[string]int{"whole repo": 0, "one PR": 40} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pr, removes int
+	}{{"whole repo", 0, 1}, {"one PR", 40, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
 			s, hub, _ := workerFixture(t, workerPR(40, true, "abc123"))
 			var rec integrations.JobRecord
-			if err := json.Unmarshal(fmt.Appendf(nil, hkJobRecord, headSHA, recordDir), &rec); err != nil {
+			if err := json.Unmarshal(fmt.Appendf(nil, docsJobRecord, headSHA, recordDir), &rec); err != nil {
 				t.Fatal(err)
 			}
 			sink := s.Sink.(*jobSink)
@@ -108,14 +112,14 @@ func TestReapJobRecordNamesNoDirectory(t *testing.T) {
 			// A request for the record's directory would find a checkout there.
 			hub.wtPaths[recordDir], hub.branches[recordDir] = true, "wk/job"
 
-			if err := s.Reap(context.Background(), testRepo, pr, Options{}); err != nil {
+			if err := s.Reap(context.Background(), testRepo, tc.pr, Options{}); err != nil {
 				t.Fatal(err)
 			}
 			removes := hub.ops("worktree.remove")
-			if len(removes) != 1 || removes[0]["cwd"] != workerCwd || removes[0]["expect_head"] != headSHA {
+			if len(removes) != tc.removes || tc.removes == 1 && (removes[0]["cwd"] != workerCwd || removes[0]["expect_head"] != headSHA) {
 				t.Fatalf("removes: %#v", removes)
 			}
-			if rows := workerLogRows(t, s); len(rows) != 1 || rows[0]["result"] != "removed" || rows[0]["worktree"] != workerCwd {
+			if rows := workerLogRows(t, s); len(rows) != tc.removes || tc.removes == 1 && (rows[0]["result"] != "removed" || rows[0]["worktree"] != workerCwd) {
 				t.Fatalf("rows: %v", rows)
 			}
 			for _, command := range hub.commands {

@@ -63,6 +63,24 @@ func (f *reviewerFix) addReviewer(label, pane string) {
 	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: pane}
 }
 
+// spawnRow appends the receipt the spawn cleanup writes for a reviewer while
+// its pane is present: it names the pane's directory, which the job record does
+// not.
+func (f *reviewerFix) spawnRow(t *testing.T, label, pane, cwd string) {
+	t.Helper()
+	l, ok := parseReviewerLabel(label)
+	if !ok {
+		t.Fatalf("not a reviewer label: %q", label)
+	}
+	row := reapReceipt{Action: "reviewer-cleanup", Repo: testRepo.Name, PR: l.pr, Host: "node-a", Pane: pane, Label: label, Cwd: cwd,
+		Result: "pending-cleanup", Reason: "pane still present; panewire closes it and a later sweep cleans up"}
+	all, err := f.s.reapReceipts(testRepo.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedReapRows(t, f.s, testRepo.Name, append(all, row)...)
+}
+
 // acts counts the hub ops that read a composer, close a pane or remove a
 // worktree; the host scan's worktree.inspect of each pane cwd is not one.
 func (f *reviewerFix) acts() int {
@@ -276,8 +294,10 @@ func TestReapReviewer_D_I4_KeepsPaneTheJobDoesNotName(t *testing.T) {
 				f.hub.agents[list].([]any)[0].(map[string]any)["cwd"] = "/repo/elsewhere"
 			}
 			// Still a worktree of this repo, so the pane is this sweep's
-			// candidate; the job's own unused worktree is removed anyway.
+			// candidate; the job's own unused worktree, which the spawn's
+			// receipt names, is removed anyway.
 			f.hub.detached["/repo/elsewhere"] = true
+			f.spawnRow(t, label, "w1:p5", "/repo/"+label)
 		}, "removed", ""},
 		{"host", func(f *reviewerFix, label string) {
 			rec := f.sink.recs[label]
@@ -585,6 +605,7 @@ func TestReapReviewer_L2_RefusedRemoteStopsBeforeLocalRemoval(t *testing.T) {
 	cwd := "/repo/" + label
 	f.sink.recs[label] = integrations.JobRecord{State: "completed", Role: "reviewer", Label: label, Host: "node-a", PaneID: "w1:p5"}
 	f.hub.detached[cwd] = true
+	f.spawnRow(t, label, "w1:p5", cwd)
 	f.hub.removeOutcome = "dirty"
 	if err := f.reap(t, 0, Options{}); err != nil {
 		t.Fatal(err)

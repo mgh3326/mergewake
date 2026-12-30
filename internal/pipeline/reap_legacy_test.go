@@ -950,7 +950,7 @@ func TestLegacySweepWrittenCounters(t *testing.T) {
 	sink.recs["job-z"] = integrations.JobRecord{State: "completed", Host: "node-z", Label: "job-z"}
 	var out strings.Builder
 	s.Out = &out
-	if err := s.ReapLegacy(context.Background(), testRepo, "", plan()); err == nil || !strings.Contains(err.Error(), "PR 44 job binding") {
+	if err := s.ReapLegacy(context.Background(), testRepo, "", Options{}); err == nil || !strings.Contains(err.Error(), "PR 44 job binding") {
 		t.Fatalf("want the binding error reported, got %v", err)
 	}
 	records := auditRows(t, s, testRepo, auditReapLegacy)
@@ -968,10 +968,10 @@ func TestLegacySweepWrittenCounters(t *testing.T) {
 	}
 }
 
-// failingJobSink fails every job record read.
-type failingJobSink struct{ *jobSink }
+// unreadableJobSink fails every job record read.
+type unreadableJobSink struct{ *jobSink }
 
-func (failingJobSink) Job(context.Context, string) (integrations.JobRecord, error) {
+func (unreadableJobSink) Job(context.Context, string) (integrations.JobRecord, error) {
 	return integrations.JobRecord{}, errors.New("hk jobs unreachable")
 }
 
@@ -979,8 +979,8 @@ func (failingJobSink) Job(context.Context, string) (integrations.JobRecord, erro
 // counted as a missing record.
 func TestLegacySweepReportsJobReadError(t *testing.T) {
 	s, _, _ := legacyFixture(t)
-	s.Sink = failingJobSink{s.Sink.(*jobSink)}
-	if err := s.ReapLegacy(context.Background(), testRepo, "", plan()); err == nil || !strings.Contains(err.Error(), "job job-a: hk jobs unreachable") {
+	s.Sink = unreadableJobSink{s.Sink.(*jobSink)}
+	if err := s.ReapLegacy(context.Background(), testRepo, "", Options{}); err == nil || !strings.Contains(err.Error(), "job job-a: hk jobs unreachable") {
 		t.Fatalf("want the job read error reported, got %v", err)
 	}
 	records := auditRows(t, s, testRepo, auditReapLegacy)

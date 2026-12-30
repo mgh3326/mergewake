@@ -133,8 +133,9 @@ func TestReapReviewerOrdinaryRowFetchesBoundWorktree(t *testing.T) {
 	s, run := jobCandFixture(t)
 	gh := &unlistedPullGH{}
 	s.GH = gh
-	noPane := run.outs[key("herdr", "pane", "list")]
-	_, run.outs[key("herdr", "pane", "list")] = paneJSON("/repo.wt")
+	agents, panes := run.outs[key("herdr", "agent", "list")], run.outs[key("herdr", "pane", "list")]
+	run.outs[key("herdr", "agent", "list")] = `{"result":{"agents":[{"pane_id":"w1:p2","agent_status":"working","cwd":"/repo.wt"}]}}`
+	run.outs[key("herdr", "pane", "list")] = `{"result":{"panes":[{"pane_id":"w1:p2","cwd":"/repo.wt"}]}}`
 	seedReapRows(t, s, testRepo.Name, reapReceipt{Action: "reviewer-cleanup", Repo: testRepo.Name,
 		PR: jobRecordPR.Number, Host: "local", Label: "rv-12", Worktree: "/work/rv-12" + reviewerCheckoutSuffix,
 		Result: "removed", Reason: "pane gone", Time: time.Now().Add(-25 * time.Hour).UTC()})
@@ -154,7 +155,7 @@ func TestReapReviewerOrdinaryRowFetchesBoundWorktree(t *testing.T) {
 	if gh.fetched(jobRecordPR.Number) {
 		t.Fatalf("PR refetched again inside the backoff; fetched %v", gh.prs)
 	}
-	run.outs[key("herdr", "pane", "list")] = noPane
+	run.outs[key("herdr", "agent", "list")], run.outs[key("herdr", "pane", "list")] = agents, panes
 	s.Now = func() time.Time { return time.Now().Add(25 * time.Hour) }
 	if err := s.Reap(context.Background(), testRepo, 0, Options{}); err != nil {
 		t.Fatal(err)
