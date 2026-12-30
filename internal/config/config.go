@@ -884,6 +884,10 @@ type Archive struct {
 	HoldCheckouts   bool     `yaml:"hold_checkouts"`
 	HoldFilesExcept []string `yaml:"hold_files_except"`
 	HoldLane        string   `yaml:"hold_lane"`
+	// Pack writes a job to Drive as job.tar.gz plus manifest.json.
+	Pack bool `yaml:"pack"`
+	// PackDir is the work directory on the archive host, outside DriveDir.
+	PackDir string `yaml:"pack_dir"`
 }
 
 type ArchiveDrop struct {
@@ -1910,6 +1914,9 @@ func validateArchive(a *Archive) error {
 	if strings.HasPrefix(a.ArchiveHost, "-") || strings.ContainsAny(a.ArchiveHost, " \t\r\n") {
 		return errors.New("reap.archive.archive_host must be empty, local, or an ssh destination")
 	}
+	if err := validateArchivePack(a); err != nil {
+		return err
+	}
 	if !a.Enabled {
 		return nil
 	}
@@ -1920,6 +1927,37 @@ func validateArchive(a *Archive) error {
 		return errors.New("reap.archive.drive_dir must be an absolute path; ~ expands only for a local archive host")
 	}
 	return nil
+}
+
+// validateArchivePack checks the pack keys. pack_dir holds half-made files, so
+// it must not be the synced folder, sit inside it or hold it. Both paths expand
+// ~/ only when the archive host is this machine, as drive_dir does.
+func validateArchivePack(a *Archive) error {
+	if a.PackDir == "" {
+		if a.Pack {
+			return errors.New("reap.archive.pack_dir is required with reap.archive.pack")
+		}
+		return nil
+	}
+	dir, drive := a.PackDir, a.DriveDir
+	if a.ArchiveHost == "" || a.ArchiveHost == "local" {
+		dir, drive = Expand(dir), Expand(drive)
+	}
+	if !filepath.IsAbs(dir) {
+		return errors.New("reap.archive.pack_dir must be an absolute path; ~ expands only for a local archive host")
+	}
+	if filepath.IsAbs(drive) && (pathWithin(dir, drive) || pathWithin(drive, dir)) {
+		return errors.New("reap.archive.pack_dir must not equal, contain or lie inside drive_dir")
+	}
+	a.PackDir = dir
+	return nil
+}
+
+// pathWithin reports whether p is dir or lies below it, comparing the cleaned
+// text of two absolute paths.
+func pathWithin(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func validArchiveCachePath(p string) bool {
