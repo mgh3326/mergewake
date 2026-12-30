@@ -1145,7 +1145,7 @@ func (g *handoverBudgetGH) PullCommits(ctx context.Context, _ string, n int) ([]
 }
 
 func TestReapHandoverHostBudget(t *testing.T) {
-	for _, mode := range []string{"inventory", "dirty", "unpushed"} {
+	for _, mode := range []string{"inventory", "dirty", "unpushed", "expired"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				useInProcessHub(t)
@@ -1153,6 +1153,10 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				f.s.Config.Reap.HandoverCheckouts = true
 				gh := &handoverBudgetGH{handoverGH: &handoverGH{workerGH: f.gh, commits: map[string]github.Commit{}}}
 				gh.delay = 100 * time.Millisecond
+				if mode == "expired" {
+					// At 2.1s the first share is gone and the stage has 1.9s left.
+					gh.delay = 1800 * time.Millisecond
+				}
 				if mode == "inventory" {
 					gh.delay = 3200 * time.Millisecond
 				}
@@ -1198,6 +1202,12 @@ func TestReapHandoverHostBudget(t *testing.T) {
 				hosts := f.scan(t)
 				ctx := budgetCtx(t, 4*time.Second)
 				gh.stage, _ = ctx.Deadline()
+				if mode == "expired" {
+					until, cancel := context.WithTimeout(context.Background(), 2100*time.Millisecond)
+					defer cancel()
+					f.hub.holdRemove = map[string]<-chan struct{}{"node-a": until.Done()}
+					ctx = reap.WithMutationParent(ctx, context.Background())
+				}
 				rows, errs := f.run(ctx, hosts, true)
 				if !gh.deadline.Equal(gh.stage) || gh.lists != 1 || !errors.Is(errors.Join(errs...), ErrReapRepoBudget) || len(rows) != 2 || rows[1].Host != "second" || rows[1].Result != "removed" || f.cursorEntries(t)["node"] != "/work/node-job.wt" {
 					t.Fatalf("stage %v listing %v lists %d errors %v rows %v cursor %v", gh.stage, gh.deadline, gh.lists, errs, rows, f.cursorEntries(t))

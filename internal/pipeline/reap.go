@@ -50,9 +50,12 @@ type reapReceipt struct {
 	Source   string    `json:"source,omitempty"`    // what named a merged-PR worktree: pane, receipt or job-record
 	Kind     string    `json:"kind,omitempty"`      // orphan-worktree classification
 
-	Snapshot    string           `json:"snapshot,omitempty"`
-	SnapshotRef string           `json:"snapshot_ref,omitempty"`
-	SavedFiles  []reap.SavedFile `json:"saved_files,omitempty"`
+	Snapshot      string           `json:"snapshot,omitempty"`
+	SnapshotRef   string           `json:"snapshot_ref,omitempty"`
+	SavedFiles    []reap.SavedFile `json:"saved_files,omitempty"`
+	SavedTotal    int              `json:"saved_total,omitempty"`
+	SavedDocument string           `json:"saved_document,omitempty"`
+	UnsavedReason string           `json:"unsaved_reason,omitempty"`
 
 	// beforeRemoval marks the row that records a commit ahead of its checkout's
 	// removal. It is always appended, and the row after the removal is the one
@@ -153,8 +156,12 @@ func (s *Service) headCommit(ctx context.Context, r config.Repo, p github.Pull) 
 	return s.reapCommit(ctx, r, p.Head.SHA)
 }
 
+func (s *Service) reapCommitKey(r config.Repo, sha string) string {
+	return s.state(r.Name) + "\x00" + sha
+}
+
 func (s *Service) reapCommit(ctx context.Context, r config.Repo, sha string) (github.Commit, error) {
-	k := s.state(r.Name) + "\x00" + sha
+	k := s.reapCommitKey(r, sha)
 	reapHeadMu.Lock()
 	c, ok := reapHeadCommits[k]
 	reapHeadMu.Unlock()
@@ -165,10 +172,14 @@ func (s *Service) reapCommit(ctx context.Context, r config.Repo, sha string) (gi
 	if e != nil {
 		return c, e
 	}
+	rememberReapCommit(k, c)
+	return c, nil
+}
+
+func rememberReapCommit(k string, c github.Commit) {
 	reapHeadMu.Lock()
 	reapHeadCommits[k] = c
 	reapHeadMu.Unlock()
-	return c, nil
 }
 
 func (s *Service) reapLog(repo string) string { return filepath.Join(s.state(repo), "reap.jsonl") }

@@ -67,13 +67,13 @@ func workerDueAgeOf(reason string) time.Duration {
 	switch reason {
 	case
 		// What is waited for can happen on its own.
-		"watch-pending", "too-young", "recovery-open", "job-active", "pane-in-use", "pane-scan-failed", "busy",
+		"watch-pending", "too-young", "recovery-open", "job-active", "snapshot-job-active", "pane-in-use", "pane-scan-failed", "busy",
 		// Waits only for the revert's own merge to be green.
 		"reverted",
 		// A read, or a call of the node, that failed.
 		"ancestry-unread", "branch-head-unread", "verdict-unread", "open-pr-unread", "revert-check-failed", "merge-commit-unknown",
 		"merged-at-unknown", "job-unreadable", "job-binding-error", "status-check-failed", "git-failed",
-		"worktree-inspect-error", "guard-error":
+		"worktree-inspect-error", "guard-error", "snapshot-unread":
 		return workerRetryAge
 	}
 	return workerDueAge

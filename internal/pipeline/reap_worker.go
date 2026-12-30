@@ -254,6 +254,13 @@ func (w *workerPass) reapHost(ctx context.Context, hs *reapHost, dueLeft []worke
 	}
 	w.handovers = func() (context.Context, []handoverCommit, error) {
 		if !w.listedOnce {
+			// A late removal must leave the shared read for the next host.
+			if err := reapBudgetCheck(hostCtx, "snapshot inventory"); err != nil {
+				return hostCtx, nil, err
+			}
+			if hostCtx.Err() != nil {
+				return hostCtx, nil, hostCtx.Err()
+			}
 			started := time.Now()
 			w.listed, w.listingErr = w.listedSnapshots(ctx)
 			w.listedOnce = true
@@ -1281,8 +1288,13 @@ func (w *workerPass) matchSnapshots(ctx context.Context, hs *reapHost, c *worker
 		return snapshotUnread(ctx, e, rec, errs)
 	}
 	for _, v := range commits {
-		job, ok := strings.CutPrefix(strings.TrimRight(v.Commit.Message, "\r\n"), "panewire hand-over snapshot of ")
-		if !ok || !reap.ValidJobName(job) || v.SHA == "" || seen[v.SHA] || len(v.Parents) != 1 || v.Parents[0].SHA != c.head {
+		if v.SHA == "" {
+			continue
+		}
+		rememberReapCommit(w.s.reapCommitKey(w.r, v.SHA), v)
+		subject, _, _ := strings.Cut(v.Commit.Message, "\n")
+		job, ok := strings.CutPrefix(strings.TrimSuffix(subject, "\r"), "panewire hand-over snapshot of ")
+		if !ok || !reap.ValidJobName(job) || seen[v.SHA] || len(v.Parents) != 1 || v.Parents[0].SHA != c.head {
 			continue
 		}
 		seen[v.SHA] = true
@@ -1443,6 +1455,7 @@ func (w *workerPass) requestSnapshot(ctx context.Context, hs *reapHost, c worker
 		err = errors.New("missing outcome or inconsistent snapshot in worktree.remove answer")
 	}
 	if err != nil {
+		rec.hostSkip = hostUnreachableFailure(hs.host.Name, fmt.Errorf("%s %s: %w", hs.host.Name, c.path, err))
 		rec.Result, rec.Reason, rec.Error = "error", "guard-error", receiptError(err)
 		return rec
 	}
@@ -1451,6 +1464,9 @@ func (w *workerPass) requestSnapshot(ctx context.Context, hs *reapHost, c worker
 	rec.Error = boundReceiptError(answer.Detail)
 	if answer.Outcome == "removed" {
 		rec.Result, rec.Reason, rec.SavedFiles = "removed", "", answer.Saved
+		rec.SavedTotal, rec.SavedDocument = answer.SavedTotal, answer.SavedDocument
+	} else if answer.Outcome == "untracked-unsaved" {
+		rec.UnsavedReason = boundReceiptError(answer.Reason)
 	}
 	return rec
 }

@@ -89,7 +89,7 @@ func TestWorkerDueAgeOf(t *testing.T) {
 			"pane-in-use", "pane-scan-failed", "busy",
 			"ancestry-unread", "branch-head-unread", "verdict-unread", "open-pr-unread", "revert-check-failed", "merge-commit-unknown",
 			"merged-at-unknown", "job-unreadable", "job-binding-error", "status-check-failed", "git-failed",
-			"worktree-inspect-error", "guard-error",
+			"worktree-inspect-error", "guard-error", "snapshot-unread", "snapshot-job-active:running",
 		},
 		6 * time.Hour: {
 			"unpushed", "dirty", "ignored-files:2-abc", "base-mismatch", "job-unknown", "job-conflict",

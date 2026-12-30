@@ -542,8 +542,9 @@ retry a merged worker's `dirty` or `unpushed` checkout against a hand-over
 snapshot. A locally unpushed HEAD needs this proof before any removal request.
 The PR must stand, main must be healthy and no open PR or pane may use the
 checkout. The snapshot's only parent must be HEAD. Reap checks the hand-over
-refs, then the merged PR's snapshot messages if the ref was released. A fresh
-hk record must name this host and directory, a terminal job and the PR's task.
+refs, then the merged PR's snapshot messages if the ref was released.
+If none of the first 250 PR commits or retained refs match, the checkout stays.
+A fresh hk record must name this host and directory, a terminal job and the PR's task.
 Missing or foreign records leave the original refusal. An active job gives
 `snapshot-job-active:<state>`, a missing or different task gives
 `snapshot-task-mismatch`, and a failed read gives `snapshot-unread`.
@@ -554,8 +555,15 @@ omit both disposable and expendable lists. Ignored files outside
 snapshot (newest first, three attempts total). An older node's `invalid_args`
 keeps the original reason. Other refusals such as `snapshot-unavailable` and
 `untracked-unsaved` keep their reason and files. Check `reap.jsonl` for the
-commit and ref before each request and `saved_files` on success. A lost reply
-produces an error row.
+commit and ref before each request. A lost reply produces an error row.
+
+On success the receipt may include `saved_files` (each with `path`, `sha256` and
+`attachment`), `saved_total` (file count) and `saved_document` (the hk document
+listing all saved files). For `untracked-unsaved`, the row keeps the files and
+records the node's optional `reason` as `unsaved_reason`. Known values are
+`not_regular`, `unreadable`, `too_many`, `too_large`, `credential_name`,
+`type_not_accepted`, `save_failed`, `secret_like_content` and `changed_after_save`.
+Unknown values follow the same redaction and length limits as other node text.
 
 `repos[].reap.expendable_changes` (default empty, off) lets a merged PR's
 worktree go although files in it changed. It is for tools that rewrite files in
