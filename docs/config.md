@@ -1136,6 +1136,8 @@ A single PR's fetch failure never aborts the pass.
 | `hold_checkouts` | `false` | 작업 폴더 자체 또는 하위에 Git 작업 사본이 있으면 보류합니다. |
 | `hold_files_except` | `[]` | `exclude`처럼 작업 이름에 적용하는 glob 목록. 일치하면 파일 규칙만 해제합니다. |
 | `hold_lane` | 비어 있음 | 담당 레인을 읽을 수 없을 때 알릴 레인. 두 보류 규칙 중 하나라도 켜면 필수입니다. |
+| `pack` | `false` | 작업 하나를 `job.tar.gz`와 `manifest.json` 두 파일로 올립니다. [묶음 보관](#묶음-보관-pack)을 보세요. |
+| `pack_dir` | 비어 있음, `pack`이면 필수 | 보관 호스트의 작업 디렉터리. 절대 경로이며 앞의 `~/`는 `drive_dir`처럼 보관 호스트가 이 장비일 때만 펼칩니다. `drive_dir`와 같거나, 그 안에 있거나, 그것을 포함하면 설정 오류입니다. 만드는 중인 파일이 동기화 폴더에 들어가면 안 되기 때문입니다. |
 
 잘못된 glob은 설정 오류입니다. 두 보관 경로 모두 이름, 작업 종료, 패널 사용 여부와
 경과 시간을 확인한 뒤 아래 순서로 판정합니다. 이미 Drive에 올린 폴더의 삭제를
@@ -1300,14 +1302,17 @@ Archiving runs these steps in order:
    archive host, relayed through this machine (`ssh` on either side as
    configured); inspected text files are copied from the exact snapshot scanned
    during planning. If a copied source changes before deletion, the job is kept.
-   The Drive copy is a plain directory, not an archive file. A
+   Without `pack` the Drive copy is a plain directory, not an archive file;
+   with `pack` most jobs are written as one `job.tar.gz` instead
+   ([묶음 보관](#묶음-보관-pack)). A
    job with nothing but excluded, oversized or non-regular entries copies
    nothing.
 3. **Verify**: every archived file's sha256 is computed on both sides and must
    match; oversized file fingerprints are computed on the job host only. A
    missing, duplicate or unexpected hash record fails the archive. A path
    that cannot be hashed on the Drive side is named in the error (redacted),
-   so the row shows which file the copy lost.
+   so the row shows which file the copy lost. A packed job is verified from
+   its `job.tar.gz` instead.
 4. **Filter**: `text_max_bytes` bounds local secret-pattern inspection for
    regular `*.md` and `*.json` files. The nine patterns are pinned from
    `handoffkeep@8673725 internal/guard/guard.go:20-41`. Matches are excluded
@@ -1358,6 +1363,74 @@ job host needs `find`, `chmod`, `stat`, `tar`, `xargs` and
 this machine `bash`. A job dir whose listing exceeds the 4 MiB command
 output limit fails and is kept.
 
+#### 묶음 보관 (`pack`)
+
+`pack`을 켜면 끝난 작업 하나가 Drive에서 파일 두 개, `job.tar.gz`와
+`manifest.json`이 됩니다. 원본 폴더는 묶은 파일을 다시 풀어 모든 파일이 원본과
+같은 것을 확인한 뒤에만 지웁니다. `pack`이 꺼져 있으면 아무것도 바뀌지
+않습니다. 이미 Drive에 있는 파일은 지우거나 옮기거나 묶지 않습니다.
+
+어떤 작업을 묶는지는 위에서부터 처음 맞는 줄이 정합니다.
+
+| 순서 | 조건 | 형태 |
+| --- | --- | --- |
+| 1 | `pack`이 꺼져 있음 | 낱개 파일 |
+| 2 | 대상 폴더에 완성된 `manifest.json`이 있음 | manifest가 기록한 형태(`pack` 항목이 있으면 묶음, 없으면 낱개) |
+| 3 | 복사할 파일이 없음 | manifest만 |
+| 4 | 작업 이름이 `media_keep`과 일치하거나 루트에 `KEEP-WHOLE`이 있음 | 낱개 파일. 누군가 열어 보려고 표시한 작업입니다. |
+| 5 | 그 밖의 모든 작업(`events/`가 없는 작업 포함) | 묶음 |
+
+계획 줄은 묶는 작업에 `"pack": true`를 적습니다. 묶는 작업은 대상 폴더의
+잠금을 처음부터 끝까지 쥔 채 아래 순서로 진행합니다.
+
+| 단계 | 하는 일 | 실패하면 |
+| --- | --- | --- |
+| 1 | `pack_dir`에서 같은 대상의 이전 실행이 남긴 작업 디렉터리를 지우고 `pack-<대상 sha256 앞 16자리>.<임의 문자>`를 새로 만듭니다. | 오류, 폴더 유지 |
+| 2 | `pack_dir` 파일 시스템의 여유 공간이 계획 바이트의 3배 + 1 GiB 이상인지 확인합니다. | `pack-no-space` 건너뜀, 폴더 유지, 다음 실행에 다시 시도 |
+| 3 | 위 2번 Copy와 같은 방법으로 `<작업>/in`에 복사합니다. | 낱개 보관과 같음 |
+| 4 | 계획한 파일 이름만으로 `<작업>/job.tar.gz`를 만듭니다. 디렉터리 항목과 AppleDouble은 넣지 않습니다. | 오류, 폴더 유지 |
+| 5 | 그 파일을 `<작업>/out`에 풉니다. 디렉터리가 아닌 항목이 계획한 이름과 정확히 같고, 모두 일반 파일이며, sha256이 원본(검사한 텍스트는 검사한 내용)과 같아야 합니다. | 파일 이름을 적은 오류, 폴더 유지, Drive에는 아무것도 없음 |
+| 6 | `job.tar.gz.partial`로 복사해 그곳에서 sha256을 확인한 뒤에만 `job.tar.gz`로 이름을 바꿉니다. | 오류, 폴더 유지 |
+| 7 | hk 노트와 작업 댓글을 남기고 `manifest.json`을 씁니다. | manifest가 없으므로 다시 시도하며 `job.tar.gz`를 새로 씁니다. |
+| 8 | 위 7번 Delete와 같은 확인을 거쳐 원본 폴더를 지웁니다. | 낱개 보관과 같음 |
+| 9 | 성공, 오류, 취소 모두에서 작업 디렉터리를 지웁니다. | 로그에 남기고 작업 결과는 바꾸지 않습니다. |
+
+보관 호스트에는 `tar`(gzip 포함), `df`, `mktemp`와 해시 도구가 필요합니다.
+
+묶음 manifest는 `"version": 3`이고
+`"pack": {"name": "job.tar.gz", "bytes": N, "sha256": "…"}`가 있습니다. 파일별
+sha256을 담은 `files`를 비롯한 다른 항목의 뜻은 같습니다. hk 노트와 작업
+댓글에는 `pack: job.tar.gz <bytes> bytes sha256 <sha256>` 한 줄이 늘고, 보관
+행의 `archive`에는 `pack_bytes`와 `pack_sha256`이 있습니다. 낱개 manifest는
+바뀌지 않습니다.
+
+manifest는 있는데 원본 폴더가 남아 있으면 삭제를 재개합니다. `pack` 항목이 있는
+manifest는 `pack` 설정과 상관없이 Drive의 `job.tar.gz`가 기록한 크기와 sha256
+그대로일 때만 삭제를 허용합니다. 아니면 `drive-dir-exists`로 폴더를 남깁니다. 이
+읽기는 `drive_read_timeout`의 제한을 받고, 넘으면 `drive-read-timeout`으로
+건너뛰었다가 다시 시도합니다. 원본과 `files`의 비교는 그대로 합니다. `pack`
+항목이 없는 manifest는 `pack`을 켜도 전처럼 재개합니다. manifest 없이 낱개
+파일만 있는 대상 폴더(실패한 낱개 복사)에는 그 옆에 묶음을 쓰고 아무것도 지우지
+않습니다.
+
+##### 묶음 복원
+
+`job`은 `job.tar.gz`와 `manifest.json`이 있는 Drive 폴더, `new`는 Drive 밖의 아직
+없는 디렉터리로 바꿔 실행합니다. 마지막 명령은 `manifest.json`의 모든 파일을
+sha256으로 확인합니다.
+
+```sh
+job=/path/to/drive/tasks/<task-id>/<job>
+new=/path/to/restored
+mkdir "$new"
+tar -xzf "$job/job.tar.gz" -C "$new"
+jq -r '.files[] | "\(.sha256)  ./\(.path)"' "$job/manifest.json" |
+  (cd "$new" && sha256sum -c -)
+```
+
+`sha256sum`이 없으면(macOS) 마지막 줄을 `(cd "$new" && shasum -a 256 -c -)`로
+바꿉니다.
+
 In the reap role the stage runs after the PR loop, over each reachable host's
 job dirs — it needs no GitHub call and no pane close. A job is eligible only
 when no pane uses it anymore (neither by name nor by cwd), its hk job record
@@ -1377,8 +1450,9 @@ excluded names; a new job dir under a reused name restarts every clock, since
 its files are newer than the earlier job's final row — the restart writes a
 fresh sighting row even when the earlier row is itself a sighting.
 `archived` and every refusal other than a live pane, a missing pane scan, an
-active or unfinished job, an unknown job, a `job-gone` race, or a fresh
-sighting are final, and a failed attempt is retried at most once an hour, by
+active or unfinished job, an unknown job, a `job-gone` race, a stalled Drive
+read (`drive-read-timeout`), a full `pack_dir` (`pack-no-space`), a hold or a
+fresh sighting are final, and a failed attempt is retried at most once an hour, by
 re-attempting the archive directly rather than starting a fresh sighting. A
 full (non-`--pr`) pass runs the stage; a `--pr` run scopes to one PR's cleanup
 and skips it. Old `close-pane` rows still load but no longer feed the stage.
