@@ -1085,15 +1085,15 @@ func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
 }
 
 func TestArchivePackPreservesDifferentPartial(t *testing.T) {
-	for _, same := range []bool{false, true} {
-		t.Run("same bytes "+strconv.FormatBool(same), func(t *testing.T) {
+	for _, mode := range []string{"different", "same_bytes_true", "hardlink"} {
+		t.Run(mode, func(t *testing.T) {
 			e := setup(t)
 			a := packArchiver(e, "")
 			job(t, e.jobs, "wk-other")
 			p := planIn(t, a, e.jobs, "wk-other")
 			final := filepath.Join(p.Dest, packName)
 			other := filepath.Join(final, packPartialName)
-			hook := &beforeRename{Runner: e.run, final: final, fail: true, same: same}
+			hook := &beforeRename{Runner: e.run, final: final, mode: mode}
 			a.Runner = hook
 			if _, err := a.Apply(context.Background(), p, time.Now()); err == nil {
 				t.Fatal("expected rename failure")
@@ -1112,8 +1112,7 @@ func TestArchivePackPreservesDifferentPartial(t *testing.T) {
 type beforeRename struct {
 	reap.Runner
 	final string
-	fail  bool
-	same  bool
+	mode  string
 	prior []byte
 }
 
@@ -1123,17 +1122,22 @@ func (r *beforeRename) Run(ctx context.Context, name string, args []string, inpu
 			return nil, err
 		}
 		r.prior = []byte("other")
-		if r.same {
+		if r.mode == "same_bytes_true" || r.mode == "hardlink" {
 			var err error
 			r.prior, err = os.ReadFile(args[1])
 			if err != nil {
 				return nil, err
 			}
 		}
-		if err := os.WriteFile(filepath.Join(r.final, packPartialName), r.prior, 0o644); err != nil {
+		nested := filepath.Join(r.final, packPartialName)
+		if r.mode == "hardlink" {
+			if err := os.Link(args[1], nested); err != nil {
+				return nil, err
+			}
+		} else if err := os.WriteFile(nested, r.prior, 0o644); err != nil {
 			return nil, err
 		}
-		if r.fail {
+		if r.mode != "" {
 			return nil, errors.New("rename failed")
 		}
 		if err := os.WriteFile(filepath.Join(r.final, "keep"), []byte("keep"), 0o644); err != nil {

@@ -277,10 +277,12 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 		}
 	}
 	if err != nil {
-		a.removePartial(ctx, partial)
+		// Check the staged name before unlinking it. A failed move can
+		// leave another hard link to the same inode inside the directory.
 		if identity != "" {
-			a.removeNestedPartial(ctx, final, made, identity)
+			a.removeNestedPartial(ctx, partial, final, made, identity)
 		}
+		a.removePartial(ctx, partial)
 		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
 	}
 	return made, nil
@@ -303,16 +305,17 @@ const packIdentityScript = `fileID() {
 
 // mv may have moved the partial into a directory. Never follow a link
 // in its place or remove another file that happens to have this name.
-func (a *Archiver) removeNestedPartial(ctx context.Context, final string, made *packFile, identity string) {
+func (a *Archiver) removeNestedPartial(ctx context.Context, partial, final string, made *packFile, identity string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packCleanupTimeout)
 	defer cancel()
 	nested := path.Join(final, packPartialName)
-	const cleanup = packIdentityScript + `[ -d "$2" ] && [ ! -L "$2" ] || exit 0
+	const cleanup = packIdentityScript + `[ ! -e "$6" ] && [ ! -L "$6" ] || exit 0
+[ -d "$2" ] && [ ! -L "$2" ] || exit 0
 ` + regularFileHash + `[ "$n" -eq "$3" ] && [ "${s%% *}" = "$4" ] || exit 0
 id=$(fileID "$1") || exit 1
 [ "$id" = "$5" ] || exit 0
 rm -f "$1"`
-	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", cleanup, "sh", nested, final, strconv.FormatInt(made.Bytes, 10), made.SHA256, identity); err != nil {
+	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", cleanup, "sh", nested, final, strconv.FormatInt(made.Bytes, 10), made.SHA256, identity, partial); err != nil {
 		slog.Warn("archive partial pack not removed", "file", nested, "error", err)
 	}
 }
