@@ -242,7 +242,7 @@ func (a *Archiver) sendPack(ctx context.Context, file, dest string) (*packFile, 
 	}
 	final := path.Join(dest, packName)
 	partial := path.Join(dest, packPartialName)
-	// mv would move the file into a directory of that name, so refuse one.
+	// Refuse an existing directory before staging a copy.
 	_, err = a.on(ctx, a.SSH, "", "sh", "-c", `if [ -d "$4" ]; then echo "$4 is a directory" >&2; exit 1; fi
 mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 	if err == nil {
@@ -252,37 +252,20 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 			err = errors.New("sha256 mismatch on drive copy")
 		}
 	}
-	// A byte-for-byte copy in a directory is not necessarily our file.
-	// A same-directory rename preserves the staged file's device and inode.
-	var identity string
 	if err == nil {
-		var out []byte
-		out, err = a.on(ctx, a.SSH, "", "sh", "-c", packIdentityScript+`fileID "$1"`, "sh", partial)
-		if err == nil {
-			identity = strings.TrimSpace(string(out))
-			if identity == "" {
-				err = errors.New("missing drive partial identity")
-			}
-		}
-	}
-	if err == nil {
-		_, err = a.on(ctx, a.SSH, "", "mv", "-f", partial, final)
-	}
-	if err == nil {
-		// mv succeeds into a directory that appeared since the check above.
-		var landed *packFile
-		landed, err = a.fileSum(ctx, final)
-		if err == nil && (landed == nil || *landed != *made) {
-			err = fmt.Errorf("%s is not the made file after the rename", final)
-		}
+		// Unlike mv, rename(2) refuses a directory that appeared after the check.
+		_, err = a.on(ctx, a.SSH, "", "perl", "-e", `rename($ARGV[0], $ARGV[1]) or die "$!\n"`, partial, final)
 	}
 	if err != nil {
-		// Check the staged name before unlinking it. A failed move can
-		// leave another hard link to the same inode inside the directory.
-		if identity != "" {
-			a.removeNestedPartial(ctx, partial, final, made, identity)
-		}
 		a.removePartial(ctx, partial)
+		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
+	}
+	// The staged name is free for another writer as soon as rename succeeds.
+	landed, err := a.fileSum(ctx, final)
+	if err == nil && (landed == nil || *landed != *made) {
+		err = fmt.Errorf("%s is not the made file after the rename", final)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
 	}
 	return made, nil
@@ -298,38 +281,14 @@ func (a *Archiver) removePartial(ctx context.Context, partial string) {
 	}
 }
 
-const packIdentityScript = `fileID() {
-  stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
-}
-`
-
-// mv may have moved the partial into a directory. Never follow a link
-// in its place or remove another file that happens to have this name.
-func (a *Archiver) removeNestedPartial(ctx context.Context, partial, final string, made *packFile, identity string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packCleanupTimeout)
-	defer cancel()
-	nested := path.Join(final, packPartialName)
-	const cleanup = packIdentityScript + `[ ! -e "$6" ] && [ ! -L "$6" ] || exit 0
-[ -d "$2" ] && [ ! -L "$2" ] || exit 0
-` + regularFileHash + `[ "$n" -eq "$3" ] && [ "${s%% *}" = "$4" ] || exit 0
-id=$(fileID "$1") || exit 1
-[ "$id" = "$5" ] || exit 0
-rm -f "$1"`
-	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", cleanup, "sh", nested, final, strconv.FormatInt(made.Bytes, 10), made.SHA256, identity, partial); err != nil {
-		slog.Warn("archive partial pack not removed", "file", nested, "error", err)
-	}
-}
-
 // fileSumScript prints the size and sha256 of one regular file, or "none". A
 // symlink is none: -f follows it, and what it points to is not the file on the
 // Drive. The file is read from stdin, so its path never appears in the hash
 // output.
-const fileSumScript = regularFileHash + `echo "$n ${s%% *}"`
-
-const regularFileHash = `[ -f "$1" ] && [ ! -L "$1" ] || { echo none; exit 0; }
+const fileSumScript = `[ -f "$1" ] && [ ! -L "$1" ] || { echo none; exit 0; }
 n=$(wc -c < "$1") || exit 1
 s=$(sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1" 2>/dev/null) || exit 1
-`
+echo "$n ${s%% *}"`
 
 // fileSum reads the size and sha256 of the regular file at p on the archive
 // host; it is nil when there is none.

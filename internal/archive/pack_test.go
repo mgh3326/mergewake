@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1060,89 +1061,160 @@ func TestArchivePackPhysicalPaths(t *testing.T) {
 	}
 }
 
-// A directory that takes the name between the check and the rename must keep its
-// original entries: the source folder stays and no manifest is written.
-func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
+func TestArchivePackResumeChecksPathsBeforeClaim(t *testing.T) {
 	e := setup(t)
-	dir := packedJob(t, e.jobs, "wk-pack")
 	a := packArchiver(e, "")
-	p := planIn(t, a, e.jobs, "wk-pack")
-	final := filepath.Join(p.Dest, packName)
-	a.Runner = &beforeRename{Runner: a.Runner, final: final}
-	res, err := a.Apply(context.Background(), p, time.Now())
-	if err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
-		t.Fatalf("Apply = %+v, %v", res, err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "report.md")); err != nil {
+	dir, first := publishedPacked(t, e, a, "wk-claim")
+	if err := os.Remove(filepath.Join(e.drive, ".locks")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(p.Dest, "manifest.json")); !os.IsNotExist(err) {
-		t.Fatalf("manifest written: %v", err)
+	a.Pack = false
+	a.PackDir = filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(first.Dest, a.PackDir); err != nil {
+		t.Fatal(err)
 	}
-	if got := entries(t, final); !slices.Equal(got, []string{"keep"}) || !slices.Equal(entries(t, p.Dest), []string{packName}) {
-		t.Fatalf("after rename: %v inside %v", entries(t, p.Dest), got)
+	p := planIn(t, a, e.jobs, "wk-claim")
+	if !p.Resume || p.Pack {
+		t.Fatalf("resume=%v pack=%v", p.Resume, p.Pack)
+	}
+	before := entries(t, e.drive)
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "pack_dir") || !strings.Contains(err.Error(), "drive_dir") {
+		t.Fatalf("expected overlap error, got %+v %v", res, err)
+	}
+	if got := entries(t, e.drive); !slices.Equal(got, before) {
+		t.Fatalf("Drive changed from %v to %v", before, got)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestArchivePackPreservesDifferentPartial(t *testing.T) {
-	for _, mode := range []string{"different", "same_bytes_true", "hardlink"} {
+func sourceKeptWithoutManifest(t *testing.T, dir, dest string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, "report.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatalf("manifest written: %v", err)
+	}
+}
+
+// Let the real rename run against a directory created after the initial check.
+func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
+	for _, mode := range []string{"empty", "different", "identical", "hardlink"} {
 		t.Run(mode, func(t *testing.T) {
 			e := setup(t)
+			dir := packedJob(t, e.jobs, "wk-pack")
 			a := packArchiver(e, "")
-			job(t, e.jobs, "wk-other")
-			p := planIn(t, a, e.jobs, "wk-other")
+			p := planIn(t, a, e.jobs, "wk-pack")
 			final := filepath.Join(p.Dest, packName)
-			other := filepath.Join(final, packPartialName)
-			hook := &beforeRename{Runner: e.run, final: final, mode: mode}
+			partial := filepath.Join(p.Dest, packPartialName)
+			nested := filepath.Join(final, packPartialName)
+			var before map[string]string
+			var original os.FileInfo
+			hook := &afterRunner{Runner: e.run, match: copiesPack, after: func([]string) error {
+				if err := os.Mkdir(final, 0o755); err != nil {
+					return err
+				}
+				switch mode {
+				case "different":
+					write(t, nested, "other")
+				case "identical":
+					b, err := os.ReadFile(partial)
+					if err != nil {
+						return err
+					}
+					write(t, nested, string(b))
+				case "hardlink":
+					if err := os.Link(partial, nested); err != nil {
+						return err
+					}
+				}
+				if mode != "empty" {
+					write(t, filepath.Join(final, "keep"), "keep")
+					var err error
+					original, err = os.Stat(nested)
+					if err != nil {
+						return err
+					}
+				}
+				before = filesBelow(t, final)
+				return nil
+			}}
 			a.Runner = hook
-			if _, err := a.Apply(context.Background(), p, time.Now()); err == nil {
-				t.Fatal("expected rename failure")
+			res, err := a.Apply(context.Background(), p, time.Now())
+			if !hook.ran || err == nil || res != nil {
+				t.Fatalf("hook=%v Apply=%+v, %v", hook.ran, res, err)
 			}
-			if b, err := os.ReadFile(other); err != nil || len(b) == 0 || !bytes.Equal(b, hook.prior) {
-				t.Fatalf("other file = %q, %v", b, err)
+			sourceKeptWithoutManifest(t, dir, p.Dest)
+			if got := entries(t, p.Dest); !slices.Equal(got, []string{packName}) {
+				t.Fatalf("destination holds %v", got)
 			}
-			if _, err := os.Stat(filepath.Join(p.Dest, packPartialName)); !os.IsNotExist(err) {
-				t.Fatalf("partial remains: %v", err)
+			if got := filesBelow(t, final); !maps.Equal(got, before) || len(entries(t, final)) != len(before) {
+				t.Fatalf("directory holds %v, want %v", got, before)
+			}
+			if original != nil {
+				if info, err := os.Stat(nested); err != nil || !os.SameFile(original, info) {
+					t.Fatalf("nested file replaced: %v", err)
+				}
 			}
 		})
 	}
 }
 
-// beforeRename makes a directory at final just before the pack is renamed to it.
-type beforeRename struct {
-	reap.Runner
-	final string
-	mode  string
-	prior []byte
+func renamesPack(name string, args []string) bool {
+	return (name == "perl" || name == "mv") && len(args) >= 2 && filepath.Base(args[len(args)-2]) == packPartialName
 }
 
-func (r *beforeRename) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
-	if name == "mv" {
-		if err := os.Mkdir(r.final, 0o755); err != nil {
-			return nil, err
-		}
-		r.prior = []byte("other")
-		if r.mode == "same_bytes_true" || r.mode == "hardlink" {
-			var err error
-			r.prior, err = os.ReadFile(args[1])
-			if err != nil {
-				return nil, err
-			}
-		}
-		nested := filepath.Join(r.final, packPartialName)
-		if r.mode == "hardlink" {
-			if err := os.Link(args[1], nested); err != nil {
-				return nil, err
-			}
-		} else if err := os.WriteFile(nested, r.prior, 0o644); err != nil {
-			return nil, err
-		}
-		if r.mode != "" {
-			return nil, errors.New("rename failed")
-		}
-		if err := os.WriteFile(filepath.Join(r.final, "keep"), []byte("keep"), 0o644); err != nil {
-			return nil, err
-		}
+func TestArchivePackPreservesReplacementAfterRename(t *testing.T) {
+	e := setup(t)
+	dir := packedJob(t, e.jobs, "wk-new")
+	a := packArchiver(e, "")
+	p := planIn(t, a, e.jobs, "wk-new")
+	partial := filepath.Join(p.Dest, packPartialName)
+	hook := &afterRunner{Runner: e.run, match: renamesPack, after: func([]string) error {
+		write(t, partial, "other writer")
+		write(t, filepath.Join(p.Dest, packName), "changed")
+		return nil
+	}}
+	a.Runner = hook
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if !hook.ran || err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
+		t.Fatalf("hook=%v Apply=%+v, %v", hook.ran, res, err)
+	}
+	sourceKeptWithoutManifest(t, dir, p.Dest)
+	if got, err := os.ReadFile(partial); err != nil || string(got) != "other writer" {
+		t.Fatalf("replacement = %q, %v", got, err)
+	}
+}
+
+func TestArchivePackMissingPerl(t *testing.T) {
+	e := setup(t)
+	dir := packedJob(t, e.jobs, "wk-no-perl")
+	a := packArchiver(e, "")
+	p := planIn(t, a, e.jobs, "wk-no-perl")
+	a.Runner = withoutPerl{Runner: e.run, bin: t.TempDir()}
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if err == nil || res != nil || !strings.Contains(err.Error(), "perl") {
+		t.Fatalf("Apply=%+v, %v", res, err)
+	}
+	sourceKeptWithoutManifest(t, dir, p.Dest)
+	if got := entries(t, p.Dest); len(got) != 0 {
+		t.Fatalf("destination holds %q", got)
+	}
+}
+
+// Give only the real rename command an empty search path.
+type withoutPerl struct {
+	reap.Runner
+	bin string
+}
+
+func (r withoutPerl) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
+	if name == "perl" {
+		args = append([]string{"-c", `PATH=$1; shift; exec "$@"`, "sh", r.bin, name}, args...)
+		name = "sh"
 	}
 	return r.Runner.Run(ctx, name, args, input, dir)
 }
@@ -1163,7 +1235,7 @@ func TestArchivePackRefusesASymlinkAfterTheRename(t *testing.T) {
 	dir := packedJob(t, e.jobs, "wk-pack")
 	a := packArchiver(e, "")
 	p := planIn(t, a, e.jobs, "wk-pack")
-	hook := &afterRunner{Runner: a.Runner, match: func(name string, _ []string) bool { return name == "mv" }, after: func([]string) error {
+	hook := &afterRunner{Runner: a.Runner, match: renamesPack, after: func([]string) error {
 		return linkInPlace(filepath.Join(p.Dest, packName), filepath.Join(t.TempDir(), "elsewhere"))
 	}}
 	a.Runner = hook
@@ -1171,10 +1243,5 @@ func TestArchivePackRefusesASymlinkAfterTheRename(t *testing.T) {
 	if !hook.ran || err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
 		t.Fatalf("Apply = %+v, %v", res, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "report.md")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(p.Dest, "manifest.json")); !os.IsNotExist(err) {
-		t.Fatalf("manifest written: %v", err)
-	}
+	sourceKeptWithoutManifest(t, dir, p.Dest)
 }

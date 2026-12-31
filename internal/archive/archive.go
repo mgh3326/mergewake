@@ -1838,7 +1838,7 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		}
 		return a.resume(ctx, p, src)
 	}
-	if p.done == nil && p.Pack {
+	if p.done != nil || p.Pack {
 		// The claim itself can create drive_dir and its lock directory.
 		if _, err := a.packWork(ctx, p.Dest, packCheck); err != nil {
 			return nil, err
