@@ -1,7 +1,8 @@
 // Package archive moves a finished panewire job directory off its session host.
-// The job's regular files are copied uncompressed into a locally synced Google
-// Drive folder on the archive host, every copy is verified by sha256 against
-// the source, a manifest.json is written beside them, and an hk document records
+// The job's regular files are copied into a locally synced Google Drive folder
+// on the archive host, uncompressed or, with Pack, as one job.tar.gz; every
+// copy is verified by sha256 against the source, a manifest.json is written
+// beside them, and an hk document records
 // its summary. No file bytes are sent to hk; the task gets a short comment.
 // Only after every step succeeded, and a re-listing shows
 // the job dir unchanged, is the local job dir deleted. Credential-like files
@@ -138,6 +139,10 @@ type Archiver struct {
 	OmitMedia bool
 	// MediaKeep lists shell globs on the job name whose folders are copied whole.
 	MediaKeep []string
+	// Pack writes a job as job.tar.gz plus manifest.json (see packs).
+	Pack bool
+	// PackDir is the work directory of a packed job on the archive host.
+	PackDir string
 }
 
 // keepWholeMarker is the root file a lane writes to have its folder's media copied.
@@ -251,7 +256,9 @@ type Plan struct {
 	Newest          int64       `json:"newest_mtime"`
 	// Resume marks a job whose Drive copy and hk record already completed
 	// but whose local delete did not: applying it only deletes.
-	Resume          bool `json:"resume,omitempty"`
+	Resume bool `json:"resume,omitempty"`
+	// Pack marks a job written as job.tar.gz plus manifest.json.
+	Pack            bool `json:"pack,omitempty"`
 	host            reap.Host
 	entries         []File
 	oversizedHashes map[string]string
@@ -299,7 +306,16 @@ type Result struct {
 	// OmittedMediaFiles and OmittedMediaBytes count the media left on the job host.
 	OmittedMediaFiles int   `json:"omitted_media_files,omitempty"`
 	OmittedMediaBytes int64 `json:"omitted_media_bytes,omitempty"`
-	Deleted           bool  `json:"deleted"`
+	// PackBytes and PackSHA256 describe the job.tar.gz of a packed job.
+	PackBytes  int64  `json:"pack_bytes,omitempty"`
+	PackSHA256 string `json:"pack_sha256,omitempty"`
+	Deleted    bool   `json:"deleted"`
+}
+
+func (r *Result) setPack(f *packFile) {
+	if f != nil {
+		r.PackBytes, r.PackSHA256 = f.Bytes, f.SHA256
+	}
 }
 
 func local(ssh string) bool { return ssh == "" || ssh == "local" }
@@ -1163,6 +1179,7 @@ func (a *Archiver) planListed(ctx context.Context, h reap.Host, job, dir string,
 		}
 		p.Resume, p.done, p.doneRaw, p.doneView = true, prior, priorRaw, filtered
 	}
+	p.Pack = a.packs(p, marked, prior)
 	return p, nil
 }
 
@@ -1513,9 +1530,10 @@ func parseText(dir string, files []File, b []byte) (map[string][]byte, error) {
 }
 
 // copy streams uncaptured regular files as an uncompressed tar from the job
-// host and writes inspected text snapshots directly to Drive in one command.
-// COPYFILE_DISABLE keeps macOS tar from adding ._ metadata entries.
-func (a *Archiver) copy(ctx context.Context, p *Plan) error {
+// host and writes inspected text snapshots directly to dest, a directory on the
+// archive host that errors call what. COPYFILE_DISABLE keeps macOS tar from
+// adding ._ metadata entries.
+func (a *Archiver) copy(ctx context.Context, p *Plan, dest, what string) error {
 	snapshots := map[string]bool{}
 	for _, name := range p.Text {
 		snapshots[name] = true
@@ -1528,10 +1546,10 @@ func (a *Archiver) copy(ctx context.Context, p *Plan) error {
 	}
 	if len(bulk) > 0 {
 		prod := wrap(p.host.SSH, []string{"env", "COPYFILE_DISABLE=1", "tar", "-C", p.Dir, "--null", "-T", "-", "-cf", "-"})
-		cons := wrap(a.SSH, []string{"sh", "-c", `mkdir -p "$1" && tar -C "$1" -xf -`, "sh", p.Dest})
+		cons := wrap(a.SSH, []string{"sh", "-c", `mkdir -p "$1" && tar -C "$1" -xf -`, "sh", dest})
 		script := "set -o pipefail; " + reap.Join(prod) + " | " + reap.Join(cons)
 		if _, err := a.Runner.Run(ctx, "bash", []string{"-c", script}, listInput(bulk), ""); err != nil {
-			return fmt.Errorf("copy to drive: %w", err)
+			return fmt.Errorf("copy to %s: %w", what, err)
 		}
 	}
 	if len(p.Text) == 0 {
@@ -1541,8 +1559,8 @@ func (a *Archiver) copy(ctx context.Context, p *Plan) error {
 	if err != nil {
 		return err
 	}
-	if _, err := a.on(ctx, a.SSH, string(body), "sh", "-c", writeTextScript, "sh", p.Dest); err != nil {
-		return fmt.Errorf("copy inspected files to drive: %w", err)
+	if _, err := a.on(ctx, a.SSH, string(body), "sh", "-c", writeTextScript, "sh", dest); err != nil {
+		return fmt.Errorf("copy inspected files to %s: %w", what, err)
 	}
 	return nil
 }
@@ -1620,6 +1638,9 @@ type manifest struct {
 	OmittedMediaBytes int64  `json:"omitted_media_bytes,omitempty"`
 	// EmptyLockFiles counts the zero-byte lock and count files left out; absent when 0.
 	EmptyLockFiles int `json:"empty_lock_files,omitempty"`
+	// Pack records the job.tar.gz of a packed job (version 3), whose Files are
+	// inside it; a plain job's manifest has none.
+	Pack *packFile `json:"pack,omitempty"`
 }
 
 // commentFiles bounds the per-file sha256 list in the hk comment; the full
@@ -1629,7 +1650,8 @@ const maxHKCommentBytes = 64 << 10
 
 const commentTruncationNotice = "\n[comment details truncated; complete file lists are in manifest.json]\n"
 
-func comment(p *Plan) string {
+// comment is the task comment; more lines are added before it is bounded.
+func comment(p *Plan, more ...string) string {
 	var b strings.Builder
 	if p.Task == "" {
 		fmt.Fprintf(&b, "mergewake archived job %s to Drive: %s\nrecord: archive/no-task/%s-%s\n", p.Job, p.Dest, p.Host, p.Job)
@@ -1638,6 +1660,9 @@ func comment(p *Plan) string {
 	}
 	if len(p.OmittedMedia) > 0 {
 		fmt.Fprintf(&b, "omitted_media: %d files %d bytes\n", len(p.OmittedMedia), p.OmittedMediaBytes)
+	}
+	for _, line := range more {
+		b.WriteString(line)
 	}
 	return boundComment(b.String())
 }
@@ -1733,6 +1758,11 @@ func (a *Archiver) publish(ctx context.Context, p *Plan, m *manifest, addComment
 	if m.EmptyLockFiles > 0 {
 		fmt.Fprintf(&summary, "empty_lock_files: %d\n", m.EmptyLockFiles)
 	}
+	var packed []string
+	if m.Pack != nil {
+		packed = append(packed, packLine(m.Pack))
+		summary.WriteString(packed[0])
+	}
 	fmt.Fprintf(&summary, "excluded (%d):\n", len(m.ExcludedEntries))
 	for _, x := range m.ExcludedEntries {
 		fmt.Fprintf(&summary, "- %s %s", x.Path, x.Reason)
@@ -1752,7 +1782,7 @@ func (a *Archiver) publish(ctx context.Context, p *Plan, m *manifest, addComment
 		return "", fmt.Errorf("hk archive document: %w", err)
 	}
 	if addComment && p.Task != "" {
-		if err := (integrations.Handoffkeep{}).Comment(ctx, p.Task, comment(p)); err != nil {
+		if err := (integrations.Handoffkeep{}).Comment(ctx, p.Task, comment(p, packed...)); err != nil {
 			return "", fmt.Errorf("hk comment: %w", err)
 		}
 	}
@@ -1794,9 +1824,10 @@ func sameOutsideCheckouts(a, b []File, checkouts []string) bool {
 	return same(filter(append([]File(nil), a...)), filter(append([]File(nil), b...)))
 }
 
-// Apply runs a plan under an exclusive destination claim: copy, verify, hk
-// summary document/comment, manifest, then delete. Any failure before the delete keeps the job
-// dir; a job that changed since the plan is kept as *Skip{"job-changed"}.
+// Apply runs a plan under an exclusive destination claim: copy (or pack),
+// verify, hk summary document/comment, manifest, then delete. Any failure before
+// the delete keeps the job dir; a job that changed since the plan is kept as
+// *Skip{"job-changed"}.
 func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, error) {
 	if p.done != nil {
 		src, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
@@ -1830,11 +1861,32 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 			return nil, &Skip{"job-changed"}
 		}
 	}
+	want := map[string]string{}
+	for _, rel := range p.Move {
+		want[rel] = src[rel]
+		if snapshot, ok := p.textSnapshots[rel]; ok {
+			want[rel] = snapshotSHA(snapshot)
+		}
+	}
 	dst := map[string]string{}
-	// Nothing but excluded or non-regular entries: there is nothing to copy,
-	// and an empty tar is not something every tar will create.
-	if len(p.Move) > 0 {
-		if err := a.copy(ctx, p); err != nil {
+	var packed *packFile
+	switch {
+	case len(p.Move) == 0:
+		// Nothing but excluded or non-regular entries: there is nothing to copy,
+		// and an empty tar is not something every tar will create.
+	case p.Pack:
+		work, err := a.packWork(ctx, p.Dest)
+		if err != nil {
+			return nil, err
+		}
+		defer a.removePackWork(ctx, work)
+		if packed, err = a.pack(ctx, p, work, want); err != nil {
+			return nil, err
+		}
+		// Every file read back from the packed file hashed to want.
+		dst = want
+	default:
+		if err := a.copy(ctx, p, p.Dest, "drive"); err != nil {
 			return nil, err
 		}
 		if dst, err = a.hashes(ctx, a.SSH, p.Dest, p.Move); err != nil {
@@ -1847,7 +1899,10 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 	}
 	m := manifest{Version: 2, Job: p.Job, Host: p.Host, Task: p.Task, Source: p.Dir, SourceInstance: instance, ArchivedAt: now.UTC().Format(time.RFC3339),
 		Files: []File{}, Oversized: oversized, Excluded: p.Excluded, ExcludedEntries: p.ExcludedEntries, Skipped: p.Skipped, AppleDouble: p.AppleDouble,
-		OmittedMedia: p.OmittedMedia, OmittedMediaBytes: p.OmittedMediaBytes, EmptyLockFiles: p.EmptyLockFiles}
+		OmittedMedia: p.OmittedMedia, OmittedMediaBytes: p.OmittedMediaBytes, EmptyLockFiles: p.EmptyLockFiles, Pack: packed}
+	if packed != nil {
+		m.Version = 3
+	}
 	moving := map[string]bool{}
 	for _, rel := range p.Move {
 		moving[rel] = true
@@ -1856,14 +1911,10 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		if !moving[f.Path] {
 			continue
 		}
-		want := src[f.Path]
-		if snapshot, ok := p.textSnapshots[f.Path]; ok {
-			want = snapshotSHA(snapshot)
-		}
-		if want == "" || want != dst[f.Path] {
+		if want[f.Path] == "" || want[f.Path] != dst[f.Path] {
 			return nil, fmt.Errorf("verify %s: sha256 mismatch on drive copy", f.Path)
 		}
-		f.SHA256 = want
+		f.SHA256 = want[f.Path]
 		m.Files = append(m.Files, f)
 		m.TotalBytes += f.Size
 	}
@@ -1885,16 +1936,19 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 	}
 	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(m.Files), Bytes: m.TotalBytes, Manifest: manifestSHA, Excluded: p.Excluded, Retained: m.Retained,
 		OmittedMediaFiles: len(m.OmittedMedia), OmittedMediaBytes: m.OmittedMediaBytes}
+	res.setPack(m.Pack)
 	return a.remove(ctx, p, res, &m)
 }
 
 // resume finishes an archive whose Drive copy and hk record completed but
-// whose delete did not: the job's files must still hash to the manifest.
+// whose delete did not: the job's files must still hash to the manifest, and
+// the job.tar.gz of a packed one must still be the file it records.
 func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (*Result, error) {
 	m, view := p.done, p.doneView
 	sum := sha256.Sum256(p.doneRaw)
 	res := &Result{Dest: p.Dest, Task: p.Task, Files: len(view.Files), Bytes: view.TotalBytes, Manifest: hex.EncodeToString(sum[:]), Excluded: view.Excluded, Retained: view.Retained,
 		OmittedMediaFiles: len(view.OmittedMedia), OmittedMediaBytes: view.OmittedMediaBytes}
+	res.setPack(view.Pack)
 	kept, err := a.keptUnchanged(ctx, p, m)
 	if err != nil {
 		return nil, err
@@ -1915,6 +1969,17 @@ func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (
 			}
 			// Same job instance, or reuse cannot be established: the manifest is
 			// already published, so carry it so the caller records it.
+			return res, &Skip{"drive-dir-exists"}
+		}
+	}
+	// The manifest decides, whatever the key says now: without the packed file
+	// it records there is no copy of the job on the Drive.
+	if m.Pack != nil {
+		intact, err := a.packOnDrive(ctx, p.Dest, m.Pack)
+		if err != nil {
+			return nil, err
+		}
+		if !intact {
 			return res, &Skip{"drive-dir-exists"}
 		}
 	}
