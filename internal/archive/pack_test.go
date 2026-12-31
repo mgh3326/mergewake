@@ -507,7 +507,7 @@ func TestArchivePackWhichJobs(t *testing.T) {
 	})
 	// A plain copy of such a job can leave a loose file of that name in the
 	// destination, where a pack would overwrite or remove it.
-	for _, name := range []string{"job.tar.gz", "job.tar.gz.partial"} {
+	for _, name := range []string{packName, packPartialName, "Job.tar.gz", "JOB.TAR.GZ.PARTIAL"} {
 		t.Run("4 a root file named "+name, func(t *testing.T) {
 			e := setup(t)
 			write(t, filepath.Join(job(t, e.jobs, "wk-named"), name), "the job's own\n")
@@ -526,6 +526,11 @@ func TestArchivePackWhichJobs(t *testing.T) {
 			noWork(t, a)
 		})
 	}
+	t.Run("4 nested name", func(t *testing.T) {
+		e := setup(t)
+		write(t, filepath.Join(job(t, e.jobs, "wk-sub"), "sub", "Job.tar.gz"), "nested")
+		apply(t, packArchiver(e, ""), e, "wk-sub", packed)
+	})
 	t.Run("5 media_keep", func(t *testing.T) {
 		e := setup(t)
 		job(t, e.jobs, "wk-look")
@@ -914,8 +919,128 @@ func TestArchivePackFailedCleanupKeepsTheResult(t *testing.T) {
 	}
 }
 
-// A directory that takes the name between the check and the rename leaves the
-// pack inside it: the source folder stays and no manifest is written.
+func TestArchivePackResumeLeftovers(t *testing.T) {
+	for _, mode := range []string{"normal", "off", "missing", "refused", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			e := setup(t)
+			a := packArchiver(e, "")
+			dir, first := publishedPacked(t, e, a, "wk-left")
+			a.Pack = mode != "off"
+			sum := sha256.Sum256([]byte(first.Dest))
+			prefix := "pack-" + hex.EncodeToString(sum[:])[:16] + "."
+			if mode == "missing" {
+				if err := os.Remove(a.PackDir); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for _, name := range []string{prefix + "a", prefix + "b", "pack-0000000000000000.other"} {
+					write(t, filepath.Join(a.PackDir, name, "copy"), "keep")
+				}
+				if err := os.Symlink(filepath.Join(a.PackDir, prefix+"a"), filepath.Join(a.PackDir, prefix+"link")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "refused" {
+				write(t, filepath.Join(first.Dest, packName), "changed")
+			}
+			apply := func() (*Result, error) {
+				return a.Apply(context.Background(), planIn(t, a, e.jobs, "wk-left"), time.Now())
+			}
+			if mode == "retry" || mode == "refused" {
+				if mode == "retry" {
+					a.Runner = scripted{Runner: e.run, match: func(name string, args []string) bool {
+						return name == "sh" && len(args) > 1 && strings.Contains(args[1], `rm -rf "$old"`)
+					}, answer: func(context.Context) ([]byte, error) { return nil, errors.New("device busy") }}
+				}
+				res, err := apply()
+				if mode == "refused" {
+					wantSkip(t, err, "drive-dir-exists")
+				}
+				if err == nil || (res != nil && res.Deleted) || len(entries(t, a.PackDir)) != 4 {
+					t.Fatalf("res=%+v err=%v work=%v", res, err, entries(t, a.PackDir))
+				}
+				if _, err := os.Stat(dir); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "refused" {
+					return
+				}
+				a.Runner = e.run
+			}
+			if res, err := apply(); err != nil || !res.Deleted {
+				t.Fatalf("res=%+v err=%v", res, err)
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Fatalf("source remains: %v", err)
+			}
+			if mode == "missing" {
+				if _, err := os.Stat(a.PackDir); !os.IsNotExist(err) {
+					t.Fatalf("pack_dir created: %v", err)
+				}
+			} else if got := entries(t, a.PackDir); !slices.Equal(got, []string{"pack-0000000000000000.other", prefix + "link"}) {
+				t.Fatalf("pack_dir holds %q", got)
+			}
+		})
+	}
+}
+
+func TestArchivePackPhysicalPaths(t *testing.T) {
+	for _, mode := range []string{"inside", "missing child", "contains", "outside", "case"} {
+		t.Run(mode, func(t *testing.T) {
+			e := setup(t)
+			a := packArchiver(e, "")
+			dir := job(t, e.jobs, "wk-path")
+			root := t.TempDir()
+			target := filepath.Join(e.drive, "inside")
+			switch mode {
+			case "contains":
+				target = root
+				a.DriveDir = filepath.Join(root, "drive")
+			case "outside":
+				target = root
+			case "case":
+				target = e.drive
+			}
+			write(t, filepath.Join(target, "keep"), "keep")
+			if mode == "case" {
+				a.PackDir = filepath.Join(filepath.Dir(e.drive), "DRIVE")
+				if _, err := os.Stat(a.PackDir); os.IsNotExist(err) {
+					t.Skip("case-sensitive filesystem")
+				}
+			} else if err := os.Symlink(target, a.PackDir); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "missing child" {
+				a.PackDir = filepath.Join(a.PackDir, "missing", "work")
+			}
+			p := planIn(t, a, e.jobs, "wk-path")
+			// Apply acquires its destination claim before making the work directory.
+			if err := os.MkdirAll(filepath.Join(a.DriveDir, ".locks"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			before, drive := entries(t, target), entries(t, a.DriveDir)
+			res, err := a.Apply(context.Background(), p, time.Now())
+			if mode == "outside" {
+				if err != nil || !res.Deleted || res.PackSHA256 == "" {
+					t.Fatalf("res=%+v err=%v", res, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "pack_dir") || !strings.Contains(err.Error(), "drive_dir") {
+				t.Fatalf("expected overlap error, got %+v %v", res, err)
+			}
+			if _, err := os.Stat(dir); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(before, entries(t, target)) || !slices.Equal(drive, entries(t, a.DriveDir)) {
+				t.Fatalf("changed listings: %v %v", entries(t, target), entries(t, a.DriveDir))
+			}
+		})
+	}
+}
+
+// A directory that takes the name between the check and the rename must keep its
+// original entries: the source folder stays and no manifest is written.
 func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
 	e := setup(t)
 	dir := packedJob(t, e.jobs, "wk-pack")
@@ -933,17 +1058,49 @@ func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(p.Dest, "manifest.json")); !os.IsNotExist(err) {
 		t.Fatalf("manifest written: %v", err)
 	}
+	if got := entries(t, final); !slices.Equal(got, []string{"keep"}) || !slices.Equal(entries(t, p.Dest), []string{packName}) {
+		t.Fatalf("after rename: %v inside %v", entries(t, p.Dest), got)
+	}
+}
+
+func TestArchivePackPreservesDifferentPartial(t *testing.T) {
+	e := setup(t)
+	a := packArchiver(e, "")
+	job(t, e.jobs, "wk-other")
+	p := planIn(t, a, e.jobs, "wk-other")
+	final := filepath.Join(p.Dest, packName)
+	other := filepath.Join(final, packPartialName)
+	a.Runner = beforeRename{Runner: e.run, final: final, fail: true}
+	if _, err := a.Apply(context.Background(), p, time.Now()); err == nil {
+		t.Fatal("expected rename failure")
+	}
+	if b, err := os.ReadFile(other); err != nil || string(b) != "other" {
+		t.Fatalf("other file = %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(p.Dest, packPartialName)); !os.IsNotExist(err) {
+		t.Fatalf("partial remains: %v", err)
+	}
 }
 
 // beforeRename makes a directory at final just before the pack is renamed to it.
 type beforeRename struct {
 	reap.Runner
 	final string
+	fail  bool
 }
 
 func (r beforeRename) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
 	if name == "mv" {
 		if err := os.Mkdir(r.final, 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(r.final, packPartialName), []byte("other"), 0o644); err != nil {
+			return nil, err
+		}
+		if r.fail {
+			return nil, errors.New("rename failed")
+		}
+		if err := os.WriteFile(filepath.Join(r.final, "keep"), []byte("keep"), 0o644); err != nil {
 			return nil, err
 		}
 	}

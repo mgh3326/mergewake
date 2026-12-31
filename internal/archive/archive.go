@@ -1875,7 +1875,7 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		// Nothing but excluded or non-regular entries: there is nothing to copy,
 		// and an empty tar is not something every tar will create.
 	case p.Pack:
-		work, err := a.packWork(ctx, p.Dest)
+		work, err := a.packWork(ctx, p.Dest, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1981,6 +1981,11 @@ func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (
 		}
 		if !intact {
 			return res, &Skip{"drive-dir-exists"}
+		}
+		if a.PackDir != "" {
+			if _, err := a.packWork(ctx, p.Dest, true); err != nil {
+				return res, err
+			}
 		}
 	}
 	return a.remove(ctx, p, res, m)

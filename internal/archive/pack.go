@@ -61,32 +61,65 @@ func (a *Archiver) packs(p *Plan, marked bool, prior *manifest) bool {
 		return false
 	case prior != nil:
 		return prior.Pack != nil
-	case slices.Contains(p.Move, packName), slices.Contains(p.Move, packPartialName):
+	case slices.ContainsFunc(p.Move, func(name string) bool {
+		return strings.EqualFold(name, packName) || strings.EqualFold(name, packPartialName)
+	}):
 		return false
 	}
 	return len(p.Move) > 0 && !marked && !ExcludedName(a.MediaKeep, p.Job)
 }
 
-// packWorkScript removes the work directories an earlier run left for one
-// destination and makes a new one. Args: $1 pack_dir, $2 destination id.
-const packWorkScript = `mkdir -p "$1" || exit 1
+// The destination claim keeps other runs out while we clean up. Compare
+// directory identities on the archive host before touching either tree. For
+// a missing pack_dir only its existing ancestor can be inside drive_dir.
+// Args: $1 pack_dir, $2 destination id, $3 drive_dir, $4 create or resume.
+const packWorkScript = `check() (
+  cd -P "$1" || exit 1
+  while :; do
+    if [ . -ef "$2" ]; then
+      echo "pack_dir and drive_dir overlap" >&2
+      exit 1
+    fi
+    [ . -ef / ] && exit 0
+    cd -P .. || exit 1
+  done
+)
+base=$1
+while [ ! -d "$base" ]; do
+  [ ! -e "$base" ] && [ ! -L "$base" ] || exit 1
+  [ "$4" = resume ] && exit 0
+  case "$base" in */..) exit 1;; esac
+  base=${base%/*}
+  [ -n "$base" ] || base=/
+done
+[ -d "$3" ] || exit 1
+check "$base" "$3" || exit 1
+[ "$base" != "$1" ] || check "$3" "$1" || exit 1
+[ "$4" = resume ] || mkdir -p "$1" || exit 1
 for old in "$1/pack-$2."*; do
   [ -d "$old" ] && [ ! -L "$old" ] || continue
   rm -rf "$old" || exit 1
 done
-mktemp -d "$1/pack-$2.XXXXXX"`
+[ "$4" = resume ] || mktemp -d "$1/pack-$2.XXXXXX"`
 
-// packWork makes this run's work directory for dest. The caller holds the
-// claim on dest, so no live run owns a directory it removes.
-func (a *Archiver) packWork(ctx context.Context, dest string) (string, error) {
+// packWork removes only this destination's leftovers. A resume needs no
+// new directory and may run with packing switched off.
+func (a *Archiver) packWork(ctx context.Context, dest string, resume bool) (string, error) {
+	mode := "create"
+	if resume {
+		mode = "resume"
+	}
 	if !path.IsAbs(a.PackDir) {
 		return "", fmt.Errorf("pack work directory: pack_dir %q is not an absolute path", a.PackDir)
 	}
 	sum := sha256.Sum256([]byte(dest))
 	id := hex.EncodeToString(sum[:])[:16]
-	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", a.PackDir, id)
+	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", a.PackDir, id, a.DriveDir, mode)
 	if err != nil {
-		return "", fmt.Errorf("pack work directory: %w", err)
+		return "", fmt.Errorf("pack work directory (pack_dir %q, drive_dir %q): %w", a.PackDir, a.DriveDir, err)
+	}
+	if resume {
+		return "", nil
 	}
 	work := strings.TrimRight(string(b), "\n")
 	// The directory is removed with rm -rf, so take only the name asked for.
@@ -215,7 +248,8 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 			err = errors.New("sha256 mismatch on drive copy")
 		}
 	}
-	if err == nil {
+	renameAttempted := err == nil
+	if renameAttempted {
 		_, err = a.on(ctx, a.SSH, "", "mv", "-f", partial, final)
 	}
 	if err == nil {
@@ -228,6 +262,9 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 	}
 	if err != nil {
 		a.removePartial(ctx, partial)
+		if renameAttempted {
+			a.removeNestedPartial(ctx, final, made)
+		}
 		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
 	}
 	return made, nil
@@ -243,14 +280,30 @@ func (a *Archiver) removePartial(ctx context.Context, partial string) {
 	}
 }
 
+// mv may have moved the partial into a directory. Never follow a link
+// in its place or remove another file that happens to have this name.
+func (a *Archiver) removeNestedPartial(ctx context.Context, final string, made *packFile) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packCleanupTimeout)
+	defer cancel()
+	nested := path.Join(final, packPartialName)
+	const cleanup = `[ -d "$2" ] && [ ! -L "$2" ] || exit 0
+` + regularFileHash + `[ "$n" -eq "$3" ] && [ "${s%% *}" = "$4" ] || exit 0
+rm -f "$1"`
+	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", cleanup, "sh", nested, final, strconv.FormatInt(made.Bytes, 10), made.SHA256); err != nil {
+		slog.Warn("archive partial pack not removed", "file", nested, "error", err)
+	}
+}
+
 // fileSumScript prints the size and sha256 of one regular file, or "none". A
 // symlink is none: -f follows it, and what it points to is not the file on the
 // Drive. The file is read from stdin, so its path never appears in the hash
 // output.
-const fileSumScript = `[ -f "$1" ] && [ ! -L "$1" ] || { echo none; exit 0; }
+const fileSumScript = regularFileHash + `echo "$n ${s%% *}"`
+
+const regularFileHash = `[ -f "$1" ] && [ ! -L "$1" ] || { echo none; exit 0; }
 n=$(wc -c < "$1") || exit 1
 s=$(sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1" 2>/dev/null) || exit 1
-echo "$n ${s%% *}"`
+`
 
 // fileSum reads the size and sha256 of the regular file at p on the archive
 // host; it is nil when there is none.
