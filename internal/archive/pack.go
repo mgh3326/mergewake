@@ -69,12 +69,25 @@ func (a *Archiver) packs(p *Plan, marked bool, prior *manifest) bool {
 	return len(p.Move) > 0 && !marked && !ExcludedName(a.MediaKeep, p.Job)
 }
 
-// The destination claim keeps other runs out while we clean up. Compare
-// directory identities on the archive host before touching either tree. For
-// a missing pack_dir only its existing ancestor can be inside drive_dir.
-// Args: $1 pack_dir, $2 destination id, $3 drive_dir, $4 create or resume.
+const (
+	packCheck  = "check"
+	packCreate = "create"
+	packResume = "resume"
+)
+
+// Check both directions before the claim can create drive_dir, then again
+// under the claim. Only an existing directory can contain the other path.
+// Args: $1 pack_dir, $2 destination id, $3 drive_dir, $4 mode.
 const packWorkScript = `check() (
-  cd -P "$1" || exit 1
+  [ -d "$2" ] || exit 0
+  base=$1
+  while [ ! -d "$base" ]; do
+    [ ! -e "$base" ] && [ ! -L "$base" ] || exit 1
+    case "$base" in */..) exit 1;; esac
+    base=${base%/*}
+    [ -n "$base" ] || base=/
+  done
+  cd -P "$base" || exit 1
   while :; do
     if [ . -ef "$2" ]; then
       echo "pack_dir and drive_dir overlap" >&2
@@ -84,30 +97,21 @@ const packWorkScript = `check() (
     cd -P .. || exit 1
   done
 )
-base=$1
-while [ ! -d "$base" ]; do
-  [ ! -e "$base" ] && [ ! -L "$base" ] || exit 1
-  [ "$4" = resume ] && exit 0
-  case "$base" in */..) exit 1;; esac
-  base=${base%/*}
-  [ -n "$base" ] || base=/
-done
+[ "$4" = resume ] && [ ! -e "$1" ] && [ ! -L "$1" ] && exit 0
+check "$1" "$3" && check "$3" "$1" || exit 1
+[ "$4" = check ] && exit 0
 [ -d "$3" ] || exit 1
-check "$base" "$3" || exit 1
-[ "$base" != "$1" ] || check "$3" "$1" || exit 1
 [ "$4" = resume ] || mkdir -p "$1" || exit 1
-for old in "$1/pack-$2."*; do
-  [ -d "$old" ] && [ ! -L "$old" ] || continue
-  rm -rf "$old" || exit 1
-done
+# A shell glob silently treats an unreadable directory as empty. find
+# reports both enumeration and batched removal failures. Do not follow links.
+(cd -P "$1" && find . ! -name . -prune -type d -name "pack-$2.*" -exec rm -rf {} +) || exit 1
 [ "$4" = resume ] || mktemp -d "$1/pack-$2.XXXXXX"`
 
-// packWork removes only this destination's leftovers. A resume needs no
-// new directory and may run with packing switched off.
-func (a *Archiver) packWork(ctx context.Context, dest string, resume bool) (string, error) {
-	mode := "create"
-	if resume {
-		mode = "resume"
+// packWork checks paths in every mode. Only the two modes under the
+// destination claim remove leftovers, and only create makes a directory.
+func (a *Archiver) packWork(ctx context.Context, dest, mode string) (string, error) {
+	if !path.IsAbs(a.DriveDir) {
+		return "", fmt.Errorf("pack work directory: drive_dir %q is not an absolute path", a.DriveDir)
 	}
 	if !path.IsAbs(a.PackDir) {
 		return "", fmt.Errorf("pack work directory: pack_dir %q is not an absolute path", a.PackDir)
@@ -118,7 +122,7 @@ func (a *Archiver) packWork(ctx context.Context, dest string, resume bool) (stri
 	if err != nil {
 		return "", fmt.Errorf("pack work directory (pack_dir %q, drive_dir %q): %w", a.PackDir, a.DriveDir, err)
 	}
-	if resume {
+	if mode != packCreate {
 		return "", nil
 	}
 	work := strings.TrimRight(string(b), "\n")
@@ -248,8 +252,20 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 			err = errors.New("sha256 mismatch on drive copy")
 		}
 	}
-	renameAttempted := err == nil
-	if renameAttempted {
+	// A byte-for-byte copy in a directory is not necessarily our file.
+	// A same-directory rename preserves the staged file's device and inode.
+	var identity string
+	if err == nil {
+		var out []byte
+		out, err = a.on(ctx, a.SSH, "", "sh", "-c", packIdentityScript+`fileID "$1"`, "sh", partial)
+		if err == nil {
+			identity = strings.TrimSpace(string(out))
+			if identity == "" {
+				err = errors.New("missing drive partial identity")
+			}
+		}
+	}
+	if err == nil {
 		_, err = a.on(ctx, a.SSH, "", "mv", "-f", partial, final)
 	}
 	if err == nil {
@@ -262,8 +278,8 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 	}
 	if err != nil {
 		a.removePartial(ctx, partial)
-		if renameAttempted {
-			a.removeNestedPartial(ctx, final, made)
+		if identity != "" {
+			a.removeNestedPartial(ctx, final, made, identity)
 		}
 		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
 	}
@@ -280,16 +296,23 @@ func (a *Archiver) removePartial(ctx context.Context, partial string) {
 	}
 }
 
+const packIdentityScript = `fileID() {
+  stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"
+}
+`
+
 // mv may have moved the partial into a directory. Never follow a link
 // in its place or remove another file that happens to have this name.
-func (a *Archiver) removeNestedPartial(ctx context.Context, final string, made *packFile) {
+func (a *Archiver) removeNestedPartial(ctx context.Context, final string, made *packFile, identity string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packCleanupTimeout)
 	defer cancel()
 	nested := path.Join(final, packPartialName)
-	const cleanup = `[ -d "$2" ] && [ ! -L "$2" ] || exit 0
+	const cleanup = packIdentityScript + `[ -d "$2" ] && [ ! -L "$2" ] || exit 0
 ` + regularFileHash + `[ "$n" -eq "$3" ] && [ "${s%% *}" = "$4" ] || exit 0
+id=$(fileID "$1") || exit 1
+[ "$id" = "$5" ] || exit 0
 rm -f "$1"`
-	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", cleanup, "sh", nested, final, strconv.FormatInt(made.Bytes, 10), made.SHA256); err != nil {
+	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", cleanup, "sh", nested, final, strconv.FormatInt(made.Bytes, 10), made.SHA256, identity); err != nil {
 		slog.Warn("archive partial pack not removed", "file", nested, "error", err)
 	}
 }

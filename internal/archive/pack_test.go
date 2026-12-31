@@ -920,7 +920,7 @@ func TestArchivePackFailedCleanupKeepsTheResult(t *testing.T) {
 }
 
 func TestArchivePackResumeLeftovers(t *testing.T) {
-	for _, mode := range []string{"normal", "off", "missing", "refused", "retry"} {
+	for _, mode := range []string{"normal", "off", "missing", "refused", "retry", "busy", "unreadable"} {
 		t.Run(mode, func(t *testing.T) {
 			e := setup(t)
 			a := packArchiver(e, "")
@@ -946,14 +946,39 @@ func TestArchivePackResumeLeftovers(t *testing.T) {
 			apply := func() (*Result, error) {
 				return a.Apply(context.Background(), planIn(t, a, e.jobs, "wk-left"), time.Now())
 			}
-			if mode == "retry" || mode == "refused" {
-				if mode == "retry" {
+			switch mode {
+			case "retry", "refused", "busy", "unreadable":
+				var release func()
+				switch mode {
+				case "retry":
 					a.Runner = scripted{Runner: e.run, match: func(name string, args []string) bool {
-						return name == "sh" && len(args) > 1 && strings.Contains(args[1], `rm -rf "$old"`)
+						return name == "sh" && len(args) > 1 && args[1] == packWorkScript
 					}, answer: func(context.Context) ([]byte, error) { return nil, errors.New("device busy") }}
+				case "busy":
+					var err error
+					release, err = a.claim(context.Background(), first.Dest)
+					if err != nil {
+						t.Fatal(err)
+					}
+				case "unreadable":
+					if err := os.Chmod(a.PackDir, 0o300); err != nil {
+						t.Fatal(err)
+					}
+					defer os.Chmod(a.PackDir, 0o700)
+					if _, err := os.ReadDir(a.PackDir); !os.IsPermission(err) {
+						t.Skip("requires a user subject to directory permissions")
+					}
 				}
 				res, err := apply()
-				if mode == "refused" {
+				switch mode {
+				case "busy":
+					release()
+					wantSkip(t, err, "archive-lock-busy")
+				case "unreadable":
+					if err := os.Chmod(a.PackDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "refused":
 					wantSkip(t, err, "drive-dir-exists")
 				}
 				if err == nil || (res != nil && res.Deleted) || len(entries(t, a.PackDir)) != 4 {
@@ -1014,10 +1039,6 @@ func TestArchivePackPhysicalPaths(t *testing.T) {
 				a.PackDir = filepath.Join(a.PackDir, "missing", "work")
 			}
 			p := planIn(t, a, e.jobs, "wk-path")
-			// Apply acquires its destination claim before making the work directory.
-			if err := os.MkdirAll(filepath.Join(a.DriveDir, ".locks"), 0o755); err != nil {
-				t.Fatal(err)
-			}
 			before, drive := entries(t, target), entries(t, a.DriveDir)
 			res, err := a.Apply(context.Background(), p, time.Now())
 			if mode == "outside" {
@@ -1047,7 +1068,7 @@ func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
 	a := packArchiver(e, "")
 	p := planIn(t, a, e.jobs, "wk-pack")
 	final := filepath.Join(p.Dest, packName)
-	a.Runner = beforeRename{Runner: a.Runner, final: final}
+	a.Runner = &beforeRename{Runner: a.Runner, final: final}
 	res, err := a.Apply(context.Background(), p, time.Now())
 	if err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
 		t.Fatalf("Apply = %+v, %v", res, err)
@@ -1064,21 +1085,26 @@ func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
 }
 
 func TestArchivePackPreservesDifferentPartial(t *testing.T) {
-	e := setup(t)
-	a := packArchiver(e, "")
-	job(t, e.jobs, "wk-other")
-	p := planIn(t, a, e.jobs, "wk-other")
-	final := filepath.Join(p.Dest, packName)
-	other := filepath.Join(final, packPartialName)
-	a.Runner = beforeRename{Runner: e.run, final: final, fail: true}
-	if _, err := a.Apply(context.Background(), p, time.Now()); err == nil {
-		t.Fatal("expected rename failure")
-	}
-	if b, err := os.ReadFile(other); err != nil || string(b) != "other" {
-		t.Fatalf("other file = %q, %v", b, err)
-	}
-	if _, err := os.Stat(filepath.Join(p.Dest, packPartialName)); !os.IsNotExist(err) {
-		t.Fatalf("partial remains: %v", err)
+	for _, same := range []bool{false, true} {
+		t.Run("same bytes "+strconv.FormatBool(same), func(t *testing.T) {
+			e := setup(t)
+			a := packArchiver(e, "")
+			job(t, e.jobs, "wk-other")
+			p := planIn(t, a, e.jobs, "wk-other")
+			final := filepath.Join(p.Dest, packName)
+			other := filepath.Join(final, packPartialName)
+			hook := &beforeRename{Runner: e.run, final: final, fail: true, same: same}
+			a.Runner = hook
+			if _, err := a.Apply(context.Background(), p, time.Now()); err == nil {
+				t.Fatal("expected rename failure")
+			}
+			if b, err := os.ReadFile(other); err != nil || len(b) == 0 || !bytes.Equal(b, hook.prior) {
+				t.Fatalf("other file = %q, %v", b, err)
+			}
+			if _, err := os.Stat(filepath.Join(p.Dest, packPartialName)); !os.IsNotExist(err) {
+				t.Fatalf("partial remains: %v", err)
+			}
+		})
 	}
 }
 
@@ -1087,14 +1113,24 @@ type beforeRename struct {
 	reap.Runner
 	final string
 	fail  bool
+	same  bool
+	prior []byte
 }
 
-func (r beforeRename) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
+func (r *beforeRename) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
 	if name == "mv" {
 		if err := os.Mkdir(r.final, 0o755); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(filepath.Join(r.final, packPartialName), []byte("other"), 0o644); err != nil {
+		r.prior = []byte("other")
+		if r.same {
+			var err error
+			r.prior, err = os.ReadFile(args[1])
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := os.WriteFile(filepath.Join(r.final, packPartialName), r.prior, 0o644); err != nil {
 			return nil, err
 		}
 		if r.fail {

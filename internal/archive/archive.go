@@ -1829,27 +1829,36 @@ func sameOutsideCheckouts(a, b []File, checkouts []string) bool {
 // the delete keeps the job dir; a job that changed since the plan is kept as
 // *Skip{"job-changed"}.
 func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, error) {
-	if p.done != nil {
+	// A planned packed resume can remove work left by the publisher. Hold
+	// the same claim as a resume discovered after planning, even with pack off.
+	if p.done != nil && (p.done.Pack == nil || a.PackDir == "") {
 		src, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
 		if err != nil {
 			return nil, err
 		}
 		return a.resume(ctx, p, src)
 	}
+	if p.done == nil && p.Pack {
+		// The claim itself can create drive_dir and its lock directory.
+		if _, err := a.packWork(ctx, p.Dest, packCheck); err != nil {
+			return nil, err
+		}
+	}
 	release, err := a.claim(ctx, p.Dest)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	completed, err := a.existingManifest(ctx, p)
-	if err != nil {
-		return nil, err
+	if p.done == nil {
+		if _, err := a.existingManifest(ctx, p); err != nil {
+			return nil, err
+		}
 	}
 	src, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
 	if err != nil {
 		return nil, err
 	}
-	if completed {
+	if p.done != nil {
 		return a.resume(ctx, p, src)
 	}
 	instance, err := a.instance(ctx, p.host.SSH, p.Dir)
@@ -1875,7 +1884,7 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		// Nothing but excluded or non-regular entries: there is nothing to copy,
 		// and an empty tar is not something every tar will create.
 	case p.Pack:
-		work, err := a.packWork(ctx, p.Dest, false)
+		work, err := a.packWork(ctx, p.Dest, packCreate)
 		if err != nil {
 			return nil, err
 		}
@@ -1983,7 +1992,7 @@ func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (
 			return res, &Skip{"drive-dir-exists"}
 		}
 		if a.PackDir != "" {
-			if _, err := a.packWork(ctx, p.Dest, true); err != nil {
+			if _, err := a.packWork(ctx, p.Dest, packResume); err != nil {
 				return res, err
 			}
 		}
