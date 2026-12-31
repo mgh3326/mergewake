@@ -175,3 +175,43 @@ const plainManifest = `{
   "appledouble": []
 }
 `
+
+// damagesCopy changes one Drive file as soon as the copy has written it.
+type damagesCopy struct {
+	reap.Runner
+	path string
+}
+
+func (r damagesCopy) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
+	out, err := r.Runner.Run(ctx, name, args, input, dir)
+	if err != nil {
+		return out, err
+	}
+	if _, err := os.Stat(r.path); err != nil {
+		return out, nil
+	}
+	return out, os.WriteFile(r.path, []byte("other bytes"), 0o644)
+}
+
+// A plain Drive copy that does not hash to the source keeps the folder and
+// writes no manifest.
+func TestPlainCopyThatDiffersKeepsTheFolder(t *testing.T) {
+	e := setup(t)
+	dir := job(t, e.jobs, "wk-plain")
+	a := archiver(e, "")
+	p, err := a.Plan(context.Background(), reap.Host{Name: "h1", Jobs: e.jobs}, "wk-plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Runner = damagesCopy{Runner: a.Runner, path: filepath.Join(p.Dest, "build", "game.bin")}
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if err == nil || res != nil || !strings.Contains(err.Error(), "verify build/game.bin: sha256 mismatch on drive copy") {
+		t.Fatalf("Apply = %+v, %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "build", "game.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(p.Dest, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatalf("manifest written: %v", err)
+	}
+}
