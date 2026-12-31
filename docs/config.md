@@ -1395,7 +1395,9 @@ output limit fails and is kept.
 | 8 | 위 7번 Delete와 같은 확인을 거쳐 원본 폴더를 지웁니다. | 낱개 보관과 같음 |
 | 9 | 성공, 오류, 취소 모두에서 작업 디렉터리를 지웁니다. | 로그에 남기고 작업 결과는 바꾸지 않습니다. |
 
-보관 호스트에는 `tar`(gzip 포함), `df`, `mktemp`와 해시 도구가 필요합니다.
+보관 호스트에는 `tar`(gzip 포함), `df`, `find`, `stat`, `xargs`, `mktemp`와 해시
+도구가 필요합니다. reap은 `pack-no-space`를 `drive-read-timeout`처럼 한 시간이
+지난 뒤 다시 살피고, 그때 적는 관찰 행부터 `min_age`를 셉니다.
 
 묶음 manifest는 `"version": 3`이고
 `"pack": {"name": "job.tar.gz", "bytes": N, "sha256": "…"}`가 있습니다. 파일별

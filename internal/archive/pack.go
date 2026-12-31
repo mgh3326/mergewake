@@ -135,8 +135,9 @@ func (a *Archiver) pack(ctx context.Context, p *Plan, work string, want map[stri
 	if err := a.copy(ctx, p, in, "pack work directory"); err != nil {
 		return nil, err
 	}
-	// The planned names, and only they: no directory and no ._ entry.
-	if _, err := a.on(ctx, a.SSH, listInput(p.Move), "env", "COPYFILE_DISABLE=1", "tar", "-C", in, "--null", "-T", "-", "-czf", file); err != nil {
+	// The planned names, and only they: no directory, no ._ entry and no
+	// extended attributes, which macOS tar would add as headers of its own.
+	if _, err := a.on(ctx, a.SSH, listInput(p.Move), "env", "COPYFILE_DISABLE=1", "tar", "-C", in, "--no-xattrs", "--null", "-T", "-", "-czf", file); err != nil {
 		return nil, fmt.Errorf("make %s: %w", packName, err)
 	}
 	if err := a.readBack(ctx, file, path.Join(work, "out"), p.Move, want); err != nil {
