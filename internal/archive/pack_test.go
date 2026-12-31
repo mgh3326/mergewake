@@ -1061,6 +1061,47 @@ func TestArchivePackPhysicalPaths(t *testing.T) {
 	}
 }
 
+// The shell walks through a symlink before .., while path.Join cleans ..
+// before accessing the filesystem. The check must use the same root as Apply.
+func TestArchivePackChecksTheJoinedDriveRoot(t *testing.T) {
+	e := setup(t)
+	a := packArchiver(e, "")
+	dir := job(t, e.jobs, "wk-clean")
+	other := t.TempDir()
+	link := filepath.Join(filepath.Dir(e.drive), "link")
+	if err := os.Mkdir(filepath.Join(other, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "child"), link); err != nil {
+		t.Fatal(err)
+	}
+	a.DriveDir = link + "/../" + filepath.Base(e.drive)
+	write(t, filepath.Join(other, filepath.Base(e.drive), "keep"), "other")
+	write(t, filepath.Join(e.drive, "keep"), "drive")
+	if err := os.Symlink(e.drive, a.PackDir); err != nil {
+		t.Fatal(err)
+	}
+	p := planIn(t, a, e.jobs, "wk-clean")
+	sum := sha256.Sum256([]byte(p.Dest))
+	leaf := "pack-" + hex.EncodeToString(sum[:])[:16] + ".saved"
+	sentinel := filepath.Join(e.drive, leaf, "keep")
+	write(t, sentinel, "saved")
+	before := entries(t, e.drive)
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if b, readErr := os.ReadFile(sentinel); readErr != nil || string(b) != "saved" {
+		t.Fatalf("sentinel = %q, %v", b, readErr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "pack_dir") || !strings.Contains(err.Error(), "drive_dir") {
+		t.Fatalf("expected overlap error, got %+v %v", res, err)
+	}
+	if got := entries(t, e.drive); !slices.Equal(got, before) {
+		t.Fatalf("Drive changed from %v to %v", before, got)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestArchivePackResumeChecksPathsBeforeClaim(t *testing.T) {
 	e := setup(t)
 	a := packArchiver(e, "")
@@ -1164,28 +1205,39 @@ func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
 }
 
 func renamesPack(name string, args []string) bool {
-	return (name == "perl" || name == "mv") && len(args) >= 2 && filepath.Base(args[len(args)-2]) == packPartialName
+	return name == "perl" || (name == "sh" && len(args) > 1 && strings.Contains(args[1], "rename($ARGV"))
 }
 
 func TestArchivePackPreservesReplacementAfterRename(t *testing.T) {
-	e := setup(t)
-	dir := packedJob(t, e.jobs, "wk-new")
-	a := packArchiver(e, "")
-	p := planIn(t, a, e.jobs, "wk-new")
-	partial := filepath.Join(p.Dest, packPartialName)
-	hook := &afterRunner{Runner: e.run, match: renamesPack, after: func([]string) error {
-		write(t, partial, "other writer")
-		write(t, filepath.Join(p.Dest, packName), "changed")
-		return nil
-	}}
-	a.Runner = hook
-	res, err := a.Apply(context.Background(), p, time.Now())
-	if !hook.ran || err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
-		t.Fatalf("hook=%v Apply=%+v, %v", hook.ran, res, err)
-	}
-	sourceKeptWithoutManifest(t, dir, p.Dest)
-	if got, err := os.ReadFile(partial); err != nil || string(got) != "other writer" {
-		t.Fatalf("replacement = %q, %v", got, err)
+	for _, lost := range []bool{false, true} {
+		t.Run("lost_response_"+strconv.FormatBool(lost), func(t *testing.T) {
+			e := setup(t)
+			dir := packedJob(t, e.jobs, "wk-new")
+			a := packArchiver(e, "")
+			p := planIn(t, a, e.jobs, "wk-new")
+			partial := filepath.Join(p.Dest, packPartialName)
+			hook := &afterRunner{Runner: e.run, match: renamesPack, after: func([]string) error {
+				write(t, partial, "other writer")
+				if lost {
+					return io.ErrUnexpectedEOF
+				}
+				write(t, filepath.Join(p.Dest, packName), "changed")
+				return nil
+			}}
+			a.Runner = hook
+			res, err := a.Apply(context.Background(), p, time.Now())
+			want := "not the made file"
+			if lost {
+				want = io.ErrUnexpectedEOF.Error()
+			}
+			if !hook.ran || err == nil || res != nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("hook=%v Apply=%+v, %v", hook.ran, res, err)
+			}
+			sourceKeptWithoutManifest(t, dir, p.Dest)
+			if got, err := os.ReadFile(partial); err != nil || string(got) != "other writer" {
+				t.Fatalf("replacement = %q, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -1194,7 +1246,11 @@ func TestArchivePackMissingPerl(t *testing.T) {
 	dir := packedJob(t, e.jobs, "wk-no-perl")
 	a := packArchiver(e, "")
 	p := planIn(t, a, e.jobs, "wk-no-perl")
-	a.Runner = withoutPerl{Runner: e.run, bin: t.TempDir()}
+	bin := t.TempDir()
+	if err := os.Symlink("/bin/rm", filepath.Join(bin, "rm")); err != nil {
+		t.Fatal(err)
+	}
+	a.Runner = withoutPerl{Runner: e.run, bin: bin}
 	res, err := a.Apply(context.Background(), p, time.Now())
 	if err == nil || res != nil || !strings.Contains(err.Error(), "perl") {
 		t.Fatalf("Apply=%+v, %v", res, err)
@@ -1205,16 +1261,16 @@ func TestArchivePackMissingPerl(t *testing.T) {
 	}
 }
 
-// Give only the real rename command an empty search path.
+// Give the rename script a search path with just the cleanup command.
 type withoutPerl struct {
 	reap.Runner
 	bin string
 }
 
 func (r withoutPerl) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
-	if name == "perl" {
-		args = append([]string{"-c", `PATH=$1; shift; exec "$@"`, "sh", r.bin, name}, args...)
-		name = "sh"
+	if renamesPack(name, args) {
+		args[1] = "PATH=$3\n" + args[1]
+		args = append(args, r.bin)
 	}
 	return r.Runner.Run(ctx, name, args, input, dir)
 }

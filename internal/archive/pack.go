@@ -118,7 +118,7 @@ func (a *Archiver) packWork(ctx context.Context, dest, mode string) (string, err
 	}
 	sum := sha256.Sum256([]byte(dest))
 	id := hex.EncodeToString(sum[:])[:16]
-	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", a.PackDir, id, a.DriveDir, mode)
+	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", a.PackDir, id, path.Clean(a.DriveDir), mode)
 	if err != nil {
 		return "", fmt.Errorf("pack work directory (pack_dir %q, drive_dir %q): %w", a.PackDir, a.DriveDir, err)
 	}
@@ -230,6 +230,19 @@ func (a *Archiver) readBack(ctx context.Context, file, out string, names []strin
 	return nil
 }
 
+// Only the archive host knows whether rename failed. A transport error
+// can arrive after the staged name is already in use by another writer.
+const renamePackScript = `if ! command -v perl >/dev/null; then
+  echo "perl not found" >&2
+  rm -f "$1"
+  exit 1
+fi
+exec perl -e 'rename($ARGV[0], $ARGV[1]) or do {
+  my $error = "$!";
+  unlink($ARGV[0]) or warn "unlink $ARGV[0]: $!\n";
+  die "$error\n";
+}' "$1" "$2"`
+
 // sendPack puts file on the Drive as <dest>/job.tar.gz. It arrives as
 // job.tar.gz.partial and takes its name only once it hashes to file.
 func (a *Archiver) sendPack(ctx context.Context, file, dest string) (*packFile, error) {
@@ -252,13 +265,13 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 			err = errors.New("sha256 mismatch on drive copy")
 		}
 	}
-	if err == nil {
-		// Unlike mv, rename(2) refuses a directory that appeared after the check.
-		_, err = a.on(ctx, a.SSH, "", "perl", "-e", `rename($ARGV[0], $ARGV[1]) or die "$!\n"`, partial, final)
-	}
 	if err != nil {
 		a.removePartial(ctx, partial)
 		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
+	}
+	// Unlike mv, rename(2) refuses a directory that appeared after the check.
+	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", renamePackScript, "sh", partial, final); err != nil {
+		return nil, fmt.Errorf("rename %s on drive: %w", packName, err)
 	}
 	// The staged name is free for another writer as soon as rename succeeds.
 	landed, err := a.fileSum(ctx, final)
