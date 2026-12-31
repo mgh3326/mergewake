@@ -936,7 +936,7 @@ func TestArchivePackResumeLeftovers(t *testing.T) {
 				for _, name := range []string{prefix + "a", prefix + "b", "pack-0000000000000000.other"} {
 					write(t, filepath.Join(a.PackDir, name, "copy"), "keep")
 				}
-				if err := os.Symlink(filepath.Join(a.PackDir, prefix+"a"), filepath.Join(a.PackDir, prefix+"link")); err != nil {
+				if err := os.Symlink(filepath.Join(a.PackDir, "pack-0000000000000000.other"), filepath.Join(a.PackDir, prefix+"link")); err != nil {
 					t.Fatal(err)
 				}
 			}
