@@ -1418,8 +1418,8 @@ manifest는 `pack` 설정과 상관없이 Drive의 `job.tar.gz`가 기록한 크
 ##### 묶음 복원
 
 `job`은 `job.tar.gz`와 `manifest.json`이 있는 Drive 폴더, `new`는 Drive 밖의 아직
-없는 디렉터리로 바꿔 실행합니다. 마지막 명령은 `manifest.json`의 모든 파일을
-sha256으로 확인합니다.
+없는 디렉터리로 바꿔 실행합니다(`jq` 필요). 마지막 명령은 `manifest.json`의 모든
+파일을 sha256으로 확인합니다.
 
 ```sh
 job=/path/to/drive/tasks/<task-id>/<job>

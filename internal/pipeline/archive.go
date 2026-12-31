@@ -92,7 +92,7 @@ type jobRef struct{ host, job string }
 
 // archiveTerminal reports whether a job's newest archive row ends its work.
 // Only a live or unscannable pane, an active, unfinished or unknown job, a
-// fresh sighting (awaiting-min-age), a job-gone race a hold, a stalled Drive read
+// fresh sighting (awaiting-min-age), a job-gone race, a hold, a stalled Drive read
 // (drive-read-timeout) or a full pack_dir (pack-no-space) is worth retrying;
 // every other skip waits for a person.
 func archiveTerminal(v reapReceipt) bool {
