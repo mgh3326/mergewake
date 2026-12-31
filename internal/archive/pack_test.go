@@ -500,24 +500,50 @@ func TestArchivePackWhichJobs(t *testing.T) {
 			t.Fatalf("destination holds %q", got)
 		}
 	})
-	t.Run("4 media_keep", func(t *testing.T) {
+	// A plain copy of such a job can leave a loose file of that name in the
+	// destination, where a pack would overwrite or remove it.
+	for _, name := range []string{"job.tar.gz", "job.tar.gz.partial"} {
+		t.Run("4 a root file named "+name, func(t *testing.T) {
+			e := setup(t)
+			write(t, filepath.Join(job(t, e.jobs, "wk-named"), name), "the job's own\n")
+			a := packArchiver(e, "")
+			p := planIn(t, a, e.jobs, "wk-named")
+			res, err := a.Apply(context.Background(), p, time.Now())
+			if err != nil || !res.Deleted || p.Pack || res.PackSHA256 != "" {
+				t.Fatalf("plan pack %v, res=%+v err=%v", p.Pack, res, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(p.Dest, name)); err != nil || string(b) != "the job's own\n" {
+				t.Fatalf("%s on the Drive = %q, %v", name, b, err)
+			}
+			if m := driveManifestOf(t, p.Dest); m.Version != 2 || m.Pack != nil {
+				t.Fatalf("manifest version %d pack %+v", m.Version, m.Pack)
+			}
+			noWork(t, a)
+		})
+	}
+	t.Run("5 media_keep", func(t *testing.T) {
 		e := setup(t)
 		job(t, e.jobs, "wk-look")
 		a := packArchiver(e, "")
 		a.MediaKeep = []string{"wk-lo*"}
 		apply(t, a, e, "wk-look", plain)
 	})
-	t.Run("4 KEEP-WHOLE", func(t *testing.T) {
+	t.Run("5 KEEP-WHOLE", func(t *testing.T) {
 		e := setup(t)
 		write(t, filepath.Join(job(t, e.jobs, "wk-whole"), "KEEP-WHOLE"), "")
 		apply(t, packArchiver(e, ""), e, "wk-whole", plain)
 	})
-	t.Run("5 KEEP-WHOLE below the root", func(t *testing.T) {
+	t.Run("6 job.tar.gz below the root", func(t *testing.T) {
+		e := setup(t)
+		write(t, filepath.Join(job(t, e.jobs, "wk-inner"), "sub", "job.tar.gz"), "inner\n")
+		apply(t, packArchiver(e, ""), e, "wk-inner", packed)
+	})
+	t.Run("6 KEEP-WHOLE below the root", func(t *testing.T) {
 		e := setup(t)
 		write(t, filepath.Join(job(t, e.jobs, "wk-deep"), "sub", "KEEP-WHOLE"), "")
 		apply(t, packArchiver(e, ""), e, "wk-deep", packed)
 	})
-	t.Run("5 no events", func(t *testing.T) {
+	t.Run("6 no events", func(t *testing.T) {
 		e := setup(t)
 		write(t, filepath.Join(e.jobs, "wk-bare", "report.md"), "# report\n")
 		apply(t, packArchiver(e, ""), e, "wk-bare", packed)
@@ -881,4 +907,40 @@ func TestArchivePackFailedCleanupKeepsTheResult(t *testing.T) {
 	if got := entries(t, a.PackDir); len(got) != 1 {
 		t.Fatalf("pack_dir holds %q", got)
 	}
+}
+
+// A directory that takes the name between the check and the rename leaves the
+// pack inside it: the source folder stays and no manifest is written.
+func TestArchivePackRefusesADirectoryMadeBeforeTheRename(t *testing.T) {
+	e := setup(t)
+	dir := packedJob(t, e.jobs, "wk-pack")
+	a := packArchiver(e, "")
+	p := planIn(t, a, e.jobs, "wk-pack")
+	final := filepath.Join(p.Dest, packName)
+	a.Runner = beforeRename{Runner: a.Runner, final: final}
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
+		t.Fatalf("Apply = %+v, %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "report.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(p.Dest, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatalf("manifest written: %v", err)
+	}
+}
+
+// beforeRename makes a directory at final just before the pack is renamed to it.
+type beforeRename struct {
+	reap.Runner
+	final string
+}
+
+func (r beforeRename) Run(ctx context.Context, name string, args []string, input, dir string) ([]byte, error) {
+	if name == "mv" {
+		if err := os.Mkdir(r.final, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return r.Runner.Run(ctx, name, args, input, dir)
 }

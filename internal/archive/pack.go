@@ -23,8 +23,12 @@ import (
 // of the job, the packed file and its read-back are made in a work directory
 // under pack_dir on the archive host, so nothing half-made is synced.
 
-// packName is the packed file of a job.
-const packName = "job.tar.gz"
+// packName is the packed file of a job, and packPartialName the name it has on
+// the Drive until it is verified.
+const (
+	packName        = "job.tar.gz"
+	packPartialName = packName + ".partial"
+)
 
 // packHeadroom is what pack_dir must have free beyond three times the job's
 // bytes: the copy, the packed file and the read-back take up to one each.
@@ -48,13 +52,17 @@ func packLine(f *packFile) string {
 
 // packs reports whether a job is written packed. The first case that applies
 // decides: the key is off; a finished manifest records its form; there is no
-// file to copy; the job was marked, by name or by KEEP-WHOLE, to be looked at.
+// file to copy; a root file of the job has a name the packed form writes, so a
+// plain copy may leave that file in the destination and no pack must meet it;
+// the job was marked, by name or by KEEP-WHOLE, to be looked at.
 func (a *Archiver) packs(p *Plan, marked bool, prior *manifest) bool {
 	switch {
 	case !a.Pack:
 		return false
 	case prior != nil:
 		return prior.Pack != nil
+	case slices.Contains(p.Move, packName), slices.Contains(p.Move, packPartialName):
+		return false
 	}
 	return len(p.Move) > 0 && !marked && !ExcludedName(a.MediaKeep, p.Job)
 }
@@ -196,7 +204,7 @@ func (a *Archiver) sendPack(ctx context.Context, file, dest string) (*packFile, 
 		return nil, fmt.Errorf("make %s: no file", packName)
 	}
 	final := path.Join(dest, packName)
-	partial := final + ".partial"
+	partial := path.Join(dest, packPartialName)
 	// mv would move the file into a directory of that name, so refuse one.
 	_, err = a.on(ctx, a.SSH, "", "sh", "-c", `if [ -d "$4" ]; then echo "$4 is a directory" >&2; exit 1; fi
 mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
@@ -209,6 +217,14 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 	}
 	if err == nil {
 		_, err = a.on(ctx, a.SSH, "", "mv", "-f", partial, final)
+	}
+	if err == nil {
+		// mv succeeds into a directory that appeared since the check above.
+		var landed *packFile
+		landed, err = a.fileSum(ctx, final)
+		if err == nil && (landed == nil || *landed != *made) {
+			err = fmt.Errorf("%s is not the made file after the rename", final)
+		}
 	}
 	if err != nil {
 		a.removePartial(ctx, partial)
