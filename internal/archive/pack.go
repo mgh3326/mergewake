@@ -243,9 +243,11 @@ func (a *Archiver) removePartial(ctx context.Context, partial string) {
 	}
 }
 
-// fileSumScript prints the size and sha256 of one regular file, or "none". The
-// file is read from stdin, so its path never appears in the hash output.
-const fileSumScript = `[ -f "$1" ] || { echo none; exit 0; }
+// fileSumScript prints the size and sha256 of one regular file, or "none". A
+// symlink is none: -f follows it, and what it points to is not the file on the
+// Drive. The file is read from stdin, so its path never appears in the hash
+// output.
+const fileSumScript = `[ -f "$1" ] && [ ! -L "$1" ] || { echo none; exit 0; }
 n=$(wc -c < "$1") || exit 1
 s=$(sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1" 2>/dev/null) || exit 1
 echo "$n ${s%% *}"`

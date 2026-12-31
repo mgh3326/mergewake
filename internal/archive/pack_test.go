@@ -357,6 +357,11 @@ func TestArchivePackResumeNeedsTheRecordedFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		"a symlink to the same bytes": {kept: true, damage: func(t *testing.T, packed string) {
+			if err := linkInPlace(packed, filepath.Join(t.TempDir(), "elsewhere")); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		"shorter": {kept: true, damage: rewrite(func(b []byte) []byte { return b[:len(b)-1] })},
 		"changed": {kept: true, damage: rewrite(func(b []byte) []byte { b[len(b)/2] ^= 1; return b })},
 	} {
@@ -943,4 +948,36 @@ func (r beforeRename) Run(ctx context.Context, name string, args []string, input
 		}
 	}
 	return r.Runner.Run(ctx, name, args, input, dir)
+}
+
+// linkInPlace moves the file at name to elsewhere and leaves a symlink to it.
+func linkInPlace(name, elsewhere string) error {
+	if err := os.Rename(name, elsewhere); err != nil {
+		return err
+	}
+	return os.Symlink(elsewhere, name)
+}
+
+// A symlink that takes the name after the rename points at the right bytes but
+// is not the file on the Drive: the source folder stays and no manifest is
+// written.
+func TestArchivePackRefusesASymlinkAfterTheRename(t *testing.T) {
+	e := setup(t)
+	dir := packedJob(t, e.jobs, "wk-pack")
+	a := packArchiver(e, "")
+	p := planIn(t, a, e.jobs, "wk-pack")
+	hook := &afterRunner{Runner: a.Runner, match: func(name string, _ []string) bool { return name == "mv" }, after: func([]string) error {
+		return linkInPlace(filepath.Join(p.Dest, packName), filepath.Join(t.TempDir(), "elsewhere"))
+	}}
+	a.Runner = hook
+	res, err := a.Apply(context.Background(), p, time.Now())
+	if !hook.ran || err == nil || res != nil || !strings.Contains(err.Error(), "not the made file") {
+		t.Fatalf("Apply = %+v, %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "report.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(p.Dest, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatalf("manifest written: %v", err)
+	}
 }
