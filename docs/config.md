@@ -2978,6 +2978,9 @@ every field is redacted and bounded. Grafana Alloy ships these lines to Loki.
 | `reviewer` | `failed` (exit and stderr) or `skipped` | the skip reason as a code (`panewire_spawn_exit`, ...) | `pass= reviewer= profile= host= exit= reason="..."` then `stderr:` or `cause:` (`profile=` is empty when no profile was chosen yet) |
 | `review` | `missing` | `review_missing` (no reviewer produced the pass) or `review_deadline` | `pass= skipped=` and the skip summary |
 | `role_error` | `failed` | `role_failed` (one code for every failed daemon pass) | `role= failures= error="..."`: the role, its consecutive failure count after this pass, and the quoted error text |
+| `main_red` | `red` or `green` | `main_red` or `main_green` | `red_min=` whole minutes since main turned red and `head=` the seven-character red head |
+
+While main is red, watch writes a `red` line at least every 10 minutes and writes one `green` line when it recovers; no line means main is green or watch does not run.
 
 A daemon role pass that returns an error appends one `role_error` line, so every
 failure stays visible after the status file's `last_error` is overwritten or

@@ -217,7 +217,15 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 	// A shadow or dry pass persists nothing: it never writes or reads the
 	// confirmation marker, so it keeps today's result.
 	acting := !result.Shadow && !o.DryRun
+	mainRed := s.readMainRed(r.Name)
+	var checkCI github.CI
+	var checkErr error
+	checkKnown := false
+	if !s.deploy && p.Enabled && acting {
+		defer func() { s.finishMainRed(r.Name, head, mainRed, checkCI, checkErr, checkKnown) }()
+	}
 	ci, e := s.GH.Check(ctx, r.Name, head, checks)
+	checkCI, checkErr, checkKnown = ci, e, true
 	if e != nil {
 		if errors.Is(e, github.ErrAmbiguousCheck) {
 			if confirmedHead {
