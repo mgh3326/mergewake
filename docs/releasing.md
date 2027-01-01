@@ -48,6 +48,9 @@ on a host to try it there.
 
 mergewake does not deploy. No workflow connects to a host, and this repository
 holds no updater: each host installs a release asset by its own process.
+`deploy-ok` covers the Linux race tests and release build. The macOS test matrix
+runs every night on `main` and posts `macos-ok` for the commit it tested. A Mac
+may install a version only when that commit has `macos-ok` with state `success`.
 
 ## Roll back one host
 
