@@ -631,7 +631,7 @@ func severityRank(s string) int {
 // leaveRuleLine is the rule (operator decision 675) an author delivery carries
 // when the head has no open critical/high finding: the medium and low findings
 // stay on the PR with no follow-up task, and the PR merges at this head.
-const leaveRuleLine = `rule: this head has no open critical/high finding; push nothing more for its medium/low findings and file no follow-up task for them; answer each open medium thread with "r<thread> leave <reason>" in one Mergewake-Dispositions: block; only a data-loss or migration finding goes to one hk task and gets "r<thread> defer hk <id>"; the PR merges at this head once required checks pass, and a failed required check is still fixed in the PR`
+const leaveRuleLine = `rule: this head has no open critical/high finding; push nothing more for its medium/low findings and file no follow-up task for them; answer each open medium thread with "r<thread> leave <reason>" in one Mergewake-Dispositions: block; only a data-loss or migration finding goes to one hk task and gets "r<thread> defer hk <id>"; the PR merges at this head once required checks pass, and a failed required check is still fixed in the PR; when you answer without a push, send your owner lane one "panewire emit --type info" event naming the PR and the head, which ends the round`
 
 // findingsText renders one delivery: what was found, what is required and how
 // to acknowledge, within the lane event bound. Findings that do not fit are
