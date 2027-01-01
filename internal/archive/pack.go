@@ -61,7 +61,9 @@ func (a *Archiver) packs(p *Plan, marked bool, prior *manifest) bool {
 		return false
 	case prior != nil:
 		return prior.Pack != nil
-	case slices.Contains(p.Move, packName), slices.Contains(p.Move, packPartialName):
+	case slices.ContainsFunc(p.Move, func(name string) bool {
+		return strings.EqualFold(name, packName) || strings.EqualFold(name, packPartialName)
+	}):
 		return false
 	}
 	return len(p.Move) > 0 && !marked && !ExcludedName(a.MediaKeep, p.Job)
@@ -193,6 +195,19 @@ func (a *Archiver) readBack(ctx context.Context, file, out string, names []strin
 	return nil
 }
 
+// Only the archive host knows whether rename failed. A transport error
+// can arrive after the staged name is already in use by another writer.
+const renamePackScript = `if ! command -v perl >/dev/null; then
+  echo "perl not found" >&2
+  rm -f "$1"
+  exit 1
+fi
+exec perl -e 'rename($ARGV[0], $ARGV[1]) or do {
+  my $error = "$!";
+  unlink($ARGV[0]) or warn "unlink $ARGV[0]: $!\n";
+  die "$error\n";
+}' "$1" "$2"`
+
 // sendPack puts file on the Drive as <dest>/job.tar.gz. It arrives as
 // job.tar.gz.partial and takes its name only once it hashes to file.
 func (a *Archiver) sendPack(ctx context.Context, file, dest string) (*packFile, error) {
@@ -205,7 +220,7 @@ func (a *Archiver) sendPack(ctx context.Context, file, dest string) (*packFile, 
 	}
 	final := path.Join(dest, packName)
 	partial := path.Join(dest, packPartialName)
-	// mv would move the file into a directory of that name, so refuse one.
+	// Refuse an existing directory before staging a copy.
 	_, err = a.on(ctx, a.SSH, "", "sh", "-c", `if [ -d "$4" ]; then echo "$4 is a directory" >&2; exit 1; fi
 mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 	if err == nil {
@@ -215,19 +230,20 @@ mkdir -p "$2" && rm -f "$3" && cp "$1" "$3"`, "sh", file, dest, partial, final)
 			err = errors.New("sha256 mismatch on drive copy")
 		}
 	}
-	if err == nil {
-		_, err = a.on(ctx, a.SSH, "", "mv", "-f", partial, final)
-	}
-	if err == nil {
-		// mv succeeds into a directory that appeared since the check above.
-		var landed *packFile
-		landed, err = a.fileSum(ctx, final)
-		if err == nil && (landed == nil || *landed != *made) {
-			err = fmt.Errorf("%s is not the made file after the rename", final)
-		}
-	}
 	if err != nil {
 		a.removePartial(ctx, partial)
+		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
+	}
+	// Unlike mv, rename(2) refuses a directory that appeared after the check.
+	if _, err := a.on(ctx, a.SSH, "", "sh", "-c", renamePackScript, "sh", partial, final); err != nil {
+		return nil, fmt.Errorf("rename %s on drive: %w", packName, err)
+	}
+	// The staged name is free for another writer as soon as rename succeeds.
+	landed, err := a.fileSum(ctx, final)
+	if err == nil && (landed == nil || *landed != *made) {
+		err = fmt.Errorf("%s is not the made file after the rename", final)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("copy %s to drive: %w", packName, err)
 	}
 	return made, nil
