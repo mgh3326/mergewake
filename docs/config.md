@@ -2560,7 +2560,7 @@ a successful post and recording it can post that message once more.
 | `deploy_checks` | Empty | Exact, unique check names of the deploy stage, for example `[deploy-ok]`. When set, the watch deploy stream judges by them; empty means the repository has no deploy stage and the main checks judge the commit. |
 | `notify_checks` | Empty | Exact, unique check names that only notify: a red streak on the default branch sends the design lane one notice per streak and never reverts, latches or bisects. See [Notify-only checks](#notify-only-checks). |
 | `blocking` | Empty list | Rules identifying changes whose harm may happen before a revert. Routine is the default for other changes. A change to this policy file itself always counts as blocking. |
-| `defer_notice` | Absent | `{paths: [globs]}`: accepted defers on review threads whose path matches send the repo's design lane one `findings` event; never holds the merge. |
+| `defer_notice` | Absent | `{paths: [globs]}`: accepted defers and leaves on review threads whose path matches send the repo's design lane one `findings` event; never holds the merge. |
 | `review_gate` | Absent | Review-gate settings. With `land: graded` the land gate grades review findings instead of counting unresolved threads; see [Graded review findings](#graded-review-findings). Without `land: graded` the section does not change the land gate (raw count). |
 | `fast_lane` | Absent | `{max_changed_lines: N}`: a PR that touches no blocking path and changes at most `N` lines (additions plus deletions) is held only by block-class findings. See [Graded review findings](#graded-review-findings). |
 | `merge` | Absent | `{fresh_paths: [globs]}`: a PR whose diff touches a fresh path merges only from a head that contains the current base. See [Fresh paths](#fresh-paths). |
@@ -2598,11 +2598,13 @@ or advisory rounds for blocking findings.
 
 `defer_notice: {paths: [globs]}` lists money or order path globs, matched the
 way blocking `paths` are. When the findings delivery records an accepted defer
-on a matching thread — a dispositions-block line or thread reply naming an
-existing hk task other than the PR's own — it sends the repo's design lane one
-`findings` event naming the thread, path, line, severity and task. A per-PR
-ledger keeps a line from notifying twice, and a failed send retries on a later
-pass. The notice is recorded after the gate verdict and never holds the merge.
+or leave on a matching thread — a dispositions-block line or thread reply that
+names an existing hk task other than the PR's own (defer), or gives its reason
+(leave) — it sends the repo's design lane one `findings` event naming the thread,
+path, line, severity and either the task (`-> hk <id>`) or `-> left on the PR`.
+A finding graded block sends none. A per-PR ledger keeps a line from notifying
+twice, and a failed send retries on a later pass. The notice is recorded after
+the gate verdict and never holds the merge.
 After merge, the PR is swept once and watched for seven days from merge if a
 thread on a matching path is still unresolved.
 An absent key or an empty `paths` list turns it off.
@@ -2656,12 +2658,18 @@ grades each thread by the author and severity of its first comment instead:
 | Grade | Holds the merge until | Reason |
 | --- | --- | --- |
 | block | the thread is resolved, or a human reply (not the finding's author, not a bot; for a `review.login` finding, that login's own reply that is not itself a finding) carries a block disposition: it opens with `Fix`/`Fixed`/`Fixes` and names a commit that GitHub knows, that comes after the head the finding was posted on, and that is in the PR head's history; or it opens with `Dismiss`/`Dismissed`/`Dismissal` followed by its reason. The latest answer decides. When a rebuild rewrote the PR's history so the posted head is no ancestor of the named commit, the commit counts if it comes after the posted head's rebuilt equivalent — one of the PR's own commits with the posted head's tree — and is in the PR head's history. An acknowledgement, a defer, a bare "Dismissed.", or a fix naming an unknown commit or one outside the PR does not clear it. A commit lookup GitHub cannot answer holds the verdict (an error) rather than passing or blocking it. Neither needs a new head. | `blocking_findings:<n>` |
-| triage | it has a disposition: someone other than the finding's author (and not a bot) replies on the thread with a fix SHA, a dismissal with its reason, or `Disposition: defer <task id>` naming an existing hk task other than the PR's own task (the id as `4346`, `hk 4346`, `hk:4346` or `#4346`, case-insensitive); or the thread is resolved. An own-task or missing-task defer is not accepted, and neither is an id hk cannot hold (`0`, `007`, or one too large for int64): that reply is not looked up. Neither needs a new head. | `triage_unanswered:<n>` |
+| triage | it has a disposition: someone other than the finding's author (and not a bot) replies on the thread with a fix SHA, a dismissal with its reason, `Disposition: leave <reason>`, or `Disposition: defer <task id>` naming an existing hk task other than the PR's own task (the id as `4346`, `hk 4346`, `hk:4346` or `#4346`, case-insensitive); or the thread is resolved. A leave looks up no task and never clears a block finding, whatever its reason says. An own-task or missing-task defer is not accepted, and neither is an id hk cannot hold (`0`, `007`, or one too large for int64): that reply is not looked up. Neither needs a new head. | `triage_unanswered:<n>` |
 | advisory | never holds and is not counted as unanswered. Threads from authors no rule names are advisory. | none |
 
 A thread answered with a disposition counts as answered whether or not it is
 resolved. The same dispositions can also be given in one PR comment per round
-(see [Dispositions block](#dispositions-block)). A dismissed critical/high no longer holds the gate; the land record
+(see [Dispositions block](#dispositions-block)). Medium and low findings get no
+follow-up task (operator decision 675): they are fixed in the push that fixes a
+critical or high finding, or stay as comments on the PR with a leave. Only a
+data-loss or migration finding goes to an hk task and is deferred; that is the
+author's rule, and the gate still accepts any `defer` that names an existing
+task. An author delivery for a head with no open critical/high finding says so.
+A dismissed critical/high no longer holds the gate; the land record
 counts it as `dismissed_blocking`, and the READY decision row's summary says
 `<n> critical/high dismissed: check the evidence` so the desk checks the
 dismissal before merging (`fleet-review` §Triage rubric).
@@ -2711,12 +2719,14 @@ Mergewake-Dispositions:
 r<thread> fixed <sha>
 r<thread> dismiss <evidence>
 r<thread> defer hk <task id>
+r<thread> leave <reason>
 ```
 
 - `r<thread>` is `r` plus the numeric id of the finding's first comment: the
   `<id>` in its `#discussion_r<id>` link.
 - The verbs are case-insensitive: `fixed <7-40 hex>`, `dismiss <evidence>` (the
-  rest of the line, with at least one word), and `defer hk <id>`.
+  rest of the line, with at least one word), `defer hk <id>`, and
+  `leave <reason>` (the rest of the line, with at least one word, in any script).
 
 Each line is checked the way a reply on its thread is checked:
 
@@ -2728,9 +2738,13 @@ Each line is checked the way a reply on its thread is checked:
    existing hk task other than the PR's own task.
 4. **dismiss:** the same as a `Dismiss:` reply. For a critical/high finding, the
    rules for when a dismissal counts apply unchanged.
-5. **Both grades:** a line answers critical/high findings (`blocking_findings`)
-   and medium/low triage (`triage_unanswered`) alike.
-6. **Precedence:** for one thread, the newest valid disposition wins by creation
+5. **leave:** the same as a `Disposition: leave <reason>` reply. It looks up no
+   task. Without a word after the verb it is refused with `leave needs its
+   reason after the verb`.
+6. **Both grades:** a `fixed` or `dismiss` line answers critical/high findings
+   (`blocking_findings`) and medium/low triage (`triage_unanswered`) alike. A
+   `defer` or `leave` line answers triage only and never clears a block finding.
+7. **Precedence:** for one thread, the newest valid disposition wins by creation
    time, across thread replies and block lines. Two blocks naming the same
    thread: the newer comment's line wins. A refused line never overrides an
    earlier valid disposition. A thread resolved on GitHub stays as it is.

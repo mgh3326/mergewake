@@ -321,11 +321,11 @@ func (s *Service) DeliverFindings(ctx context.Context, r config.Repo, n int, o O
 					directive = RoundDirective
 				}
 			}
-			// The defer rule rides with an author delivery whose head has no
+			// The leave rule rides with an author delivery whose head has no
 			// open critical/high; a head with one keeps today's delivery.
 			rule := ""
 			if batch.scope == "author" && !openBlocking {
-				rule = deferRuleLine(pr.Number)
+				rule = leaveRuleLine
 			}
 			d, e := s.sendFindings(ctx, r, pr, route, batch.scope, batch.findings, o, directive, rule)
 			if e != nil {
@@ -628,19 +628,17 @@ func severityRank(s string) int {
 	return 5
 }
 
-// deferRuleLine is the defer rule (operator decision 449) an author delivery
-// carries when the head has no open critical/high finding: the medium and low
-// findings go to one follow-up task, and the PR merges at this head.
-func deferRuleLine(pr int) string {
-	return fmt.Sprintf(`rule: this head has no open critical/high finding; defer each open medium/low finding to ONE follow-up hk task for this PR (this PR task's project and lane, kind fix, title "PR #%d follow-ups: ..."), answer each open medium thread "disposition: defer hk <id>", and push nothing more for them; the PR merges at this head once required checks pass, and a failed required check is still fixed in the PR`, pr)
-}
+// leaveRuleLine is the rule (operator decision 675) an author delivery carries
+// when the head has no open critical/high finding: the medium and low findings
+// stay on the PR with no follow-up task, and the PR merges at this head.
+const leaveRuleLine = `rule: this head has no open critical/high finding; push nothing more for its medium/low findings and file no follow-up task for them; answer each open medium thread with "r<thread> leave <reason>" in one Mergewake-Dispositions: block; only a data-loss or migration finding goes to one hk task and gets "r<thread> defer hk <id>"; the PR merges at this head once required checks pass, and a failed required check is still fixed in the PR`
 
 // findingsText renders one delivery: what was found, what is required and how
 // to acknowledge, within the lane event bound. Findings that do not fit are
 // counted, not dropped silently.
 func findingsText(r config.Repo, pr github.Pull, scope, lane string, fs []pendingFinding, directive, rule string) string {
 	tag := "FINDINGS"
-	required := `critical/high/Major: fix commit or dismissal evidence (command+output or disproving code line); accepted replies: "Fixed in <sha>", "Dismiss: <evidence>", "Disposition: fixed <sha>", "Disposition: dismiss <evidence>", or "Disposition: defer <hk task>" (defer only for nonblocking findings); fixes require a commit in the PR after the finding; reply to every other with a disposition. A "Fixed in <sha>" reply names a test that fails on the previous reviewed head and passes on the new one, and claims only what that test shows; when no test can be written (such as for a document line or build file), say so in one clause.`
+	required := `critical/high/Major: fix commit or dismissal evidence (command+output or disproving code line); accepted replies: "Fixed in <sha>", "Dismiss: <evidence>", "Disposition: fixed <sha>", "Disposition: dismiss <evidence>", "Disposition: leave <reason>", or "Disposition: defer <hk task>" (leave and defer only for nonblocking findings); fixes require a commit in the PR after the finding; reply to every other with a disposition. A "Fixed in <sha>" reply names a test that fails on the previous reviewed head and passes on the new one, and claims only what that test shows; when no test can be written (such as for a document line or build file), say so in one clause.`
 	if scope == ladderOwnerScope {
 		required = "owner copy pending author delivery"
 	}
