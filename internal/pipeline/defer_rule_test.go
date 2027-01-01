@@ -10,10 +10,10 @@ import (
 	"github.com/mgh3326/mergewake/internal/policy"
 )
 
-// The defer rule rides with an author delivery whose head has no open
+// The leave rule rides with an author delivery whose head has no open
 // critical/high finding. It is text only: the event ID stays the one the named
 // threads give, so the rule never changes a delivery's identity.
-func TestDeferRuleRidesOnlyWhenNoCriticalOrHighIsOpen(t *testing.T) {
+func TestDeliverLeaveRuleRidesOnlyWhenNoCriticalOrHighIsOpen(t *testing.T) {
 	s, g, n, _, r, _ := deliverSetup(t)
 	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "medium", 3)}
 	deliver(t, s, r)
@@ -21,29 +21,25 @@ func TestDeferRuleRidesOnlyWhenNoCriticalOrHighIsOpen(t *testing.T) {
 		t.Fatalf("events=%d, want one", n.count)
 	}
 	e := n.events[0]
-	for _, want := range []string{
-		"rule: this head has no open critical/high finding",
-		"defer each open medium/low finding to ONE follow-up hk task for this PR",
-		`title "PR #7 follow-ups: ..."`,
-		`answer each open medium thread "disposition: defer hk <id>"`,
-		"push nothing more for them",
-		"the PR merges at this head once required checks pass",
-		"a failed required check is still fixed in the PR",
-	} {
-		if !strings.Contains(e.Text, want) {
-			t.Fatalf("missing %q in %q", want, e.Text)
-		}
+	want := ` | rule: this head has no open critical/high finding; push nothing more for its medium/low findings and file no follow-up task for them; answer each open medium thread with "r<thread> leave <reason>" in one Mergewake-Dispositions: block; only a data-loss or migration finding goes to one hk task and gets "r<thread> defer hk <id>"; the PR merges at this head once required checks pass, and a failed required check is still fixed in the PR | `
+	if !strings.Contains(e.Text, want) {
+		t.Fatalf("missing %q in %q", want, e.Text)
+	}
+	if strings.Contains(e.Text, "follow-up hk task for this PR") {
+		t.Fatalf("the old rule is still in %q", e.Text)
 	}
 	sum := sha256.Sum256([]byte("T1\n"))
 	if want := "mergewake-findings-example/project-7-" + hex.EncodeToString(sum[:6]); e.ID != want {
 		t.Fatalf("event id %q, want %q: the rule must not change the id", e.ID, want)
 	}
 
-	s, g, n, _, r, _ = deliverSetup(t)
-	g.feedback.Threads = []github.ReviewThread{ownFinding("T1", "high", 3), ownFinding("T2", "medium", 5)}
-	deliver(t, s, r)
-	if n.count != 1 || strings.Contains(n.events[0].Text, "rule:") {
-		t.Fatalf("a head with an open high carried the defer rule: %+v", n.events)
+	for _, severity := range []string{"critical", "high"} {
+		s, g, n, _, r, _ = deliverSetup(t)
+		g.feedback.Threads = []github.ReviewThread{ownFinding("T1", severity, 3), ownFinding("T2", "medium", 5)}
+		deliver(t, s, r)
+		if n.count != 1 || strings.Contains(n.events[0].Text, "rule:") {
+			t.Fatalf("a head with an open %s carried the rule: %+v", severity, n.events)
+		}
 	}
 }
 

@@ -939,7 +939,7 @@ func holdsPostedOn(holds []holdingThread, head string) bool {
 // dismisses it with a reason (blockDisposition). Neither needs a new head. A
 // triage finding (codex P2, or a severity the rules cannot read) holds until it
 // has a disposition: a reply from someone other than its author (a fix SHA, a
-// dismissal with its reason, a follow-up task) or a resolution. Answered counts
+// dismissal with its reason, a follow-up task, a leave) or a resolution. Answered counts
 // either whether or not it is resolved. Advisory findings never block, and the
 // fast lane drops triage except for unreadable review.login evidence. Outdated
 // findings clear as ReviewGate.OutdatedCleared allows. Reviewers still
@@ -1082,6 +1082,8 @@ var (
 	dismissReply = regexp.MustCompile(`(?is)^\W*(?:disposition:\s*)?dismiss(?:ed|al)?\b\W*\w`)
 	deferIntent  = regexp.MustCompile(`(?i)^\W*disposition:\s*defer\b`)
 	deferReply   = regexp.MustCompile(`(?i)^\W*disposition:\s*defer\s+` + deferTaskRef)
+	// leaveReply opens with a leave and gives a reason after it.
+	leaveReply = regexp.MustCompile(`(?i)^\W*disposition:\s*leave\b[^\p{L}\p{N}]*[\p{L}\p{N}]`)
 )
 
 // deferTaskRef names the follow-up hk task after "defer": a bare number, or
@@ -1232,7 +1234,7 @@ type fixCheck func(sha, posted string) bool
 // blockDisposition returns "fix" or "dismiss" when a reply that counts as an
 // answer (answeredBy) carries one of the two dispositions fleet-review allows
 // a critical/high finding: a fix naming a commit that verify accepts, or a
-// dismissal with a reason. Anything else — an acknowledgement, a defer, a bare
+// dismissal with a reason. Anything else — an acknowledgement, a defer, a leave, a bare
 // "dismissed", a fix naming no commit or one that is not in the PR after the
 // finding — leaves the finding blocking. The latest answer decides: a later
 // reply that is not a disposition (say, "that fix is wrong") supersedes an

@@ -20,11 +20,12 @@ import (
 )
 
 // A defer notice tells the repo's design lane that a review finding on a
-// money or order path was deferred to an hk task. It is recorded by the
+// money or order path was deferred to an hk task or left on the PR. It is recorded by the
 // findings delivery and the merged-PR sweep. It never returns an error into a
 // verdict or a delivery: a failed send is audited and retried on a later pass.
 
-// deferNoticeLine is one accepted defer on a matching path.
+// deferNoticeLine is one accepted defer or leave on a matching path. Task is ""
+// for a leave.
 type deferNoticeLine struct {
 	Key      string
 	Thread   string // the #discussion_r<id> of the thread's first comment
@@ -34,7 +35,7 @@ type deferNoticeLine struct {
 	Task     string
 }
 
-// deferNoticeGroup is the accepted defers one accepting comment produced: a
+// deferNoticeGroup is the accepted lines one accepting comment produced: a
 // dispositions block or a thread reply. Kind is the phrase the event text
 // uses after "via".
 type deferNoticeGroup struct {
@@ -50,7 +51,7 @@ const (
 	deferNoticeTextReserve      = 48
 )
 
-// acceptedDeferNotices returns the accepted defers on the policy's
+// acceptedDeferNotices returns the accepted defers and leaves on the policy's
 // defer_notice paths, grouped by accepting comment. Block lines come from
 // foldDispositionBlocks on the raw feedback and comments; thread replies come
 // from the raw feedback itself, so a synthetic reply folded from a block can
@@ -64,53 +65,14 @@ func acceptedDeferNotices(fb github.ReviewFeedback, comments []github.IssueComme
 	return filterDeferNotices(deferNoticeCandidates(fb, blocks, c, deferNoticeBlocked(p, c.own, cls)), p)
 }
 
-// deferNoticeCandidates lists every accepted defer, grouped by its accepting
-// comment, before the policy's path globs are applied. A settled block line
-// counts when the fold accepted it as a defer; a reply counts when it is an
-// admitted author's defer naming an existing hk task other than the PR's own.
-// A finding the gate grades block never accepts a defer. A lookup error is
-// left out this pass and retried later.
+// deferNoticeCandidates lists every accepted defer and leave, grouped by its
+// accepting comment, before the policy's path globs are applied. A settled block
+// line counts when the fold accepted it as one of the two; a reply counts when
+// it is an admitted author's leave with its reason, or defer naming an existing
+// hk task other than the PR's own. A finding the gate grades block never accepts
+// either. A lookup error is left out this pass and retried later.
 func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, c dispositionCheck, blocked func(github.ReviewThread, string) bool) []deferNoticeGroup {
-	byThread := map[string]github.ReviewThread{}
-	for _, t := range fb.Threads {
-		byThread[t.ID] = t
-	}
-	var groups []deferNoticeGroup
-	for _, b := range blocks {
-		if !b.settled {
-			continue
-		}
-		g := deferNoticeGroup{Kind: deferNoticeKindDispositions, ID: strconv.FormatInt(b.comment.ID, 10)}
-		for _, bl := range b.lines {
-			if bl.line.verb != "defer" || bl.reason != "" {
-				continue
-			}
-			t, ok := byThread[bl.thread]
-			if !ok || len(t.Comments) == 0 {
-				continue
-			}
-			first := t.Comments[0]
-			sev := github.ThreadSeverity(first.Author, first.Body)
-			if blocked != nil && blocked(t, sev) {
-				continue
-			}
-			m := dispositionDeferRe.FindStringSubmatch(bl.line.arg)
-			if m == nil || !deferTaskID(m[1]) {
-				continue
-			}
-			g.Lines = append(g.Lines, deferNoticeLine{
-				Key:      deferNoticeBlockLineKey(b, bl),
-				Thread:   deferNoticeThreadRef(t),
-				Path:     t.Path,
-				Line:     t.Line,
-				Severity: sev,
-				Task:     m[1],
-			})
-		}
-		if len(g.Lines) > 0 {
-			groups = append(groups, g)
-		}
-	}
+	groups := deferNoticeBlockGroups(fb, blocks, blocked)
 	for _, t := range fb.Threads {
 		if len(t.Comments) == 0 {
 			continue
@@ -127,36 +89,25 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 			if !answeredBy(reply, author, ownReview, c.fleet) {
 				continue
 			}
-			m := deferReply.FindStringSubmatch(reply.Body)
-			if m == nil || !deferTaskID(m[1]) {
-				continue
-			}
-			rule := c.defers
-			if rule == nil || rule.exists == nil {
-				continue
-			}
-			own, err := rule.isOwnTask(m[1])
-			if err != nil {
-				rule.err = err
-			}
-			if err != nil || own {
-				continue
-			}
-			exists, err := rule.taskExists(m[1])
-			if err != nil || !exists {
-				continue
+			task, suffix := "", "leave"
+			if !leaveReply.MatchString(reply.Body) {
+				var ok bool
+				if task, ok = deferNoticeReplyTask(reply.Body, c.defers); !ok {
+					continue
+				}
+				suffix = task
 			}
 			id := deferNoticeReplyCommentID(t, reply)
 			groups = append(groups, deferNoticeGroup{
 				Kind: deferNoticeKindReply,
 				ID:   id,
 				Lines: []deferNoticeLine{{
-					Key:      "reply:" + id + ":" + m[1],
+					Key:      "reply:" + id + ":" + suffix,
 					Thread:   deferNoticeThreadRef(t),
 					Path:     t.Path,
 					Line:     t.Line,
 					Severity: sev,
-					Task:     m[1],
+					Task:     task,
 				}},
 			})
 		}
@@ -164,13 +115,91 @@ func deferNoticeCandidates(fb github.ReviewFeedback, blocks []dispositionBlock, 
 	return groups
 }
 
+// deferNoticeBlockGroups is the accepted defer and leave lines of the settled
+// dispositions blocks, one group per block comment.
+func deferNoticeBlockGroups(fb github.ReviewFeedback, blocks []dispositionBlock, blocked func(github.ReviewThread, string) bool) []deferNoticeGroup {
+	byThread := map[string]github.ReviewThread{}
+	for _, t := range fb.Threads {
+		byThread[t.ID] = t
+	}
+	var groups []deferNoticeGroup
+	for _, b := range blocks {
+		if !b.settled {
+			continue
+		}
+		g := deferNoticeGroup{Kind: deferNoticeKindDispositions, ID: strconv.FormatInt(b.comment.ID, 10)}
+		for _, bl := range b.lines {
+			if (bl.line.verb != "defer" && bl.line.verb != "leave") || bl.reason != "" {
+				continue
+			}
+			t, ok := byThread[bl.thread]
+			if !ok || len(t.Comments) == 0 {
+				continue
+			}
+			first := t.Comments[0]
+			sev := github.ThreadSeverity(first.Author, first.Body)
+			if blocked != nil && blocked(t, sev) {
+				continue
+			}
+			task := deferNoticeBlockLineTask(bl.line)
+			if bl.line.verb == "defer" && !deferTaskID(task) {
+				continue
+			}
+			g.Lines = append(g.Lines, deferNoticeLine{
+				Key:      deferNoticeBlockLineKey(b, bl),
+				Thread:   deferNoticeThreadRef(t),
+				Path:     t.Path,
+				Line:     t.Line,
+				Severity: sev,
+				Task:     task,
+			})
+		}
+		if len(g.Lines) > 0 {
+			groups = append(groups, g)
+		}
+	}
+	return groups
+}
+
+// deferNoticeReplyTask is the task of a defer reply that names an existing hk
+// task other than the PR's own. A failed own-task read is kept on the rule.
+func deferNoticeReplyTask(body string, rule *deferTaskRule) (string, bool) {
+	m := deferReply.FindStringSubmatch(body)
+	if m == nil || !deferTaskID(m[1]) || rule == nil || rule.exists == nil {
+		return "", false
+	}
+	own, err := rule.isOwnTask(m[1])
+	if err != nil {
+		rule.err = err
+	}
+	if err != nil || own {
+		return "", false
+	}
+	exists, err := rule.taskExists(m[1])
+	if err != nil || !exists {
+		return "", false
+	}
+	return m[1], true
+}
+
+// deferNoticeBlockLineTask is the task a defer line names; "" for any other
+// line, whatever a leave reason says.
+func deferNoticeBlockLineTask(l dispositionLine) string {
+	if l.verb != "defer" {
+		return ""
+	}
+	if m := dispositionDeferRe.FindStringSubmatch(l.arg); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
 // deferNoticeBlockLineKey keys one block line by its comment, thread and line
 // content, so editing another line or moving this line keeps its key while a
-// changed defer target gets a new one.
+// changed line gets a new one.
 func deferNoticeBlockLineKey(b dispositionBlock, bl blockLine) string {
-	task := dispositionDeferRe.FindStringSubmatch(bl.line.arg)[1]
 	sum := sha256.Sum256([]byte(bl.line.raw))
-	return fmt.Sprintf("block:%d:%s:%s:%s:%x", b.comment.ID, bl.thread, bl.line.verb, task, sum[:8])
+	return fmt.Sprintf("block:%d:%s:%s:%s:%x", b.comment.ID, bl.thread, bl.line.verb, deferNoticeBlockLineTask(bl.line), sum[:8])
 }
 
 // deferNoticeBlocked reports whether the configured review_gate grades the
@@ -308,7 +337,11 @@ func deferNoticeText(r config.Repo, pr github.Pull, state string, g deferNoticeG
 		if sev == "" {
 			sev = "unrated"
 		}
-		item := emitSafe(fmt.Sprintf("r%s %s:%d %s -> hk %s", l.Thread, l.Path, l.Line, sev, l.Task))
+		target := "left on the PR"
+		if l.Task != "" {
+			target = "hk " + l.Task
+		}
+		item := emitSafe(fmt.Sprintf("r%s %s:%d %s -> %s", l.Thread, l.Path, l.Line, sev, target))
 		add := len(item)
 		if len(items) > 0 {
 			add += len("; ")

@@ -27,6 +27,7 @@ import (
 //	r<thread> fixed <sha>
 //	r<thread> dismiss <evidence>
 //	r<thread> defer hk <task id>
+//	r<thread> leave <reason>
 //
 // Each line is checked the way a reply on its thread is checked, and a line
 // that passes is folded into the feedback as a reply by its author at its
@@ -39,18 +40,20 @@ import (
 const dispositionsHeader = "Mergewake-Dispositions:"
 
 var (
-	dispositionLineRe  = regexp.MustCompile(`(?i)^r(\d+)\s+(fixed|dismiss|defer)(?:\s+(.*))?$`)
+	dispositionLineRe  = regexp.MustCompile(`(?i)^r(\d+)\s+(fixed|dismiss|defer|leave)(?:\s+(.*))?$`)
 	dispositionSHARe   = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 	dispositionDeferRe = regexp.MustCompile(`(?i)^hk\s+(\d+)$`)
 	dispositionWordRe  = regexp.MustCompile(`\w`)
-	discussionIDRe     = regexp.MustCompile(`#discussion_r(\d+)`)
+	// leaveWordRe finds a word in any script: a leave reason may be Korean.
+	leaveWordRe    = regexp.MustCompile(`[\p{L}\p{N}]`)
+	discussionIDRe = regexp.MustCompile(`#discussion_r(\d+)`)
 )
 
 // dispositionLine is one line of a dispositions block.
 type dispositionLine struct {
 	raw  string // the trimmed line
 	id   string // the numeric id after r, "" when the line does not parse
-	verb string // "fixed", "dismiss" or "defer"; "" when the line does not parse
+	verb string // "fixed", "dismiss", "defer" or "leave"; "" when the line does not parse
 	arg  string // what follows the verb, trimmed
 }
 
@@ -165,6 +168,11 @@ func (c dispositionCheck) check(l dispositionLine, t github.ReviewThread, cm git
 			return voice, "defer names no existing task hk " + id, nil
 		}
 		body = "Disposition: defer " + id
+	case "leave":
+		if !leaveWordRe.MatchString(l.arg) {
+			return voice, "leave needs its reason after the verb", nil
+		}
+		body = "Disposition: leave " + l.arg
 	}
 	voice.Body = body
 	return voice, "", nil
