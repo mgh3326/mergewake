@@ -299,8 +299,22 @@ func TestWatchMainRedStateFailuresPreservePassAndDecision(t *testing.T) {
 func normalizeWatchDecision(t *testing.T, data []byte) []byte {
 	t.Helper()
 	var row map[string]json.RawMessage
-	if err := json.Unmarshal(bytes.TrimSpace(data), &row); err != nil {
-		t.Fatal(err)
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		var candidate map[string]json.RawMessage
+		if err := json.Unmarshal(line, &candidate); err != nil {
+			t.Fatal(err)
+		}
+		var command string
+		if err := json.Unmarshal(candidate["command"], &command); err != nil {
+			t.Fatal(err)
+		}
+		if command == auditWatch {
+			row = candidate
+			break
+		}
+	}
+	if row == nil {
+		t.Fatal("watch decision row not found")
 	}
 	delete(row, "time")
 	normalized, err := json.Marshal(row)
