@@ -15,9 +15,10 @@ import (
 const mainRedReportInterval = 10 * time.Minute
 
 type mainRedState struct {
-	Since    time.Time `json:"since"`
-	Head     string    `json:"head"`
-	Reported time.Time `json:"reported,omitempty"`
+	Since     time.Time `json:"since"`
+	Head      string    `json:"head"`
+	Reported  time.Time `json:"reported,omitempty"`
+	Recovered time.Time `json:"recovered,omitempty"`
 }
 
 func (s *Service) mainRedFile(repo string) string {
@@ -40,24 +41,43 @@ func (s *Service) readMainRed(repo string) mainRedState {
 }
 
 // finishMainRed is best effort: its state and fleet event writes never affect
-// the watch pass result. A failed or corrupt state read is treated as absent.
-func (s *Service) finishMainRed(repo, head string, st mainRedState, ci github.CI, checkErr error, checkKnown bool) {
+// the watch pass result. State is read and changed under one repository lock.
+func (s *Service) finishMainRed(repo, head string, checkStartedAt time.Time, ci github.CI, checkErr error, checkKnown bool) {
 	if !checkKnown {
 		return
 	}
+	unlock, err := fsutil.Lock(filepath.Join(s.state(repo), "main-red.lock"), true)
+	if err != nil {
+		s.warnMainRed(repo, "lock", err)
+		return
+	}
+	defer unlock()
+	st := s.readMainRed(repo)
 	now := s.now()
+	if checkErr == nil && ci == github.Green && !st.Since.IsZero() && st.Since.After(checkStartedAt) {
+		return
+	}
 	writer := fleetevent.New(s.Config.StateDir, "mergewake", s.now)
 	if checkErr == nil {
 		switch ci {
 		case github.Red:
-			if st.Since.IsZero() {
+			if st.Since.IsZero() || !st.Recovered.IsZero() {
 				st.Since = now
 				st.Reported = time.Time{}
+				st.Recovered = time.Time{}
 			}
 			st.Head = head
 		case github.Green:
 			if !st.Since.IsZero() {
-				writer.Emit("main_red", repo, "green", "main_green", mainRedDetail(st, now))
+				if st.Recovered.IsZero() {
+					st.Recovered = now
+				}
+				if !writer.Emit("main_red", repo, "green", "main_green", mainRedDetail(st, st.Recovered)) {
+					if err := fsutil.WriteJSON(s.mainRedFile(repo), st); err != nil {
+						s.warnMainRed(repo, "write", err)
+					}
+					return
+				}
 				if err := os.Remove(s.mainRedFile(repo)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					s.warnMainRed(repo, "remove", err)
 				}
@@ -68,7 +88,7 @@ func (s *Service) finishMainRed(repo, head string, st mainRedState, ci github.CI
 	if st.Since.IsZero() {
 		return
 	}
-	if st.Reported.IsZero() || now.Sub(st.Reported) >= mainRedReportInterval {
+	if st.Recovered.IsZero() && (st.Reported.IsZero() || now.Sub(st.Reported) >= mainRedReportInterval) {
 		if writer.Emit("main_red", repo, "red", "main_red", mainRedDetail(st, now)) {
 			st.Reported = now
 		}
