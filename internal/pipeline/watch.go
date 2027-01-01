@@ -220,8 +220,10 @@ func (s *watchStream) watch(ctx context.Context, r config.Repo, p policy.Policy,
 	var checkCI github.CI
 	var checkErr error
 	checkKnown := false
+	checkStartedAt := time.Time{}
 	if !s.deploy && p.Enabled && acting {
-		defer func() { s.finishMainRed(r.Name, head, checkCI, checkErr, checkKnown) }()
+		checkStartedAt = s.now()
+		defer func() { s.finishMainRed(r.Name, head, checkStartedAt, checkCI, checkErr, checkKnown) }()
 	}
 	ci, e := s.GH.Check(ctx, r.Name, head, checks)
 	checkCI, checkErr, checkKnown = ci, e, true

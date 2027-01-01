@@ -42,7 +42,7 @@ func (s *Service) readMainRed(repo string) mainRedState {
 
 // finishMainRed is best effort: its state and fleet event writes never affect
 // the watch pass result. State is read and changed under one repository lock.
-func (s *Service) finishMainRed(repo, head string, ci github.CI, checkErr error, checkKnown bool) {
+func (s *Service) finishMainRed(repo, head string, checkStartedAt time.Time, ci github.CI, checkErr error, checkKnown bool) {
 	if !checkKnown {
 		return
 	}
@@ -54,6 +54,9 @@ func (s *Service) finishMainRed(repo, head string, ci github.CI, checkErr error,
 	defer unlock()
 	st := s.readMainRed(repo)
 	now := s.now()
+	if checkErr == nil && ci == github.Green && !st.Since.IsZero() && st.Since.After(checkStartedAt) {
+		return
+	}
 	writer := fleetevent.New(s.Config.StateDir, "mergewake", s.now)
 	if checkErr == nil {
 		switch ci {

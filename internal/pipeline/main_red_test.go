@@ -43,7 +43,7 @@ func TestMainRedHeartbeatAndRecovery(t *testing.T) {
 	s.Now = func() time.Time { return now }
 	pass := func(head string, ci github.CI, err error) {
 		t.Helper()
-		s.finishMainRed(r.Name, head, ci, err, true)
+		s.finishMainRed(r.Name, head, s.now(), ci, err, true)
 	}
 	pass(shaA, github.Red, nil)
 	now = now.Add(5 * time.Minute)
@@ -95,19 +95,19 @@ func TestMainRedRetainsSinceOnNewRedHeadAndAmbiguousHeartbeat(t *testing.T) {
 	s, _, _, _, r := setup(t)
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 	s.Now = func() time.Time { return now }
-	s.finishMainRed(r.Name, shaA, github.Red, nil, true)
+	s.finishMainRed(r.Name, shaA, now, github.Red, nil, true)
 	var original mainRedState
 	if _, err := readMainRedState(s.mainRedFile(r.Name), &original); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(61 * time.Minute)
-	s.finishMainRed(r.Name, shaB, github.Red, nil, true)
+	s.finishMainRed(r.Name, shaB, now, github.Red, nil, true)
 	var updated mainRedState
 	if _, err := readMainRedState(s.mainRedFile(r.Name), &updated); err != nil || !updated.Since.Equal(original.Since) || updated.Head != shaB {
 		t.Fatalf("red head update = %+v, err=%v", updated, err)
 	}
 	now = now.Add(10 * time.Minute)
-	s.finishMainRed(r.Name, shaB, github.Pending, github.ErrAmbiguousCheck, true)
+	s.finishMainRed(r.Name, shaB, now, github.Pending, github.ErrAmbiguousCheck, true)
 	events := mainRedEvents(t, s)
 	if len(events) != 3 || !strings.Contains(events[2].Detail, "red_min=71") || !strings.Contains(events[2].Detail, "head="+shaB[:7]) {
 		t.Fatalf("ambiguous heartbeat = %+v", events)
@@ -154,7 +154,7 @@ func TestMainRedRecoveryRetriesUntilGreenEventIsWritten(t *testing.T) {
 	s, _, _, _, r := setup(t)
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 	s.Now = func() time.Time { return now }
-	s.finishMainRed(r.Name, shaA, github.Red, nil, true)
+	s.finishMainRed(r.Name, shaA, now, github.Red, nil, true)
 
 	eventsPath := filepath.Join(s.Config.StateDir, "events", fleetevent.FileName)
 	if err := os.Remove(eventsPath); err != nil {
@@ -167,7 +167,7 @@ func TestMainRedRecoveryRetriesUntilGreenEventIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(17 * time.Minute)
-	s.finishMainRed(r.Name, shaA, github.Green, nil, true)
+	s.finishMainRed(r.Name, shaA, now, github.Green, nil, true)
 	var recovered mainRedState
 	if found, err := readMainRedState(s.mainRedFile(r.Name), &recovered); err != nil || !found || !recovered.Recovered.Equal(now) {
 		t.Fatalf("recovery state = %+v found=%v err=%v", recovered, found, err)
@@ -176,7 +176,7 @@ func TestMainRedRecoveryRetriesUntilGreenEventIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(23 * time.Minute)
-	s.finishMainRed(r.Name, shaA, github.Green, nil, true)
+	s.finishMainRed(r.Name, shaA, now, github.Green, nil, true)
 	if _, err := os.Stat(s.mainRedFile(r.Name)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state after written recovery: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestMainRedRecoveryRetriesUntilGreenEventIsWritten(t *testing.T) {
 	if len(events) != 1 || events[0].Outcome != "green" || !strings.Contains(events[0].Detail, "red_min=17") {
 		t.Fatalf("recovery events = %+v", events)
 	}
-	s.finishMainRed(r.Name, shaA, github.Green, nil, true)
+	s.finishMainRed(r.Name, shaA, now, github.Green, nil, true)
 	if got := len(mainRedEvents(t, s)); got != 1 {
 		t.Fatalf("third green pass wrote an event: %d", got)
 	}
@@ -201,7 +201,7 @@ func TestMainRedAfterRecoveryStartsNewEpisode(t *testing.T) {
 	if err := jsonWriteMainRed(s.mainRedFile(r.Name), mainRedState{Since: oldSince, Head: shaB, Recovered: now.Add(-time.Minute), Reported: oldSince}); err != nil {
 		t.Fatal(err)
 	}
-	s.finishMainRed(r.Name, shaA, github.Red, nil, true)
+	s.finishMainRed(r.Name, shaA, now, github.Red, nil, true)
 	var got mainRedState
 	if found, err := readMainRedState(s.mainRedFile(r.Name), &got); err != nil || !found || !got.Since.Equal(now) || !got.Recovered.IsZero() {
 		t.Fatalf("new red episode = %+v found=%v err=%v", got, found, err)
@@ -218,24 +218,27 @@ func jsonWriteMainRed(path string, st mainRedState) error {
 
 type mainRedCheckHook struct {
 	GitHub
+	ci    github.CI
 	check func()
 }
 
 func (g mainRedCheckHook) Check(context.Context, string, string, []string) (github.CI, error) {
 	g.check()
-	return github.Pending, nil
+	return g.ci, nil
 }
 
 func TestMainRedLatePendingPassKeepsClosedEpisodeClosed(t *testing.T) {
 	s, _, _, _, r := setup(t)
+	g := s.GH.(*fakeGH)
+	g.enabled = true
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 	s.Now = func() time.Time { return now }
-	s.finishMainRed(r.Name, shaA, github.Red, nil, true)
-	s.GH = mainRedCheckHook{GitHub: s.GH, check: func() {
+	s.finishMainRed(r.Name, shaA, now, github.Red, nil, true)
+	s.GH = mainRedCheckHook{GitHub: s.GH, ci: github.Pending, check: func() {
 		// The pending pass has started its CI check. A green pass completes and
 		// closes the episode before that pending result returns.
 		now = now.Add(time.Minute)
-		s.finishMainRed(r.Name, shaA, github.Green, nil, true)
+		s.finishMainRed(r.Name, shaA, now, github.Green, nil, true)
 	}}
 	if err := s.Watch(context.Background(), r, Options{}); err != nil {
 		t.Fatal(err)
@@ -245,6 +248,27 @@ func TestMainRedLatePendingPassKeepsClosedEpisodeClosed(t *testing.T) {
 	}
 	if got := mainRedEvents(t, s); len(got) != 2 || got[0].Outcome != "red" || got[1].Outcome != "green" {
 		t.Fatalf("late pending pass events = %+v", got)
+	}
+}
+
+func TestMainRedLateGreenPassKeepsEpisodeStartedDuringCheck(t *testing.T) {
+	s, g, _, _, r := setup(t)
+	g.enabled = true
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return now }
+	s.GH = mainRedCheckHook{GitHub: s.GH, ci: github.Green, check: func() {
+		now = now.Add(time.Minute)
+		s.finishMainRed(r.Name, shaB, now, github.Red, nil, true)
+	}}
+	if err := s.Watch(context.Background(), r, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var got mainRedState
+	if found, err := readMainRedState(s.mainRedFile(r.Name), &got); err != nil || !found || !got.Since.Equal(now) || got.Head != shaB {
+		t.Fatalf("new red episode was closed by late green: %+v found=%v err=%v", got, found, err)
+	}
+	if events := mainRedEvents(t, s); len(events) != 1 || events[0].Outcome != "red" {
+		t.Fatalf("events after late green = %+v", events)
 	}
 }
 
@@ -261,7 +285,7 @@ func TestDeployStreamDoesNotWriteMainRedEvent(t *testing.T) {
 }
 
 func TestWatchMainRedStateFailuresPreservePassAndDecision(t *testing.T) {
-	watch := func(t *testing.T, mode string) (string, []byte) {
+	watch := func(t *testing.T, mode string) (string, []byte, bool) {
 		t.Helper()
 		s, g, _, _, r := setup(t)
 		g.enabled = true
@@ -283,16 +307,25 @@ func TestWatchMainRedStateFailuresPreservePassAndDecision(t *testing.T) {
 			}
 		}
 		err := s.Watch(context.Background(), r, Options{})
+		info, stateErr := os.Stat(stateFile)
+		if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
+			t.Fatal(stateErr)
+		}
 		decision, readErr := os.ReadFile(filepath.Join(s.state(r.Name), "decisions.jsonl"))
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
-		return errorString(err), normalizeWatchDecision(t, decision)
+		return errorString(err), normalizeWatchDecision(t, decision), stateErr == nil && info.Mode().IsRegular()
 	}
-	baselineErr, baselineDecision := watch(t, "clean")
-	err, decision := watch(t, "unusable")
-	if err != baselineErr || string(decision) != string(baselineDecision) {
-		t.Fatalf("unusable state changed pass: err %q (want %q), decision %q (want %q)", err, baselineErr, decision, baselineDecision)
+	baselineErr, baselineDecision, baselineCreated := watch(t, "clean")
+	if !baselineCreated {
+		t.Fatal("clean red pass did not create main-red.json")
+	}
+	for _, mode := range []string{"corrupt", "unusable"} {
+		err, decision, _ := watch(t, mode)
+		if err != baselineErr || string(decision) != string(baselineDecision) {
+			t.Fatalf("%s state changed pass: err %q (want %q), decision %q (want %q)", mode, err, baselineErr, decision, baselineDecision)
+		}
 	}
 }
 
