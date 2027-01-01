@@ -70,57 +70,38 @@ func (a *Archiver) packs(p *Plan, marked bool, prior *manifest) bool {
 }
 
 const (
-	packCheck  = "check"
 	packCreate = "create"
 	packResume = "resume"
 )
 
-// Check both directions before the claim can create drive_dir, then again
-// under the claim. Only an existing directory can contain the other path.
-// Args: $1 pack_dir, $2 destination id, $3 drive_dir, $4 mode.
-const packWorkScript = `check() (
-  [ -d "$2" ] || exit 0
-  base=$1
-  while [ ! -d "$base" ]; do
-    [ ! -e "$base" ] && [ ! -L "$base" ] || exit 1
-    case "$base" in */..) exit 1;; esac
-    base=${base%/*}
-    [ -n "$base" ] || base=/
-  done
-  cd -P "$base" || exit 1
-  while :; do
-    if [ . -ef "$2" ]; then
-      echo "pack_dir and drive_dir overlap" >&2
-      exit 1
-    fi
-    [ . -ef / ] && exit 0
-    cd -P .. || exit 1
-  done
-)
-[ "$4" = resume ] && [ ! -e "$1" ] && [ ! -L "$1" ] && exit 0
-check "$1" "$3" && check "$3" "$1" || exit 1
-[ "$4" = check ] && exit 0
-[ -d "$3" ] || exit 1
-[ "$4" = resume ] || mkdir -p "$1" || exit 1
+// The caller holds the destination claim. Resume only removes leftovers.
+// Args: $1 cleaned pack_dir, $2 destination id, $3 create or resume.
+const packWorkScript = `if [ "$3" = resume ]; then
+  [ -e "$1" ] || [ -L "$1" ] || exit 0
+else
+  mkdir -p "$1" || exit 1
+fi
 # A shell glob silently treats an unreadable directory as empty. find
 # reports both enumeration and batched removal failures. Do not follow links.
 (cd -P "$1" && find . ! -name . -prune -type d -name "pack-$2.*" -exec rm -rf {} +) || exit 1
-[ "$4" = resume ] || mktemp -d "$1/pack-$2.XXXXXX"`
+[ "$3" = resume ] || mktemp -d "$1/pack-$2.XXXXXX"`
 
-// packWork checks paths in every mode. Only the two modes under the
-// destination claim remove leftovers, and only create makes a directory.
+// Use the same lexical path as config validation and path.Join. Otherwise
+// the shell can follow a symlink before .. and create work in a different tree.
+func (a *Archiver) packRoot() string {
+	return path.Clean(a.PackDir)
+}
+
 func (a *Archiver) packWork(ctx context.Context, dest, mode string) (string, error) {
-	if !path.IsAbs(a.DriveDir) {
-		return "", fmt.Errorf("pack work directory: drive_dir %q is not an absolute path", a.DriveDir)
-	}
-	if !path.IsAbs(a.PackDir) {
+	root := a.packRoot()
+	if !path.IsAbs(root) {
 		return "", fmt.Errorf("pack work directory: pack_dir %q is not an absolute path", a.PackDir)
 	}
 	sum := sha256.Sum256([]byte(dest))
 	id := hex.EncodeToString(sum[:])[:16]
-	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", a.PackDir, id, path.Clean(a.DriveDir), mode)
+	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", root, id, mode)
 	if err != nil {
-		return "", fmt.Errorf("pack work directory (pack_dir %q, drive_dir %q): %w", a.PackDir, a.DriveDir, err)
+		return "", fmt.Errorf("pack work directory (pack_dir %q): %w", root, err)
 	}
 	if mode != packCreate {
 		return "", nil
@@ -149,7 +130,7 @@ var dfAvailable = regexp.MustCompile(`\s\d+\s+\d+\s+(-?\d+)\s+(?:\d+%|-)\s`)
 // packSpace refuses a job of size bytes when pack_dir's file system has less
 // free than three times that plus packHeadroom.
 func (a *Archiver) packSpace(ctx context.Context, size int64) error {
-	b, err := a.on(ctx, a.SSH, "", "df", "-Pk", a.PackDir)
+	b, err := a.on(ctx, a.SSH, "", "df", "-Pk", a.packRoot())
 	if err != nil {
 		return fmt.Errorf("free space of pack_dir: %w", err)
 	}

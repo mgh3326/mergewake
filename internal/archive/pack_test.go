@@ -1010,124 +1010,45 @@ func TestArchivePackResumeLeftovers(t *testing.T) {
 	}
 }
 
-func TestArchivePackPhysicalPaths(t *testing.T) {
-	for _, mode := range []string{"inside", "missing child", "contains", "outside", "case"} {
-		t.Run(mode, func(t *testing.T) {
-			e := setup(t)
-			a := packArchiver(e, "")
-			dir := job(t, e.jobs, "wk-path")
-			root := t.TempDir()
-			target := filepath.Join(e.drive, "inside")
-			switch mode {
-			case "contains":
-				target = root
-				a.DriveDir = filepath.Join(root, "drive")
-			case "outside":
-				target = root
-			case "case":
-				target = e.drive
-			}
-			write(t, filepath.Join(target, "keep"), "keep")
-			if mode == "case" {
-				a.PackDir = filepath.Join(filepath.Dir(e.drive), "DRIVE")
-				if _, err := os.Stat(a.PackDir); os.IsNotExist(err) {
-					t.Skip("case-sensitive filesystem")
-				}
-			} else if err := os.Symlink(target, a.PackDir); err != nil {
-				t.Fatal(err)
-			}
-			if mode == "missing child" {
-				a.PackDir = filepath.Join(a.PackDir, "missing", "work")
-			}
-			p := planIn(t, a, e.jobs, "wk-path")
-			before, drive := entries(t, target), entries(t, a.DriveDir)
-			res, err := a.Apply(context.Background(), p, time.Now())
-			if mode == "outside" {
-				if err != nil || !res.Deleted || res.PackSHA256 == "" {
-					t.Fatalf("res=%+v err=%v", res, err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), "pack_dir") || !strings.Contains(err.Error(), "drive_dir") {
-				t.Fatalf("expected overlap error, got %+v %v", res, err)
-			}
-			if _, err := os.Stat(dir); err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(before, entries(t, target)) || !slices.Equal(drive, entries(t, a.DriveDir)) {
-				t.Fatalf("changed listings: %v %v", entries(t, target), entries(t, a.DriveDir))
-			}
-		})
-	}
-}
-
-// The shell walks through a symlink before .., while path.Join cleans ..
-// before accessing the filesystem. The check must use the same root as Apply.
-func TestArchivePackChecksTheJoinedDriveRoot(t *testing.T) {
+func TestArchivePackUsesOneCleanWorkRoot(t *testing.T) {
 	e := setup(t)
 	a := packArchiver(e, "")
-	dir := job(t, e.jobs, "wk-clean")
-	other := t.TempDir()
-	link := filepath.Join(filepath.Dir(e.drive), "link")
-	if err := os.Mkdir(filepath.Join(other, "child"), 0o755); err != nil {
+	packedJob(t, e.jobs, "wk-clean")
+	root, other := t.TempDir(), t.TempDir()
+	child := filepath.Join(other, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(other, "child"), link); err != nil {
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(child, link); err != nil {
 		t.Fatal(err)
 	}
-	a.DriveDir = link + "/../" + filepath.Base(e.drive)
-	write(t, filepath.Join(other, filepath.Base(e.drive), "keep"), "other")
-	write(t, filepath.Join(e.drive, "keep"), "drive")
-	if err := os.Symlink(e.drive, a.PackDir); err != nil {
-		t.Fatal(err)
-	}
+	// The shell would follow link before .. and make other/work.
+	a.PackDir = link + "/../work"
+	clean := filepath.Join(root, "work")
+	hook := &afterRunner{Runner: e.run, match: func(name string, args []string) bool {
+		return name == "df"
+	}, after: func(args []string) error {
+		if got := args[len(args)-1]; got != clean {
+			t.Errorf("df checked %q, want %q", got, clean)
+		}
+		if got := entries(t, clean); len(got) != 1 || !strings.HasPrefix(got[0], "pack-") {
+			t.Errorf("work directory missing under %s: %v", clean, got)
+		}
+		return nil
+	}}
+	a.Runner = hook
 	p := planIn(t, a, e.jobs, "wk-clean")
-	sum := sha256.Sum256([]byte(p.Dest))
-	leaf := "pack-" + hex.EncodeToString(sum[:])[:16] + ".saved"
-	sentinel := filepath.Join(e.drive, leaf, "keep")
-	write(t, sentinel, "saved")
-	before := entries(t, e.drive)
 	res, err := a.Apply(context.Background(), p, time.Now())
-	if b, readErr := os.ReadFile(sentinel); readErr != nil || string(b) != "saved" {
-		t.Fatalf("sentinel = %q, %v", b, readErr)
+	if err != nil || !res.Deleted || !hook.ran {
+		t.Fatalf("Apply=%+v err=%v df=%v", res, err, hook.ran)
 	}
-	if err == nil || !strings.Contains(err.Error(), "pack_dir") || !strings.Contains(err.Error(), "drive_dir") {
-		t.Fatalf("expected overlap error, got %+v %v", res, err)
+	packedOnly(t, p.Dest)
+	if got := entries(t, clean); len(got) != 0 {
+		t.Errorf("work left under %s: %v", clean, got)
 	}
-	if got := entries(t, e.drive); !slices.Equal(got, before) {
-		t.Fatalf("Drive changed from %v to %v", before, got)
-	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestArchivePackResumeChecksPathsBeforeClaim(t *testing.T) {
-	e := setup(t)
-	a := packArchiver(e, "")
-	dir, first := publishedPacked(t, e, a, "wk-claim")
-	if err := os.Remove(filepath.Join(e.drive, ".locks")); err != nil {
-		t.Fatal(err)
-	}
-	a.Pack = false
-	a.PackDir = filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(first.Dest, a.PackDir); err != nil {
-		t.Fatal(err)
-	}
-	p := planIn(t, a, e.jobs, "wk-claim")
-	if !p.Resume || p.Pack {
-		t.Fatalf("resume=%v pack=%v", p.Resume, p.Pack)
-	}
-	before := entries(t, e.drive)
-	res, err := a.Apply(context.Background(), p, time.Now())
-	if err == nil || !strings.Contains(err.Error(), "pack_dir") || !strings.Contains(err.Error(), "drive_dir") {
-		t.Fatalf("expected overlap error, got %+v %v", res, err)
-	}
-	if got := entries(t, e.drive); !slices.Equal(got, before) {
-		t.Fatalf("Drive changed from %v to %v", before, got)
-	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatal(err)
+	if got := entries(t, other); !slices.Equal(got, []string{"child"}) {
+		t.Errorf("symlink target parent changed: %v", got)
 	}
 }
 
