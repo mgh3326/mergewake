@@ -69,42 +69,26 @@ func (a *Archiver) packs(p *Plan, marked bool, prior *manifest) bool {
 	return len(p.Move) > 0 && !marked && !ExcludedName(a.MediaKeep, p.Job)
 }
 
-const (
-	packCreate = "create"
-	packResume = "resume"
-)
+// packWorkScript removes the work directories an earlier run left for one
+// destination and makes a new one. Args: $1 pack_dir, $2 destination id.
+const packWorkScript = `mkdir -p "$1" || exit 1
+for old in "$1/pack-$2."*; do
+  [ -d "$old" ] && [ ! -L "$old" ] || continue
+  rm -rf "$old" || exit 1
+done
+mktemp -d "$1/pack-$2.XXXXXX"`
 
-// The caller holds the destination claim. Resume only removes leftovers.
-// Args: $1 cleaned pack_dir, $2 destination id, $3 create or resume.
-const packWorkScript = `if [ "$3" = resume ]; then
-  [ -e "$1" ] || [ -L "$1" ] || exit 0
-else
-  mkdir -p "$1" || exit 1
-fi
-# A shell glob silently treats an unreadable directory as empty. find
-# reports both enumeration and batched removal failures. Do not follow links.
-(cd -P "$1" && find . ! -name . -prune -type d -name "pack-$2.*" -exec rm -rf {} +) || exit 1
-[ "$3" = resume ] || mktemp -d "$1/pack-$2.XXXXXX"`
-
-// Use the same lexical path as config validation and path.Join. Otherwise
-// the shell can follow a symlink before .. and create work in a different tree.
-func (a *Archiver) packRoot() string {
-	return path.Clean(a.PackDir)
-}
-
-func (a *Archiver) packWork(ctx context.Context, dest, mode string) (string, error) {
-	root := a.packRoot()
-	if !path.IsAbs(root) {
+// packWork makes this run's work directory for dest. The caller holds the
+// claim on dest, so no live run owns a directory it removes.
+func (a *Archiver) packWork(ctx context.Context, dest string) (string, error) {
+	if !path.IsAbs(a.PackDir) {
 		return "", fmt.Errorf("pack work directory: pack_dir %q is not an absolute path", a.PackDir)
 	}
 	sum := sha256.Sum256([]byte(dest))
 	id := hex.EncodeToString(sum[:])[:16]
-	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", root, id, mode)
+	b, err := a.on(ctx, a.SSH, "", "sh", "-c", packWorkScript, "sh", a.PackDir, id)
 	if err != nil {
-		return "", fmt.Errorf("pack work directory (pack_dir %q): %w", root, err)
-	}
-	if mode != packCreate {
-		return "", nil
+		return "", fmt.Errorf("pack work directory: %w", err)
 	}
 	work := strings.TrimRight(string(b), "\n")
 	// The directory is removed with rm -rf, so take only the name asked for.
@@ -130,7 +114,7 @@ var dfAvailable = regexp.MustCompile(`\s\d+\s+\d+\s+(-?\d+)\s+(?:\d+%|-)\s`)
 // packSpace refuses a job of size bytes when pack_dir's file system has less
 // free than three times that plus packHeadroom.
 func (a *Archiver) packSpace(ctx context.Context, size int64) error {
-	b, err := a.on(ctx, a.SSH, "", "df", "-Pk", a.packRoot())
+	b, err := a.on(ctx, a.SSH, "", "df", "-Pk", a.PackDir)
 	if err != nil {
 		return fmt.Errorf("free space of pack_dir: %w", err)
 	}

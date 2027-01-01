@@ -1829,9 +1829,7 @@ func sameOutsideCheckouts(a, b []File, checkouts []string) bool {
 // the delete keeps the job dir; a job that changed since the plan is kept as
 // *Skip{"job-changed"}.
 func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, error) {
-	// A planned packed resume can remove work left by the publisher. Hold
-	// the same claim as a resume discovered after planning, even with pack off.
-	if p.done != nil && (p.done.Pack == nil || a.PackDir == "") {
+	if p.done != nil {
 		src, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
 		if err != nil {
 			return nil, err
@@ -1843,16 +1841,15 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		return nil, err
 	}
 	defer release()
-	if p.done == nil {
-		if _, err := a.existingManifest(ctx, p); err != nil {
-			return nil, err
-		}
+	completed, err := a.existingManifest(ctx, p)
+	if err != nil {
+		return nil, err
 	}
 	src, err := a.hashes(ctx, p.host.SSH, p.Dir, p.Move)
 	if err != nil {
 		return nil, err
 	}
-	if p.done != nil {
+	if completed {
 		return a.resume(ctx, p, src)
 	}
 	instance, err := a.instance(ctx, p.host.SSH, p.Dir)
@@ -1878,7 +1875,7 @@ func (a *Archiver) Apply(ctx context.Context, p *Plan, now time.Time) (*Result, 
 		// Nothing but excluded or non-regular entries: there is nothing to copy,
 		// and an empty tar is not something every tar will create.
 	case p.Pack:
-		work, err := a.packWork(ctx, p.Dest, packCreate)
+		work, err := a.packWork(ctx, p.Dest)
 		if err != nil {
 			return nil, err
 		}
@@ -1984,11 +1981,6 @@ func (a *Archiver) resume(ctx context.Context, p *Plan, src map[string]string) (
 		}
 		if !intact {
 			return res, &Skip{"drive-dir-exists"}
-		}
-		if a.PackDir != "" {
-			if _, err := a.packWork(ctx, p.Dest, packResume); err != nil {
-				return res, err
-			}
 		}
 	}
 	return a.remove(ctx, p, res, m)
