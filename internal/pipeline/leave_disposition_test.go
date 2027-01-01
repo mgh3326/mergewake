@@ -194,6 +194,40 @@ func TestDeferNoticeLeave(t *testing.T) {
 	}
 }
 
+// The notice reads only what an admitted reply or a settled block accepted: a
+// bot's leave, a defer to the PR's own task or to a missing one, and the lines
+// of a block whose lookups did not finish are not announced.
+func TestDeferNoticeSkipsWhatWasNotAccepted(t *testing.T) {
+	rule := &deferTaskRule{
+		ownTask: func() (string, error) { return "2481", nil },
+		exists:  func(id string) (bool, error) { return id != "77", nil },
+	}
+	check := dispositionCheck{defers: rule, own: "review-bot"}
+	bot := deferReplyAt("9001", "Disposition: leave not worth a push", dispT0)
+	bot.Author, bot.AuthorType = "helper[bot]", "Bot"
+	line := blockLine{line: parseDispositionLine("r101 leave not worth a push"), thread: "101"}
+	for _, c := range []struct {
+		name   string
+		reply  []github.ReviewComment
+		blocks []dispositionBlock
+		want   int
+	}{
+		{"leave reply", []github.ReviewComment{deferReplyAt("9001", "Disposition: leave not worth a push", dispT0)}, nil, 1},
+		{"bot reply", []github.ReviewComment{bot}, nil, 0},
+		{"own task", []github.ReviewComment{deferReplyAt("9001", "Disposition: defer hk 2481", dispT0)}, nil, 0},
+		{"missing task", []github.ReviewComment{deferReplyAt("9001", "Disposition: defer hk 77", dispT0)}, nil, 0},
+		{"settled block", nil, []dispositionBlock{{settled: true, lines: []blockLine{line}}}, 1},
+		{"unsettled block", nil, []dispositionBlock{{lines: []blockLine{line}}}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fb := github.ReviewFeedback{Threads: []github.ReviewThread{dispThread("101", "low", 3, c.reply...)}}
+			if got := deferNoticeCandidates(fb, c.blocks, check, nil); len(got) != c.want {
+				t.Fatalf("groups=%+v, want %d", got, c.want)
+			}
+		})
+	}
+}
+
 // The ledger keys of defer lines are the strings written before leave existed,
 // so an upgrade sends nothing again.
 func TestDeferNoticeDeferKeysUnchanged(t *testing.T) {
