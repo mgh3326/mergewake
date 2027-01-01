@@ -16,6 +16,9 @@ concurrency:
 jobs:
   resolve:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
     outputs:
       commit: ${{ steps.target.outputs.commit }}
       skip: ${{ steps.target.outputs.skip }}
@@ -47,6 +50,7 @@ jobs:
           fi
           echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
   test-macos:
+    name: test-macos (${{ matrix.part }})
     needs: [resolve]
     if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true' }}
     # A good part ends within 10 minutes. go test stops a package at 600 s, and run
@@ -115,16 +119,25 @@ jobs:
     if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       statuses: write
     env:
       GH_TOKEN: ${{ github.token }}
       TARGET_SHA: ${{ needs.resolve.outputs.commit }}
-      TEST_RESULT: ${{ needs.test-macos.result }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Post macos-ok
         run: |
-          if [ "$TEST_RESULT" = success ]; then
+          PART_RESULTS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | startswith("test-macos (")) | {name, conclusion}]')
+          if echo "$PART_RESULTS" | jq -e '
+            . as $jobs |
+            length == 6 and
+            all(["pipeline-0", "pipeline-1", "pipeline-2", "archive-0", "archive-1", "rest"][];
+              . as $part | any($jobs[]; .name == ("test-macos (" + $part + ")") and .conclusion == "success"))
+          ' > /dev/null; then
             STATE=success
           else
             STATE=failure
