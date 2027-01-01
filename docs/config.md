@@ -2980,7 +2980,7 @@ every field is redacted and bounded. Grafana Alloy ships these lines to Loki.
 | `role_error` | `failed` | `role_failed` (one code for every failed daemon pass) | `role= failures= error="..."`: the role, its consecutive failure count after this pass, and the quoted error text |
 | `main_red` | `red` or `green` | `main_red` or `main_green` | `red_min=` whole minutes since main turned red and `head=` the seven-character red head |
 
-While main is red, watch writes a `red` line at least every 10 minutes and writes one `green` line when it recovers; no line means main is green or watch does not run.
+The first acting pass at least 10 minutes after the last one writes a `red` line, so the gap follows the watch schedule. One `green` line follows when main is green. A missing line alone does not prove that main is green.
 
 A daemon role pass that returns an error appends one `role_error` line, so every
 failure stays visible after the status file's `last_error` is overwritten or
