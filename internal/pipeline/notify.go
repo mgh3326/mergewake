@@ -31,8 +31,10 @@ var laneName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 // key, the READY clock ready_too_long counts from, and a pr-notify decision
 // marked "record only"), because mergewake merges on its own gate and no lane
 // has anything to do with it. Each (PR, head, verdict) is handled once across
-// restarts. A READY is never repeated: there are no READY reminders. A merged
-// or closed PR is never notified here.
+// restarts. A failed check's run is part of the verdict, so a check that fails
+// again on the same head in a newer run is told again. A READY is never
+// repeated: there are no READY reminders. A merged or closed PR is never
+// notified here.
 //
 // A conflict is told by its ESC (EscalateConflict), sent first, drafts
 // included; the BLOCKED event carries only the verdict's other reasons and is
@@ -241,12 +243,24 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		for _, name := range v.Review.ChecksCancelled {
 			cancelled["check_cancelled:"+name] = true
 		}
+		failedRuns, current, e := s.failedRuns(ctx, r, pr, all)
+		if e != nil {
+			return e
+		}
+		if !current {
+			// A failed check moved on after the gate read it: a rerun started.
+			// The next pass judges the head again.
+			return nil
+		}
 		blockedSummary := func(reasons []string) string {
 			annotated := make([]string, 0, len(reasons))
 			skipped := false
 			for _, reason := range reasons {
 				if cancelled[reason] {
 					reason += " (rerun it)"
+				} else if run := failedRuns[reason]; run != "" {
+					// Part of the identity too, so each failed run is told once.
+					reason += " (" + run + ")"
 				} else if strings.HasPrefix(reason, "check_skipped:") {
 					reason += " (push a commit or reopen the PR)"
 					skipped = true
@@ -314,6 +328,36 @@ func (s *Service) NotifyPR(ctx context.Context, r config.Repo, n int, o Options)
 		record.FailedHosts = authorScanFailures(ctx)
 	}
 	return s.audit(r.Name, auditPRNotify, record, false)
+}
+
+// failedRuns gives, for each check_failed reason, the link of the run that
+// failed. It reads the evidence the gate has just judged. current is false when
+// one of those checks no longer reads failed. A check without a link has no
+// entry, and its reason stays bare.
+func (s *Service) failedRuns(ctx context.Context, r config.Repo, pr github.Pull, reasons []string) (runs map[string]string, current bool, err error) {
+	var names []string
+	for _, reason := range reasons {
+		if name, ok := strings.CutPrefix(reason, "check_failed:"); ok {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil, true, nil
+	}
+	evidence, e := s.GH.CheckEvidence(ctx, r.Name, pr.Head.SHA, names)
+	if e != nil {
+		return nil, false, e
+	}
+	runs = make(map[string]string, len(names))
+	for _, ev := range evidence {
+		if ev.State != github.Red {
+			return nil, false, nil
+		}
+		if ev.URL != "" {
+			runs["check_failed:"+ev.Name] = ev.URL
+		}
+	}
+	return runs, true, nil
 }
 
 func baseChangeDropNotice(v gateVerdict, branches ...string) string {

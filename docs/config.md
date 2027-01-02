@@ -3268,7 +3268,11 @@ inside the grace described under `check_absent` below. Under acting mode,
 and retry on every repository sweep. Each `(PR, head,
 verdict)` is handled once per the `pr-notify-sent` state file; a changed
 BLOCKED reason set is a new verdict that emits again for the same head, a new
-head re-arms notification, and a restart does not resend. BLOCKED is
+head re-arms notification, and a restart does not resend. A failed check is
+sent as `check_failed:<name> (<link of the run>)`, and the link is part of the
+verdict: a check that fails again on the same head in a newer run is told once
+more, a repeat poll of the same run is not. A check without a link is told once
+per head. BLOCKED is
 declared with `panewire emit --type blocked`, so it stays unread on the
 receiving lane until it runs `panewire inbox ack` (panewire
 `docs/quiet-delivery.md` §Must-ack types; a panewire too old for a type gets the
