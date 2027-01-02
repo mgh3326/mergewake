@@ -120,7 +120,7 @@ observation, not merging, so it also runs while the daemon is in shadow mode;
 `--dry-run` only prints the decision.
 
 ```text
-[mergewake] BLOCKED example/project#7 head=a1b2c3d | check_failed:vet; check_failed:test | lane=worker-lane via task 2252
+[mergewake] BLOCKED example/project#7 head=a1b2c3d | check_failed:vet (https://github.com/example/project/actions/runs/1/job/2) | lane=worker-lane via task 2252
 [mergewake] BLOCKED example/project#7 head=a1b2c3d | threads_open:1; conflict | lane=operator-desk via config
 ```
 

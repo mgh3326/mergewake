@@ -142,7 +142,7 @@ func TestNotifyActionableMixedSetNamesActionableReasonsOnly(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if n.count != 1 || n.events[0].Lane != "w-7" || !strings.Contains(n.events[0].Text, "| check_failed:vet |") || strings.Contains(n.events[0].Text, "review_missing") {
+	if n.count != 1 || n.events[0].Lane != "w-7" || !strings.Contains(n.events[0].Text, "| check_failed:vet (https://checks.example/vet) |") || strings.Contains(n.events[0].Text, "review_missing") {
 		t.Fatalf("%+v", n.events)
 	}
 }
