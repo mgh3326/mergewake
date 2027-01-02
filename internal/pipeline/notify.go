@@ -31,9 +31,10 @@ var laneName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 // key, the READY clock ready_too_long counts from, and a pr-notify decision
 // marked "record only"), because mergewake merges on its own gate and no lane
 // has anything to do with it. Each (PR, head, verdict) is handled once across
-// restarts. A failed check's run is part of the verdict, so a check that
-// fails again on the same head in a newer run is told again. A READY is never repeated: there are no READY reminders. A merged
-// or closed PR is never notified here.
+// restarts. A failed check's run is part of the verdict, so a check that fails
+// again on the same head in a newer run is told again. A READY is never
+// repeated: there are no READY reminders. A merged or closed PR is never
+// notified here.
 //
 // A conflict is told by its ESC (EscalateConflict), sent first, drafts
 // included; the BLOCKED event carries only the verdict's other reasons and is
